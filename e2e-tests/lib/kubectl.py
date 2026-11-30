@@ -141,6 +141,10 @@ class Problem:
     fatal: bool = False
 
 
+# A failed or empty read of the resource. The wait skips it and keeps the grace timer.
+UNKNOWN_PROBLEM = Problem("status unknown")
+
+
 def _wait_for(
     what: str,
     resource: list[str],
@@ -169,21 +173,23 @@ def _wait_for(
             "get", *resource, "-o", f"jsonpath={jsonpath}", check=False, return_stderr=True
         ).strip("'\n ")
         if status == expected:
-            logger.info(f"{what} is ready after {time.monotonic() - start:.0f}s")
+            logger.info(f"{what} is ready")
             return
         now = time.monotonic()
         if find_problem and now >= next_check:
             next_check = now + PROBLEM_CHECK_INTERVAL
-            problem = find_problem()
-            if problem and problem.fatal:
-                fatal_since = fatal_since or now
-                if now - fatal_since >= FATAL_GRACE:
-                    raise RuntimeError(
-                        f"{what} cannot become ready, stopped after {now - start:.0f}s: "
-                        f"{problem.detail}. Last status: {status or 'unknown'}"
-                    )
-            else:
-                fatal_since = None
+            found = find_problem()
+            if found is not UNKNOWN_PROBLEM:
+                problem = found
+                if problem and problem.fatal:
+                    fatal_since = fatal_since or now
+                    if now - fatal_since >= FATAL_GRACE:
+                        raise RuntimeError(
+                            f"{what} cannot become ready, stopped after {now - start:.0f}s: "
+                            f"{problem.detail}. Last status: {status or 'unknown'}"
+                        )
+                else:
+                    fatal_since = None
         attempt += 1
         if every_10s and attempt % 10 == 0:
             every_10s()
@@ -202,7 +208,7 @@ def _pod_problem(pod_name: str) -> Problem | None:
     try:
         status = json.loads(out).get("status", {})
     except json.JSONDecodeError:
-        return None
+        return UNKNOWN_PROBLEM
     waiting = []
     fatal = False
     for container in status.get("initContainerStatuses", []) + status.get("containerStatuses", []):
@@ -315,6 +321,7 @@ def cr_state(kind: str, name: str) -> str:
     return kubectl_bin("get", kind, name, "-o", "jsonpath={.status.state}", check=False).strip()
 
 
+@step("Wait for {kind}/{name} to be {expected}")
 def wait_cr_state(
     kind: str,
     name: str,
@@ -387,6 +394,7 @@ def wait_for_delete(resource: str, timeout: int = 180) -> None:
     logger.info(f"{resource} was deleted")
 
 
+@step("Wait for certificate {cert_name} to be ready")
 def wait_certificate(cert_name: str, timeout: int = 600) -> None:
     """Wait for a cert-manager Certificate to be ready, also while it does not exist yet."""
     deadline = time.time() + timeout
