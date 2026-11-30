@@ -11,49 +11,69 @@ import groovy.transform.Field
 // - With the "only-targeted-e2e-tests" label, push builds do not run e2e tests.
 // - A PR comment "/run arbiter limits" (or "/run tests=arbiter,limits") from a repository
 //   collaborator starts a build (issueCommentTrigger) that runs only those tests, also when
-//   they already passed on this commit. Plain "/run" or "/retest" runs the PR suite without
-//   the tests that already passed on this commit, so it reruns only the failed ones (like Build Now).
+//   they already passed on this commit. "/run group=backup" (or "groups=backup,sharding")
+//   runs the PR suite tests of those groups from e2e-tests/tests.yaml; names and groups mix.
+// - Plain "/run" or "/retest" runs the PR suite without the tests that already passed on
+//   this commit, so it reruns only the failed ones (like Build Now).
 @Field String targetedTestsLabel = 'only-targeted-e2e-tests'
 @Field def requestedTests = []
+@Field def requestedGroups = []
 
 boolean isCommentBuild() {
     return env.GITHUB_COMMENT != null
 }
 
-// Parses the first line of a "/run" or "/retest" comment. Returns the requested test names,
-// or [] for the PR suite without the tests that already passed on this commit.
-List parseRunComment(String comment) {
+boolean isTargetedRun() {
+    return requestedTests || requestedGroups
+}
+
+// Parses the first line of a "/run" or "/retest" comment into [tests: [...], groups: [...]].
+// Both empty means the PR suite without the tests that already passed on this commit.
+Map parseRunComment(String comment) {
     def line = comment.trim().split('\n')[0].trim()
-    def words = line.split('[\\s,]+')
+    def words = line.split('\\s+')
+    def usage = "Use '/run name1 name2', '/run tests=name1,name2' or '/run groups=group1,group2'."
     if (words[0] == '/retest') {
         if (words.size() > 1) {
             error "'/retest' takes no test names. Use '/run name1 name2' to run selected tests."
         }
-        return []
+        return [tests: [], groups: []]
     }
     if (words[0] != '/run') {
         error "The first line must start with '/run' or '/retest'."
     }
-    def names = []
+    def result = [tests: [], groups: []]
     for (int i = 1; i < words.size(); i++) {
-        def name = words[i]
-        if (name.startsWith('tests=')) {
-            name = name.substring('tests='.length())
+        def word = words[i]
+        def kind = 'tests'
+        def eq = word.indexOf('=')
+        if (eq >= 0) {
+            def key = word.substring(0, eq)
+            if (['test', 'tests'].contains(key)) {
+                kind = 'tests'
+            } else if (['group', 'groups'].contains(key)) {
+                kind = 'groups'
+            } else {
+                error "Unknown option '${key}=' in '${line}'. ${usage}"
+            }
+            word = word.substring(eq + 1)
+        }
+        for (name in word.split(',')) {
             if (!name) {
                 continue
             }
-        }
-        if (!(name ==~ /[a-z0-9][a-z0-9-]*/)) {
-            error "Invalid test name '${name}' in '${line}'. Use '/run name1 name2' or '/run tests=name1,name2'."
-        }
-        if (!names.contains(name)) {
-            names.add(name)
+            if (!(name ==~ /[a-z0-9][a-z0-9-]*/)) {
+                error "Invalid ${kind == 'groups' ? 'group' : 'test'} name '${name}' in '${line}'. ${usage}"
+            }
+            if (!result[kind].contains(name)) {
+                result[kind].add(name)
+            }
         }
     }
-    if (names.isEmpty() && words.size() > 1) {
-        error "No test names in '${line}'."
+    if (!result.tests && !result.groups && words.size() > 1) {
+        error "No test or group names in '${line}'."
     }
-    return names
+    return result
 }
 
 void readRunComment() {
@@ -62,13 +82,19 @@ void readRunComment() {
     }
     echo "Build started by a comment from ${env.GITHUB_COMMENT_AUTHOR}: ${env.GITHUB_COMMENT}"
     try {
-        requestedTests = parseRunComment(env.GITHUB_COMMENT)
+        def parsed = parseRunComment(env.GITHUB_COMMENT)
+        requestedTests = parsed.tests
+        requestedGroups = parsed.groups
     } catch (Exception e) {
         rejectRunComment(e.message)
     }
     if (requestedTests) {
-        echo "Running only the requested tests: ${requestedTests.join(', ')}"
-    } else {
+        echo "Requested tests: ${requestedTests.join(', ')}"
+    }
+    if (requestedGroups) {
+        echo "Requested groups: ${requestedGroups.join(', ')}"
+    }
+    if (!isTargetedRun()) {
         echo "Running the tests that did not pass on this commit yet."
     }
 }
@@ -302,26 +328,43 @@ void initTests() {
     def mongoVersion = detectMongoVersion()
     echo "Detected MongoDB version: ${mongoVersion}"
 
-    def output = sh(
-        script: "export PATH=\"\$HOME/.local/bin:\$PATH\"; uv run e2e-tests/select_tests.py list --suite pr --platform gke --operator-mode cluster-wide --mongo-version ${mongoVersion} --format lines",
-        returnStdout: true
-    ).trim()
-    def records = output.split('\n').findAll { it }
+    def selectTests = { String extraArgs ->
+        def output = sh(
+            script: "export PATH=\"\$HOME/.local/bin:\$PATH\"; uv run e2e-tests/select_tests.py list --suite pr --platform gke --operator-mode cluster-wide --mongo-version ${mongoVersion} ${extraArgs} --format lines",
+            returnStdout: true
+        ).trim()
+        return output.split('\n').findAll { it }
+    }
+    def records = selectTests('')
 
-    if (requestedTests) {
+    if (isTargetedRun()) {
+        def suite = "the PR suite for GKE, cluster-wide, MongoDB ${mongoVersion}"
         def unknown = requestedTests.findAll { !records.contains(it) }
         if (unknown) {
-            rejectRunComment("not in the PR suite for GKE, cluster-wide, MongoDB ${mongoVersion}: ${unknown.join(', ')}")
+            rejectRunComment("not in ${suite}: ${unknown.join(', ')}")
         }
-        records = requestedTests
+        def selected = [] + requestedTests
+        def emptyGroups = []
+        for (group in requestedGroups) {
+            def groupTests = selectTests("--group ${group}")
+            if (!groupTests) {
+                emptyGroups.add(group)
+            }
+            selected.addAll(groupTests)
+        }
+        if (emptyGroups) {
+            rejectRunComment("no tests of group(s) ${emptyGroups.join(', ')} in ${suite}. Groups are listed in e2e-tests/tests.yaml.")
+        }
+        records = records.findAll { selected.contains(it) }
+        echo "Running ${records.size()} selected test(s): ${records.join(', ')}"
     }
 
     for (int i=0; i<records.size(); i++) {
         tests.add(["name": records[i], "cluster": "NA", "result": "skipped", "time": "0"])
     }
 
-    // A /run comment reruns the requested tests even when they passed on this commit.
-    if (!requestedTests) {
+    // A /run comment with names or groups reruns those tests even when they passed on this commit.
+    if (!isTargetedRun()) {
         markPassedTests()
     }
 }
@@ -1059,7 +1102,7 @@ pipeline {
 
                         unstash 'IMAGE'
                         def IMAGE = sh(returnStdout: true, script: "cat results/docker/TAG").trim()
-                        if (requestedTests) {
+                        if (isTargetedRun()) {
                             TestsReport = "Selected tests only, started by `/run` from @${env.GITHUB_COMMENT_AUTHOR}. Other tests did not run in this build.\r\n\r\n" + TestsReport
                         }
                         TestsReport = TestsReport + "\r\n\r\nCommit: ${env.CHANGE_URL}/commits/${env.GIT_COMMIT}\r\nImage: `${IMAGE}`\r\n"
