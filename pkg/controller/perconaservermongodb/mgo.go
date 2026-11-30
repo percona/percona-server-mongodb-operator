@@ -289,12 +289,12 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCluster(ctx context.Context, cr
 
 			// mongos can't be reached through hostnames missing from the certificate it runs,
 			// e.g. per-pod services right after servicePerPod is enabled
-			certCurrent, err := r.mongosServesCurrentCert(ctx, cr, mongosPods)
+			certOK, err := r.mongosCertCoversHosts(ctx, cr, mongosPods)
 			if err != nil {
 				return api.AppStateError, nil, errors.Wrap(err, "check mongos certificate")
 			}
-			if !certCurrent {
-				log.V(1).Info("Waiting for mongos to load the current TLS certificate", "replset", replset.Name)
+			if !certOK {
+				log.V(1).Info("Waiting for mongos to serve a certificate valid for its hostnames", "replset", replset.Name)
 				break
 			}
 

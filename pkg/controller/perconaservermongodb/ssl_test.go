@@ -1184,72 +1184,80 @@ func TestUpdateMongosFirstIfTLSOutdated(t *testing.T) {
 	}
 }
 
-func TestMongosServesCurrentCert(t *testing.T) {
+func TestMongosCertCoversHosts(t *testing.T) {
 	newCR := func(tlsMode api.TLSMode, allowInvalidCerts bool) *api.PerconaServerMongoDB {
 		cr := newTestCR()
+		cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
 		cr.Spec.TLS = &api.TLSSpec{
 			Mode:                     tlsMode,
 			AllowInvalidCertificates: new(allowInvalidCerts),
 		}
+		cr.Spec.Sharding.Enabled = true
+		cr.Spec.Sharding.Mongos = &api.MongosSpec{
+			Size:   2,
+			Expose: api.MongosExpose{ServicePerPod: true},
+		}
 		return cr
 	}
 
-	sslSecret := &corev1.Secret{
-		Name:      "test-cluster-ssl",
-		Namespace: "test-ns",
-		Data:      map[string][]byte{"tls.crt": []byte("current")},
-	}
-	current := secretHash(sslSecret)
+	caCert, caKey, err := tls.IssueCA()
+	require.NoError(t, err)
+	wildcardSAN := "*.test-cluster-mongos.test-ns.svc.cluster.local"
+	withoutPerPod, _, err := tls.IssueWithCA([]string{wildcardSAN}, caCert, caKey)
+	require.NoError(t, err)
+	withPerPod, _, err := tls.IssueWithCA([]string{
+		wildcardSAN,
+		"test-cluster-mongos-0.test-ns.svc.cluster.local",
+		"test-cluster-mongos-1.test-ns.svc.cluster.local",
+	}, caCert, caKey)
+	require.NoError(t, err)
 
 	tests := []struct {
 		name              string
 		tlsMode           api.TLSMode
 		allowInvalidCerts bool
-		noSecret          bool
-		resignedUncached  bool
-		podHashes         []string
+		cert              []byte
+		outdatedPod       bool
 		want              bool
 		wantErr           bool
 	}{
 		{
-			name:             "cache still holds the certificate mongos runs, API server has a re-signed one",
-			tlsMode:          api.TLSModeRequire,
-			resignedUncached: true,
-			podHashes:        []string{current},
-			want:             false,
+			name:    "mongos runs a certificate with its per-pod hostnames",
+			tlsMode: api.TLSModeRequire,
+			cert:    withPerPod,
+			want:    true,
 		},
 		{
-			name:      "every mongos runs the current certificate",
-			tlsMode:   api.TLSModeRequire,
-			podHashes: []string{current, current},
-			want:      true,
+			name:    "mongos runs a certificate without its per-pod hostnames",
+			tlsMode: api.TLSModeRequire,
+			cert:    withoutPerPod,
+			want:    false,
 		},
 		{
-			name:      "a mongos runs an outdated certificate",
-			tlsMode:   api.TLSModeRequire,
-			podHashes: []string{current, "outdated-hash"},
-			want:      false,
+			name:        "a mongos runs a certificate older than the secret",
+			tlsMode:     api.TLSModeRequire,
+			cert:        withPerPod,
+			outdatedPod: true,
+			want:        false,
 		},
 		{
 			name:              "hostname verification is disabled",
 			tlsMode:           api.TLSModeRequire,
 			allowInvalidCerts: true,
-			podHashes:         []string{"outdated-hash"},
+			cert:              withoutPerPod,
+			outdatedPod:       true,
 			want:              true,
 		},
 		{
-			name:      "TLS is disabled",
-			tlsMode:   api.TLSModeDisabled,
-			noSecret:  true,
-			podHashes: []string{""},
-			want:      true,
+			name:        "TLS is disabled",
+			tlsMode:     api.TLSModeDisabled,
+			outdatedPod: true,
+			want:        true,
 		},
 		{
-			name:      "TLS secret is missing",
-			tlsMode:   api.TLSModeRequire,
-			noSecret:  true,
-			podHashes: []string{current},
-			wantErr:   true,
+			name:    "TLS secret is missing",
+			tlsMode: api.TLSModeRequire,
+			wantErr: true,
 		},
 	}
 
@@ -1257,26 +1265,41 @@ func TestMongosServesCurrentCert(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cr := newCR(tt.tlsMode, tt.allowInvalidCerts)
 			objs := []client.Object{cr}
-			if !tt.noSecret {
-				objs = append(objs, sslSecret.DeepCopy())
-			}
-			r := buildFakeClient(objs...)
-			if tt.resignedUncached {
-				resigned := sslSecret.DeepCopy()
-				resigned.Data = map[string][]byte{"tls.crt": []byte("re-signed")}
-				r.apiReader = buildFakeClient(cr.DeepCopy(), resigned).client
+
+			hash := ""
+			if tt.cert != nil {
+				secret := &corev1.Secret{
+					Name:      api.SSLSecretName(cr),
+					Namespace: cr.Namespace,
+					Data:      map[string][]byte{"tls.crt": tt.cert},
+				}
+				hash = secretHash(secret)
+				objs = append(objs, secret)
 			}
 
-			pods := make([]corev1.Pod, 0, len(tt.podHashes))
-			for i, hash := range tt.podHashes {
-				pods = append(pods, corev1.Pod{
+			pods := make([]corev1.Pod, 0, cr.Spec.Sharding.Mongos.Size)
+			for i := range cr.Spec.Sharding.Mongos.Size {
+				pod := corev1.Pod{
 					Name:        fmt.Sprintf("test-cluster-mongos-%d", i),
-					Namespace:   "test-ns",
+					Namespace:   cr.Namespace,
+					Labels:      naming.MongosLabels(cr),
 					Annotations: map[string]string{naming.AnnotationSSLHash: hash},
+				}
+				if tt.outdatedPod && i == 0 {
+					pod.Annotations[naming.AnnotationSSLHash] = "outdated-hash"
+				}
+				pods = append(pods, pod)
+				objs = append(objs, pod.DeepCopy(), &corev1.Service{
+					Name:      pod.Name,
+					Namespace: cr.Namespace,
+					Spec: corev1.ServiceSpec{
+						Ports: []corev1.ServicePort{{Name: "mongos", Port: 27017}},
+					},
 				})
 			}
+			r := buildFakeClient(objs...)
 
-			got, err := r.mongosServesCurrentCert(t.Context(), cr, pods)
+			got, err := r.mongosCertCoversHosts(t.Context(), cr, pods)
 			if tt.wantErr {
 				require.Error(t, err)
 				return

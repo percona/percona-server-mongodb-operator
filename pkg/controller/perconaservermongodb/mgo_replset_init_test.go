@@ -23,6 +23,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
@@ -693,17 +694,20 @@ func TestReconcileClusterShardMembersDuringPVCShrink(t *testing.T) {
 	}
 }
 
-// Enabling servicePerPod re-signs the certificate with the per-pod mongos hostnames, but mongos
-// serves the old one until it restarts. The shard check must not dial mongos in that window.
+// Enabling servicePerPod adds per-pod mongos hostnames that the certificate mongos runs doesn't
+// cover until it restarts. The shard check must not dial mongos in that window.
 func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
+	caCert, caKey, err := tls.IssueCA()
+	require.NoError(t, err)
+
 	tests := map[string]struct {
-		mongosHash string
-		wantDial   bool
+		perPodSAN bool
+		wantDial  bool
 	}{
-		"mongos runs an outdated certificate": {mongosHash: "outdated-hash"},
-		"mongos runs the current certificate": {mongosHash: "current", wantDial: true},
+		"mongos certificate lacks its per-pod hostname":  {},
+		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -714,8 +718,12 @@ func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
 			}
 			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
 			cr.Spec.TLS.AllowInvalidCertificates = new(false)
+			cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
 			cr.Spec.Sharding.Enabled = true
-			cr.Spec.Sharding.Mongos = &api.MongosSpec{Size: 1}
+			cr.Spec.Sharding.Mongos = &api.MongosSpec{
+				Size:   1,
+				Expose: api.MongosExpose{ServicePerPod: true},
+			}
 			rs.ClusterRole = api.ClusterRoleShardSvr
 			cr.Status.Replsets[rs.Name] = api.ReplsetStatus{
 				Initialized:  true,
@@ -724,27 +732,36 @@ func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
 			}
 			cr.Status.Mongos = &api.MongosStatus{Status: api.AppStateReady}
 
+			podName := cr.Name + "-mongos-0"
+			sans := []string{"*." + cr.Name + "-mongos." + cr.Namespace + ".svc.cluster.local"}
+			if tt.perPodSAN {
+				sans = append(sans, podName+"."+cr.Namespace+".svc.cluster.local")
+			}
+			tlsCert, _, err := tls.IssueWithCA(sans, caCert, caKey)
+			require.NoError(t, err)
 			sslSecret := &corev1.Secret{
 				Name:      api.SSLSecretName(cr),
 				Namespace: cr.Namespace,
-				Data:      map[string][]byte{"tls.crt": []byte("current")},
+				Data:      map[string][]byte{"tls.crt": tlsCert},
 			}
-			require.NoError(t, r.client.Create(ctx, sslSecret))
-
-			hash := tt.mongosHash
-			if hash == "current" {
-				hash = secretHash(sslSecret)
-			}
-			mongosPods := []corev1.Pod{{
-				Name:        cr.Name + "-mongos-0",
+			pod := corev1.Pod{
+				Name:        podName,
 				Namespace:   cr.Namespace,
-				Annotations: map[string]string{naming.AnnotationSSLHash: hash},
-			}}
+				Labels:      naming.MongosLabels(cr),
+				Annotations: map[string]string{naming.AnnotationSSLHash: secretHash(sslSecret)},
+			}
+			svc := &corev1.Service{
+				Name:      podName,
+				Namespace: cr.Namespace,
+				Spec:      corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "mongos", Port: 27017}}},
+			}
+			for _, obj := range []client.Object{sslSecret, pod.DeepCopy(), svc} {
+				require.NoError(t, r.client.Create(ctx, obj))
+			}
 
-			_, _, err := r.reconcileCluster(ctx, cr, rs, mongosPods)
+			_, _, err = r.reconcileCluster(ctx, cr, rs, []corev1.Pod{pod})
 			if tt.wantDial {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), "mongos dialed")
+				require.ErrorContains(t, err, "mongos dialed")
 				return
 			}
 			require.NoError(t, err)
