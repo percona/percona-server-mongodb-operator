@@ -242,15 +242,20 @@ void initTests() {
 // Reads the placement tags from e2e-tests/tests.yaml: an ownCluster test runs alone on a cluster,
 // and tests with the same lock never run at the same time on one cluster.
 void loadTestPlacement() {
-    // One line per tagged test: "<name> <own|shared> <lock,lock|->".
+    // One line per tagged test: "<name> <own|shared> <lock,lock|->". No pipe after select_tests.py,
+    // so its failure fails this step instead of leaving every test shared.
     def output = sh(
         script: '''
             export PATH="$HOME/.local/bin:$PATH"
-            uv run e2e-tests/select_tests.py placement | tail -n 1 \
+            uv run e2e-tests/select_tests.py placement > placement.out
+            tail -n 1 placement.out \
                 | jq -r 'to_entries[] | [.key, (if .value.ownCluster then "own" else "shared" end), ((.value.locks // []) | if length == 0 then "-" else join(",") end)] | join(" ")'
         ''',
         returnStdout: true
     ).trim()
+    if (!output) {
+        error("select_tests.py placement returned no tagged tests")
+    }
 
     def placement = [:]
     for (line in output.split('\n')) {
@@ -258,6 +263,9 @@ void loadTestPlacement() {
         if (fields.size() == 3) {
             placement[fields[0]] = [own: fields[1] == 'own', locks: fields[2] == '-' ? [] : fields[2].split(',').toList()]
         }
+    }
+    if (!placement) {
+        error("Could not read the output of select_tests.py placement: ${output.take(500)}")
     }
     def own = 0
     def locked = 0

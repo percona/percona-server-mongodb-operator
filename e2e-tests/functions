@@ -3549,8 +3549,12 @@ get_volume_snapshot_class() {
 	kubectl_bin get volumesnapshotclass -o jsonpath='{.items[0].metadata.name}' 2>/dev/null
 }
 
+# create_runtime_class creates the cluster-wide RuntimeClass container-rc. Tests that share a
+# cluster may use it at the same time, so an existing one is kept.
 create_runtime_class() {
-	kubectl_bin delete runtimeclass container-rc --ignore-not-found
+	if kubectl get runtimeclass container-rc >/dev/null 2>&1; then
+		return 0
+	fi
 
 	local handler="runc"
 	desc "Create RuntimeClass with handler $handler"
