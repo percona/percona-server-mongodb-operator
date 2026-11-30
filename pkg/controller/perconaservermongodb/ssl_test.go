@@ -1206,10 +1206,18 @@ func TestMongosServesCurrentCert(t *testing.T) {
 		tlsMode           api.TLSMode
 		allowInvalidCerts bool
 		noSecret          bool
+		resignedUncached  bool
 		podHashes         []string
 		want              bool
 		wantErr           bool
 	}{
+		{
+			name:             "cache still holds the certificate mongos runs, API server has a re-signed one",
+			tlsMode:          api.TLSModeRequire,
+			resignedUncached: true,
+			podHashes:        []string{current},
+			want:             false,
+		},
 		{
 			name:      "every mongos runs the current certificate",
 			tlsMode:   api.TLSModeRequire,
@@ -1253,6 +1261,11 @@ func TestMongosServesCurrentCert(t *testing.T) {
 				objs = append(objs, sslSecret.DeepCopy())
 			}
 			r := buildFakeClient(objs...)
+			if tt.resignedUncached {
+				resigned := sslSecret.DeepCopy()
+				resigned.Data = map[string][]byte{"tls.crt": []byte("re-signed")}
+				r.apiReader = buildFakeClient(cr.DeepCopy(), resigned).client
+			}
 
 			pods := make([]corev1.Pod, 0, len(tt.podHashes))
 			for i, hash := range tt.podHashes {
