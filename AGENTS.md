@@ -47,7 +47,7 @@ These are the checks CI runs on every PR. Run the ones that match your change.
 | Go code | `make test` (unit and envtest), golangci-lint |
 | CRD types (`pkg/apis/`) | `make generate manifests`, then commit the generated files |
 | RBAC | edit `deploy/rbac.yaml` and `deploy/cw-rbac.yaml`, then `make manifests` to rebuild the bundles |
-| Python under `e2e-tests/` | `make py-fmt`, `make py-check` (ruff and mypy) and `make py-unit` (harness unit tests) |
+| Python under `e2e-tests/` | `make py-fmt` and `make py-check` (ruff and mypy) |
 | Shell scripts | `shellcheck`, and `shfmt -bn -ci -s` (the CI formatter flags) |
 
 ## Conventions
