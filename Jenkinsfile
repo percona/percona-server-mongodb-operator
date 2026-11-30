@@ -15,11 +15,14 @@ import groovy.transform.Field
 //   runs the PR suite tests of those groups from e2e-tests/tests.yaml; names and groups mix.
 // - Plain "/run" or "/retest" runs the PR suite without the tests that already passed on
 //   this commit, so it reruns only the failed ones (like Build Now).
+// - Merge gate: with the label, a push build without a passed e2e run on its commit ends UNSTABLE,
+//   so the required Jenkins check is not green until a /run (or /retest) build passes on that commit.
 // - A new build stops the running one (abortPrevious), so the trigger matches only well-formed
 //   commands; a typo such as "/run Arbiter" starts nothing. Unknown test or group names get a reply.
 @Field String targetedTestsLabel = 'only-targeted-e2e-tests'
 @Field def requestedTests = []
 @Field def requestedGroups = []
+@Field boolean waitingForTargetedRun = false
 
 boolean isCommentBuild() {
     return env.GITHUB_COMMENT != null
@@ -99,6 +102,35 @@ void readRunComment() {
     if (!isTargetedRun()) {
         echo "Running the tests that did not pass on this commit yet."
     }
+}
+
+// Marks a commit on which a build ran e2e tests and all of them passed. "_" never occurs in test names.
+String e2ePassedMarker() {
+    return "${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}_e2e-passed"
+}
+
+boolean e2ePassedOnCommit() {
+    def status = 1
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        status = sh(
+            script: "aws s3api head-object --bucket percona-jenkins-artifactory --key ${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${e2ePassedMarker()} >/dev/null 2>&1",
+            returnStatus: true
+        )
+    }
+    return status == 0
+}
+
+// Merge gate for PRs with the targeted label: the push build skips e2e tests, and its result keeps
+// the required Jenkins check failed until an e2e run passes on this commit.
+void requireTargetedRun() {
+    if (e2ePassedOnCommit()) {
+        echo "An e2e run already passed on ${env.GIT_SHORT_COMMIT}. Keeping the PR check green."
+        return
+    }
+    waitingForTargetedRun = true
+    currentBuild.result = 'UNSTABLE'
+    currentBuild.description = "No e2e run on this commit yet: comment /run <test> ..."
+    echo "No e2e run passed on ${env.GIT_SHORT_COMMIT} yet. The PR check stays failed until a '/run <test> ...' or '/retest' build passes on this commit."
 }
 
 void rejectRunComment(String reason) {
@@ -378,6 +410,11 @@ void initTests() {
 
     for (int i=0; i<records.size(); i++) {
         tests.add(["name": records[i], "cluster": "NA", "result": "skipped", "time": "0"])
+    }
+
+    // This run decides again whether e2e tests passed on this commit (merge gate).
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh "aws s3 rm --quiet s3://percona-jenkins-artifactory/${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${e2ePassedMarker()} || :"
     }
 
     // A /run comment with names or groups reruns those tests even when they passed on this commit.
@@ -894,6 +931,9 @@ void checkE2EIgnoreFiles() {
 
     if (skipRequested()) {
         needToRunTests = false
+        if (!hasLabel('skip-e2e-tests')) {
+            requireTargetedRun()
+        }
         return
     }
     if (needToRunTests) {
@@ -1099,7 +1139,11 @@ pipeline {
             script {
                 echo "CLUSTER ASSIGNMENTS\n" + tests.toString().replace("], ","]\n").replace("]]","]").replaceFirst("\\[","")
 
-                if (currentBuild.result != null && currentBuild.result != 'SUCCESS' && currentBuild.nextBuild == null) {
+                if (needToRunTests && tests && tests.every { it.result == 'passed' } && (currentBuild.result == null || currentBuild.result == 'SUCCESS')) {
+                    pushArtifactFile(e2ePassedMarker())
+                }
+
+                if (currentBuild.result != null && currentBuild.result != 'SUCCESS' && currentBuild.nextBuild == null && !waitingForTargetedRun) {
                     try {
                         slackSend channel: "@${AUTHOR_NAME}", color: '#FF0000', message: "[${JOB_NAME}]: build ${currentBuild.result}, ${BUILD_URL} owner: @${AUTHOR_NAME}"
                     }
