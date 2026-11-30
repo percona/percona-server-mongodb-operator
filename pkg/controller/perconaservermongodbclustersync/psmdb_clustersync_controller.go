@@ -8,7 +8,6 @@ import (
 	"slices"
 	"time"
 
-	clustersyncclient "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/clustersync/client"
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -19,7 +18,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -33,6 +32,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/clustersync"
+	clustersyncclient "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/clustersync/client"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -59,7 +59,7 @@ func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
 		client:               mgr.GetClient(),
 		scheme:               mgr.GetScheme(),
 		clientcmd:            cli,
-		recorder:             mgr.GetEventRecorderFor("psmdbclustersync-controller"),
+		recorder:             mgr.GetEventRecorder("psmdbclustersync-controller"),
 		newTargetMongoClient: defaultTargetMongoClient,
 	}
 	r.newPCSMClientFor = func(cr *psmdbv1.PerconaServerMongoDBClusterSync) pcsmClient {
@@ -93,7 +93,7 @@ type ReconcilePerconaServerMongoDBClusterSync struct {
 	client    client.Client
 	scheme    *runtime.Scheme
 	clientcmd clientcmd.Client
-	recorder  record.EventRecorder
+	recorder  events.EventRecorder
 
 	newPCSMClientFor     func(*psmdbv1.PerconaServerMongoDBClusterSync) pcsmClient
 	newTargetMongoClient targetMongoClientFn
@@ -133,6 +133,20 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) Reconcile(ctx context.Context
 		return reconcile.Result{}, errors.Wrapf(err, "get target cluster %s", targetNN)
 	}
 
+	svr, err := version.Server(ctx, r.clientcmd)
+	if err != nil {
+		return reconcile.Result{}, errors.Wrap(err, "fetch server version")
+	}
+	if err := target.CheckNSetDefaults(ctx, svr.Platform); err != nil {
+		return reconcile.Result{}, errors.Wrapf(err, "apply defaults to target cluster %s", targetNN)
+	}
+
+	tlsConf, err := r.loadTargetTLS(ctx, target)
+	if err != nil {
+		log.Info("target TLS certificates not usable, surfacing in status", "err", err.Error())
+		return r.requeueWithStatusError(ctx, cr, errors.Wrap(err, "target tls"))
+	}
+
 	// Announce ownership of the target cluster before the PCSM
 	// deployment exists. Backups/restores in the same namespace will
 	// see this lease and stay in Waiting. The finalizer guarantees the
@@ -150,14 +164,6 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) Reconcile(ctx context.Context
 		return r.requeueWithStatusError(ctx, cr, errors.Errorf(
 			"clustersync lease %s held by %q, not by this CR",
 			naming.ClusterSyncLeaseName(cr.Spec.ClusterName), foreignHolder))
-	}
-
-	svr, err := version.Server(ctx, r.clientcmd)
-	if err != nil {
-		return reconcile.Result{}, errors.Wrap(err, "fetch server version")
-	}
-	if err := target.CheckNSetDefaults(ctx, svr.Platform); err != nil {
-		return reconcile.Result{}, errors.Wrapf(err, "apply defaults to target cluster %s", targetNN)
 	}
 
 	sourceURI, err := buildSourceURI(ctx, r.client, cr)
@@ -183,12 +189,6 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) Reconcile(ctx context.Context
 
 	if err := r.reconcileURISecret(ctx, cr, sourceURI, targetURI); err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "reconcile uri secret")
-	}
-
-	tlsConf, err := r.targetTLS(ctx, target)
-	if err != nil {
-		log.Info("target TLS certificates not usable, surfacing in status", "err", err.Error())
-		return r.requeueWithStatusError(ctx, cr, errors.Wrap(err, "target tls"))
 	}
 
 	if err := r.reconcileDeployment(ctx, cr, target, tlsConf); err != nil {
@@ -367,7 +367,7 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) releaseClusterSyncLease(ctx c
 	return err
 }
 
-func (r *ReconcilePerconaServerMongoDBClusterSync) targetTLS(ctx context.Context, target *psmdbv1.PerconaServerMongoDB) (clustersync.TLS, error) {
+func (r *ReconcilePerconaServerMongoDBClusterSync) loadTargetTLS(ctx context.Context, target *psmdbv1.PerconaServerMongoDB) (clustersync.TLS, error) {
 	if !pcsmTLSEnabled(target) {
 		return clustersync.TLS{}, nil
 	}
@@ -511,7 +511,15 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) reconcileMode(ctx context.Con
 		applyObservedStatus(newStatus, observed, cr.Generation)
 	}
 
-	action, mirror := nextAction(newStatus.Mode, cr.Spec.Mode, newStatus.State, newStatus.StartedAt != nil)
+	syncFailed := initialSyncFailed(newStatus)
+	if syncFailed && !initialSyncFailed(&cr.Status) {
+		log.Info("PCSM initial sync failed and cannot be resumed, recreate the ClusterSync to start over",
+			"error", newStatus.Error)
+		r.recorder.Eventf(cr, nil, corev1.EventTypeWarning, "InitialSyncFailed", "InitialSync",
+			"PCSM initial sync failed and cannot be resumed, recreate the ClusterSync to start over: %s", newStatus.Error)
+	}
+
+	action, mirror := nextAction(newStatus.Mode, cr.Spec.Mode, newStatus.State, newStatus.StartedAt != nil, syncFailed)
 	if action != actionNone {
 		if skipAction(action, newStatus.State) {
 			log.Info("PCSM already in matching state, skipping transition",
@@ -535,7 +543,7 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) reconcileMode(ctx context.Con
 					} else {
 						log.Info("Holding PCSM transition: cluster busy with backup or restore",
 							"action", action, "reason", reason)
-						r.recorder.Eventf(cr, corev1.EventTypeNormal, "ClusterBusy",
+						r.recorder.Eventf(cr, nil, corev1.EventTypeNormal, "ClusterBusy", "HoldTransition",
 							"Holding PCSM %q: %s", action, reason)
 					}
 					newStatus.Error = reason
@@ -558,6 +566,11 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) reconcileMode(ctx context.Con
 				return r.writeStatus(ctx, cr, *newStatus)
 			}
 			r.recordActiveInstance(cr, newStatus, pcsm.ActiveInstance())
+			// A clone can fail before any poll sees running.
+			if action == actionStart {
+				now := metav1.Now()
+				newStatus.StartedAt = &now
+			}
 			log.Info("PCSM transition applied", "from", newStatus.Mode, "to", cr.Spec.Mode, "action", action)
 		}
 	}
@@ -587,7 +600,7 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) recordActiveInstance(
 	// Compare against newStatus, not cr.Status: this runs more than once
 	// per reconcile and must not report the same handover twice.
 	if prev := newStatus.ActiveInstance; prev != "" && prev != active {
-		r.recorder.Eventf(cr, corev1.EventTypeNormal, "PCSMFailover",
+		r.recorder.Eventf(cr, nil, corev1.EventTypeNormal, "PCSMFailover", "Failover",
 			"Active PCSM instance changed from %q to %q", prev, active)
 	}
 	newStatus.ActiveInstance = active
@@ -605,6 +618,15 @@ func applyObservedStatus(s *psmdbv1.PerconaServerMongoDBClusterSyncStatus, obser
 	s.LagTimeSeconds = observed.LagTimeSeconds
 	s.Error = observed.Error
 
+	s.InitialSync = nil
+	if is := observed.InitialSync; is != nil {
+		s.InitialSync = &psmdbv1.ClusterSyncInitialSync{
+			Completed:               is.Completed,
+			ClonedSizeBytes:         is.ClonedSizeBytes,
+			EstimatedCloneSizeBytes: is.EstimatedCloneSizeBytes,
+		}
+	}
+
 	if s.StartedAt == nil && s.State == psmdbv1.ClusterSyncStateRunning {
 		now := metav1.Now()
 		s.StartedAt = &now
@@ -613,10 +635,14 @@ func applyObservedStatus(s *psmdbv1.PerconaServerMongoDBClusterSyncStatus, obser
 	runningStatus := metav1.ConditionFalse
 	runningReason := "PCSMNotRunning"
 	runningMsg := fmt.Sprintf("PCSM state: %s", s.State)
-	if s.State == psmdbv1.ClusterSyncStateRunning {
+	switch {
+	case s.State == psmdbv1.ClusterSyncStateRunning:
 		runningStatus = metav1.ConditionTrue
 		runningReason = "PCSMRunning"
 		runningMsg = "PCSM is replicating from source to target"
+	case initialSyncFailed(s):
+		runningReason = "InitialSyncFailed"
+		runningMsg = "PCSM initial sync failed and cannot be resumed; delete and recreate the ClusterSync to start a new sync"
 	}
 	meta.SetStatusCondition(&s.Conditions, metav1.Condition{
 		Type:               psmdbv1.ConditionClusterSyncRunning,
