@@ -15,6 +15,8 @@ import groovy.transform.Field
 //   runs the PR suite tests of those groups from e2e-tests/tests.yaml; names and groups mix.
 // - Plain "/run" or "/retest" runs the PR suite without the tests that already passed on
 //   this commit, so it reruns only the failed ones (like Build Now).
+// - A new build stops the running one (abortPrevious), so the trigger matches only well-formed
+//   commands; a typo such as "/run Arbiter" starts nothing. Unknown test or group names get a reply.
 @Field String targetedTestsLabel = 'only-targeted-e2e-tests'
 @Field def requestedTests = []
 @Field def requestedGroups = []
@@ -101,8 +103,23 @@ void readRunComment() {
 
 void rejectRunComment(String reason) {
     needToRunTests = false
-    pullRequest.comment("@${env.GITHUB_COMMENT_AUTHOR} Your comment did not start the tests: ${reason}")
+    pullRequest.comment("@${env.GITHUB_COMMENT_AUTHOR} Your comment did not start the tests: ${reason}${stoppedBuildNote()}")
     error reason
+}
+
+// disableConcurrentBuilds(abortPrevious) stops the running build as soon as a comment build is
+// queued, before the comment is checked. Tell the author when a rejected comment did that.
+String stoppedBuildNote() {
+    def prev = currentBuild.previousBuild
+    if (prev == null) {
+        return ''
+    }
+    def stoppedByThis = prev.result == null ||
+        (prev.result == 'ABORTED' && prev.startTimeInMillis + prev.duration >= currentBuild.timeInMillis - 60000)
+    if (!stoppedByThis) {
+        return ''
+    }
+    return " It also stopped build #${prev.number}; comment `/retest` (or repeat its `/run` command) to run those tests again."
 }
 
 boolean hasLabel(String label) {
@@ -364,9 +381,22 @@ void initTests() {
     }
 
     // A /run comment with names or groups reruns those tests even when they passed on this commit.
-    if (!isTargetedRun()) {
+    // Their old pass markers are removed first, so a failure here is not hidden by a later /retest.
+    if (isTargetedRun()) {
+        clearPassMarkers()
+    } else {
         markPassedTests()
     }
+}
+
+void clearPassMarkers() {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        for (int i=0; i<tests.size(); i++) {
+            def file = "${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}-${tests[i]["name"]}"
+            sh "aws s3 rm --quiet s3://percona-jenkins-artifactory/${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${file} || :"
+        }
+    }
+    echo "Removed the pass markers of the ${tests.size()} selected test(s) on this commit"
 }
 
 void markPassedTests() {
@@ -907,7 +937,8 @@ pipeline {
         copyArtifactPermission("$JOB_NAME/PR-*")
     }
     triggers {
-        issueCommentTrigger('(?s)^\\s*/(run|retest)(\\s.*)?$')
+        // Only well-formed commands start a build (and stop the running one); see parseRunComment.
+        issueCommentTrigger('(?s)^\\s*(/retest|/run([ \\t]+((tests?|groups?)=)?[a-z0-9][a-z0-9-]*(,[a-z0-9][a-z0-9-]*)*,?)*)[ \\t]*(\\r?\\n.*)?$')
     }
     stages {
         stage('Check Ignore Files') {
