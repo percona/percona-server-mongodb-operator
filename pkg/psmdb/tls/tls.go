@@ -3,6 +3,7 @@ package tls
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -415,4 +416,13 @@ func GetCertificateSans(cr *api.PerconaServerMongoDB) []string {
 	sans = append(sans, getShardingSans(cr)...)
 
 	return sans
+}
+
+// SecretHash is the hash the operator stamps on pods to roll them when the secret changes.
+func SecretHash(secret *corev1.Secret) string {
+	if secret == nil {
+		return ""
+	}
+	secretString := fmt.Sprintln(secret.Data)
+	return fmt.Sprintf("%x", md5.Sum([]byte(secretString)))
 }

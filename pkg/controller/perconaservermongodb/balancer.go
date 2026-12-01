@@ -89,6 +89,9 @@ func (r *ReconcilePerconaServerMongoDB) enableBalancerIfNeeded(ctx context.Conte
 	}
 
 	mongosSession, err := r.mongosClientWithRole(ctx, cr, api.RoleClusterAdmin)
+	if errors.Is(err, psmdb.ErrMongosCertOutdated) {
+		return nil
+	}
 	if err != nil {
 		return errors.Wrap(err, "failed to get mongos connection")
 	}
@@ -125,16 +128,10 @@ func (r *ReconcilePerconaServerMongoDB) disableBalancerIfNeeded(ctx context.Cont
 		return nil
 	}
 
-	certOK, err := r.mongosCertCoversHosts(ctx, cr)
-	if err != nil {
-		return errors.Wrap(err, "check mongos certificate")
+	if err := r.disableBalancer(ctx, cr); err != nil && !errors.Is(err, psmdb.ErrMongosCertOutdated) {
+		return err
 	}
-	if !certOK {
-		logf.FromContext(ctx).V(1).Info("Waiting for mongos to serve a certificate valid for its hostnames, skipping balancer disable")
-		return nil
-	}
-
-	return r.disableBalancer(ctx, cr)
+	return nil
 }
 
 func (r *ReconcilePerconaServerMongoDB) disableBalancer(ctx context.Context, cr *api.PerconaServerMongoDB) error {

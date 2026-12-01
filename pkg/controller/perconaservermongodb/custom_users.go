@@ -17,6 +17,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	s "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/secret"
 )
@@ -45,18 +46,12 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCustomUsers(ctx context.Context
 
 	var mongoCli mongo.Client
 	if cr.Spec.Sharding.Enabled {
-		var certOK bool
-		certOK, err = r.mongosCertCoversHosts(ctx, cr)
-		if err != nil {
-			return errors.Wrap(err, "check mongos certificate")
-		}
-		if !certOK {
-			log.V(1).Info("Waiting for mongos to serve a certificate valid for its hostnames, skipping custom users")
-			return nil
-		}
 		mongoCli, err = r.mongosClientWithRole(ctx, cr, api.RoleUserAdmin)
 	} else {
 		mongoCli, err = r.mongoClientWithRole(ctx, cr, cr.Spec.Replsets[0], api.RoleUserAdmin)
+	}
+	if errors.Is(err, psmdb.ErrMongosCertOutdated) {
+		return nil
 	}
 	if err != nil {
 		return errors.Wrap(err, "failed to get mongo client")

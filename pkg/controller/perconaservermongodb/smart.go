@@ -193,6 +193,9 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 
 	if sfs.Name == cr.Name+"-"+api.ConfigReplSetName {
 		err = r.disableBalancer(ctx, cr)
+		if errors.Is(err, psmdb.ErrMongosCertOutdated) {
+			return nil
+		}
 		if err != nil {
 			return errors.Wrap(err, "failed to stop balancer")
 		}
