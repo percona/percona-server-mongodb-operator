@@ -20,6 +20,8 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
+	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
 func TestMongoConfigURIFromReplsetAddrs(t *testing.T) {
@@ -432,4 +434,166 @@ func (c serviceImportErrorClient) Get(
 		return errors.New("service import lookup failed")
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestMongosCertCoversHosts(t *testing.T) {
+	t.Parallel()
+
+	caCert, caKey, err := tls.IssueCA()
+	require.NoError(t, err)
+	wildcardSAN := "*.cluster-mongos.database.svc.cluster.local"
+	withoutPerPod, _, err := tls.IssueWithCA([]string{wildcardSAN}, caCert, caKey)
+	require.NoError(t, err)
+	withPerPod, _, err := tls.IssueWithCA([]string{
+		wildcardSAN,
+		"cluster-mongos-0.database.svc.cluster.local",
+		"cluster-mongos-1.database.svc.cluster.local",
+	}, caCert, caKey)
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		tlsMode           api.TLSMode
+		allowInvalidCerts bool
+		userProvidedOnly  bool
+		noServicePerPod   bool
+		noPods            bool
+		noServices        bool
+		updateStrategy    appsv1.StatefulSetUpdateStrategyType
+		cert              []byte
+		outdatedPod       bool
+		want              bool
+		wantErr           bool
+	}{
+		"mongos runs a certificate with its per-pod hostnames": {
+			tlsMode: api.TLSModeRequire,
+			cert:    withPerPod,
+			want:    true,
+		},
+		"mongos runs a certificate without its per-pod hostnames": {
+			tlsMode: api.TLSModeRequire,
+			cert:    withoutPerPod,
+		},
+		"a mongos runs a certificate older than the secret": {
+			tlsMode:     api.TLSModeRequire,
+			cert:        withPerPod,
+			outdatedPod: true,
+		},
+		"hostname verification is disabled": {
+			tlsMode:           api.TLSModeRequire,
+			allowInvalidCerts: true,
+			cert:              withoutPerPod,
+			outdatedPod:       true,
+			want:              true,
+		},
+		"TLS is disabled": {
+			tlsMode:     api.TLSModeDisabled,
+			outdatedPod: true,
+			want:        true,
+		},
+		"a mongos runs an older certificate without per-pod services": {
+			tlsMode:         api.TLSModeRequire,
+			noServicePerPod: true,
+			cert:            withoutPerPod,
+			outdatedPod:     true,
+			want:            true,
+		},
+		// nothing restarts mongos under OnDelete, so waiting would block the cluster indefinitely
+		"OnDelete never restarts mongos": {
+			tlsMode:        api.TLSModeRequire,
+			updateStrategy: appsv1.OnDeleteStatefulSetStrategyType,
+			cert:           withoutPerPod,
+			outdatedPod:    true,
+			want:           true,
+		},
+		"TLS secret is missing": {
+			tlsMode: api.TLSModeRequire,
+			wantErr: true,
+		},
+		// the operator never reissues it, so waiting would never end
+		"user-provided certificate lacks the per-pod hostnames": {
+			tlsMode:          api.TLSModeRequire,
+			userProvidedOnly: true,
+			cert:             withoutPerPod,
+			wantErr:          true,
+		},
+		"mongos is scaled to zero": {
+			tlsMode: api.TLSModeRequire,
+			cert:    withoutPerPod,
+			noPods:  true,
+			want:    true,
+		},
+		"per-pod service is missing": {
+			tlsMode:    api.TLSModeRequire,
+			cert:       withPerPod,
+			noServices: true,
+			wantErr:    true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr := clientTestCluster()
+			// hostname verification is on from 1.24.0
+			cr.Spec.CRVersion = version.Version()
+			cr.Spec.Secrets = &api.SecretsSpec{SSL: "cluster-ssl"}
+			cr.Spec.TLS = &api.TLSSpec{
+				Mode:                     tt.tlsMode,
+				AllowInvalidCertificates: new(tt.allowInvalidCerts),
+			}
+			cr.Spec.Sharding.Enabled = true
+			cr.Spec.Sharding.Mongos = &api.MongosSpec{
+				Size:   2,
+				Expose: api.MongosExpose{ServicePerPod: !tt.noServicePerPod},
+			}
+			if tt.userProvidedOnly {
+				cr.Spec.TLS.CertManagementPolicy = api.CertManagementUserProvidedOnly
+			}
+			cr.Spec.UpdateStrategy = api.SmartUpdateStatefulSetStrategyType
+			if tt.updateStrategy != "" {
+				cr.Spec.UpdateStrategy = tt.updateStrategy
+			}
+
+			var objs []client.Object
+			hash := ""
+			if tt.cert != nil {
+				secret := &corev1.Secret{
+					Name:      api.SSLSecretName(cr),
+					Namespace: cr.Namespace,
+					Data:      map[string][]byte{"tls.crt": tt.cert},
+				}
+				hash = tls.SecretHash(secret)
+				objs = append(objs, secret)
+			}
+			for i := range cr.Spec.Sharding.Mongos.Size {
+				if tt.noPods {
+					break
+				}
+				pod := clientTestPod(cr, fmt.Sprintf("cluster-mongos-%d", i), naming.MongosLabels(cr))
+				pod.Annotations = map[string]string{naming.AnnotationSSLHash: hash}
+				if tt.outdatedPod && i == 0 {
+					pod.Annotations[naming.AnnotationSSLHash] = "outdated-hash"
+				}
+				objs = append(objs, pod)
+				if !tt.noServices {
+					objs = append(objs, clientTestMongosService(cr, pod.Name))
+				}
+			}
+			cl := fake.NewClientBuilder().WithScheme(clientTestScheme(t)).WithObjects(objs...).Build()
+
+			got, err := mongosCertCoversHosts(t.Context(), cl, cr)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+
+			if !tt.want {
+				_, err := MongosClient(t.Context(), cl, cr, clientTestCredentials())
+				require.ErrorIs(t, err, ErrMongosCertOutdated, "MongosClient must not dial mongos")
+			}
+		})
+	}
 }

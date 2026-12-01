@@ -6,6 +6,7 @@ import (
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
@@ -83,8 +84,14 @@ func (r *ReconcilePerconaServerMongoDB) mongoClientWithRole(ctx context.Context,
 	return r.getMongoClientProvider().Mongo(ctx, cr, rs, role, opts...)
 }
 
+// mongosClientWithRole returns psmdb.ErrMongosCertOutdated while mongos runs a certificate without
+// the hostnames the operator dials; callers wait for mongos to restart instead of failing.
 func (r *ReconcilePerconaServerMongoDB) mongosClientWithRole(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
-	return r.getMongoClientProvider().Mongos(ctx, cr, role, opts...)
+	cli, err := r.getMongoClientProvider().Mongos(ctx, cr, role, opts...)
+	if errors.Is(err, psmdb.ErrMongosCertOutdated) {
+		logf.FromContext(ctx).Info("Waiting for mongos to serve a certificate valid for its hostnames")
+	}
+	return cli, err
 }
 
 func (r *ReconcilePerconaServerMongoDB) standaloneClientWithRole(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, role api.SystemUserRole, pod corev1.Pod, opts ...mongo.ConfigOption) (mongo.Client, error) {

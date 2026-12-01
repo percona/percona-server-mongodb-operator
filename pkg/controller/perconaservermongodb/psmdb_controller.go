@@ -2,7 +2,6 @@ package perconaservermongodb
 
 import (
 	"context"
-	"crypto/md5"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -435,6 +434,9 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 
 		if rr.sts.Labels[naming.LabelKubernetesComponent] == "mongod" {
 			err = r.removeRSFromShard(ctx, cr, rr.rsName)
+			if errors.Is(err, psmdb.ErrMongosCertOutdated) {
+				continue
+			}
 			if err != nil {
 				return reconcile.Result{}, errors.Wrapf(err, "failed to remove rs %s", rr.rsName)
 			}
@@ -1145,6 +1147,9 @@ func (r *ReconcilePerconaServerMongoDB) upgradeFCVIfNeeded(ctx context.Context, 
 	}
 
 	err = r.setFCV(ctx, cr, newFCV)
+	if errors.Is(err, psmdb.ErrMongosCertOutdated) {
+		return nil
+	}
 	return errors.Wrap(err, "failed to set FCV")
 }
 
@@ -1830,7 +1835,7 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 		}
 		return nil, errors.Wrapf(err, "get secret/%s", api.SSLSecretName(cr))
 	}
-	annotation[naming.AnnotationSSLHash] = secretHash(sslSecret)
+	annotation[naming.AnnotationSSLHash] = tls.SecretHash(sslSecret)
 	if cr.CompareVersion("1.24.0") >= 0 && cr.TLSEnabled() && cr.Spec.Backup.Enabled {
 		name := tls.CertificatePBMClient(cr).SecretName()
 		secret, err := getSecret(name)
@@ -1850,7 +1855,7 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 		if err != nil {
 			return nil, errors.Wrapf(err, "get secret/%s", name)
 		}
-		annotation[naming.AnnotationPBMTLSHash] = secretHash(secret)
+		annotation[naming.AnnotationPBMTLSHash] = tls.SecretHash(secret)
 	}
 
 	sslInternalSecret, err := getSecret(api.SSLInternalSecretName(cr))
@@ -1877,7 +1882,7 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 		}
 		return nil, errors.Wrapf(err, "get secret/%s", api.SSLInternalSecretName(cr))
 	}
-	annotation[naming.AnnotationSSLInternalHash] = secretHash(sslInternalSecret)
+	annotation[naming.AnnotationSSLInternalHash] = tls.SecretHash(sslInternalSecret)
 
 	cr.Status.AddCondition(api.ClusterCondition{
 		Status: api.ConditionTrue,
@@ -1885,14 +1890,6 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 	})
 
 	return annotation, nil
-}
-
-func secretHash(secret *corev1.Secret) string {
-	if secret == nil {
-		return ""
-	}
-	secretString := fmt.Sprintln(secret.Data)
-	return fmt.Sprintf("%x", md5.Sum([]byte(secretString)))
 }
 
 func (r *ReconcilePerconaServerMongoDB) reconcilePDB(ctx context.Context, cr *api.PerconaServerMongoDB, spec *api.PodDisruptionBudgetSpec, labels map[string]string, namespace string, owner client.Object) error {

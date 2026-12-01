@@ -24,7 +24,6 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
-	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
@@ -695,22 +694,24 @@ func TestReconcileClusterShardMembersDuringPVCShrink(t *testing.T) {
 	}
 }
 
-// Enabling servicePerPod adds per-pod mongos hostnames that the certificate mongos runs doesn't
-// cover until it restarts. Nothing may dial mongos in that window.
+// psmdb.MongosClient returns ErrMongosCertOutdated while mongos runs a certificate without the
+// hostnames the operator dials, e.g. right after servicePerPod is enabled. Callers wait for mongos
+// to restart instead of failing the reconcile.
+var mongosCertTests = map[string]struct {
+	mongosErr error
+	wantErr   bool
+}{
+	"mongos certificate outdated": {mongosErr: psmdb.ErrMongosCertOutdated},
+	"mongos unreachable":          {mongosErr: errors.New("mongos dialed"), wantErr: true},
+}
+
 func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
-	tests := map[string]struct {
-		perPodSAN bool
-		wantDial  bool
-	}{
-		"mongos certificate lacks its per-pod hostname":  {},
-		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
-	}
-	for name, tt := range tests {
+	for name, tt := range mongosCertTests {
 		t.Run(name, func(t *testing.T) {
 			provider := &initMongoClientProvider{
-				mongosErr: errors.New("mongos dialed"),
+				mongosErr: tt.mongosErr,
 				rsClient:  mongoFake.NewClientWithConfig(mongo.RSConfig{Version: 1}),
 			}
 			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
@@ -721,14 +722,15 @@ func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
 				AddedAsShard: new(true),
 			}
 			cr.Status.Mongos = &api.MongosStatus{Status: api.AppStateReady}
-			pod := setupMongosCert(t, r, cr, tt.perPodSAN)
+			pod := setupMongos(t, r, cr)
 
-			_, _, err := r.reconcileCluster(t.Context(), cr, rs, []corev1.Pod{pod})
-			if tt.wantDial {
+			state, _, err := r.reconcileCluster(t.Context(), cr, rs, []corev1.Pod{pod})
+			if tt.wantErr {
 				require.ErrorContains(t, err, "mongos dialed")
 				return
 			}
 			require.NoError(t, err)
+			assert.Equal(t, api.AppStateReady, state)
 		})
 	}
 }
@@ -736,53 +738,115 @@ func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
 func TestDisableBalancerWaitsForMongosCert(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
-	tests := map[string]struct {
-		perPodSAN bool
-		wantDial  bool
-	}{
-		"mongos certificate lacks its per-pod hostname":  {},
-		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
-	}
-	for name, tt := range tests {
+	for name, tt := range mongosCertTests {
 		t.Run(name, func(t *testing.T) {
-			provider := &initMongoClientProvider{mongosErr: errors.New("mongos dialed")}
+			provider := &initMongoClientProvider{mongosErr: tt.mongosErr}
 			r, cr, _ := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
-			setupMongosCert(t, r, cr, tt.perPodSAN)
+			setupMongos(t, r, cr)
 			cr.Spec.Sharding.Balancer.Enabled = new(false)
 			sts := psmdb.MongosStatefulset(cr)
 			sts.Spec.Replicas = new(int32(1))
 			require.NoError(t, r.client.Create(t.Context(), sts))
 
 			err := r.disableBalancerIfNeeded(t.Context(), cr)
-			if tt.wantDial {
+			if tt.wantErr {
 				require.ErrorContains(t, err, "mongos dialed")
 				return
 			}
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestEnableBalancerWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	for name, tt := range mongosCertTests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{mongosErr: tt.mongosErr}
+			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			// the balancer is enabled only once every statefulset is up to date
+			require.NoError(t, r.client.Delete(t.Context(), fakeStatefulset(cr, rs, rs.Size, "rev", naming.ComponentMongod)))
+			pod := setupMongos(t, r, cr)
+			pod.Status = corev1.PodStatus{
+				Phase:             corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: "mongos", Ready: true}},
+			}
+			require.NoError(t, r.client.Status().Update(t.Context(), &pod))
+			sts := psmdb.MongosStatefulset(cr)
+			sts.Spec.Replicas = new(int32(1))
+			require.NoError(t, r.client.Create(t.Context(), sts))
+
+			err := r.enableBalancerIfNeeded(t.Context(), cr)
+			if tt.wantErr {
+				require.ErrorContains(t, err, "mongos dialed")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// fcvClient reports fcv as the cluster's feature compatibility version.
+type fcvClient struct {
+	mongo.Client
+	fcv string
+}
+
+func (c *fcvClient) GetFCV(ctx context.Context) (string, error) {
+	return c.fcv, nil
+}
+
+func TestUpgradeFCVWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	for name, tt := range mongosCertTests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{
+				mongosErr: tt.mongosErr,
+				rsClient:  &fcvClient{Client: mongoFake.NewClient(), fcv: "7.0"},
+			}
+			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			// FCV is set only once every statefulset is up to date
+			require.NoError(t, r.client.Delete(t.Context(), fakeStatefulset(cr, rs, rs.Size, "rev", naming.ComponentMongod)))
+			setupMongos(t, r, cr)
+			cr.Spec.UpgradeOptions.SetFCV = true
+
+			err := r.upgradeFCVIfNeeded(t.Context(), cr, "8.0")
+			if tt.wantErr {
+				require.ErrorContains(t, err, "mongos dialed")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestRemoveRSFromShardWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	provider := &initMongoClientProvider{mongosErr: psmdb.ErrMongosCertOutdated}
+	r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+	setupMongos(t, r, cr)
+
+	// the reconcile skips deleting the replset statefulset on this error and retries
+	err := r.removeRSFromShard(t.Context(), cr, rs.Name)
+	require.ErrorIs(t, err, psmdb.ErrMongosCertOutdated)
 }
 
 func TestReconcileCustomUsersWaitsForMongosCert(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
-	tests := map[string]struct {
-		perPodSAN bool
-		wantDial  bool
-	}{
-		"mongos certificate lacks its per-pod hostname":  {},
-		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
-	}
-	for name, tt := range tests {
+	for name, tt := range mongosCertTests {
 		t.Run(name, func(t *testing.T) {
-			provider := &initMongoClientProvider{mongosErr: errors.New("mongos dialed")}
+			provider := &initMongoClientProvider{mongosErr: tt.mongosErr}
 			r, cr, _ := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
-			setupMongosCert(t, r, cr, tt.perPodSAN)
+			setupMongos(t, r, cr)
 			cr.Status.State = api.AppStateReady
 			cr.Spec.Users = []api.User{{Name: "user", DB: "admin"}}
 
 			err := r.reconcileCustomUsers(t.Context(), cr)
-			if tt.wantDial {
+			if tt.wantErr {
 				require.ErrorContains(t, err, "mongos dialed")
 				return
 			}
@@ -791,48 +855,18 @@ func TestReconcileCustomUsersWaitsForMongosCert(t *testing.T) {
 	}
 }
 
-// setupMongosCert makes cr a requireTLS sharded cluster with one mongos pod behind a per-pod
-// service. The pod runs the current TLS secret, whose certificate covers the pod's per-pod
-// hostname only if perPodSAN is set.
-func setupMongosCert(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB, perPodSAN bool) corev1.Pod {
+// setupMongos makes cr a sharded cluster with one mongos pod.
+func setupMongos(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) corev1.Pod {
 	t.Helper()
 
-	cr.Spec.TLS.AllowInvalidCertificates = new(false)
-	cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
 	cr.Spec.Sharding.Enabled = true
-	cr.Spec.Sharding.Mongos = &api.MongosSpec{
-		Size:   1,
-		Expose: api.MongosExpose{ServicePerPod: true},
-	}
+	cr.Spec.Sharding.Mongos = &api.MongosSpec{Size: 1}
 
-	caCert, caKey, err := tls.IssueCA()
-	require.NoError(t, err)
-	podName := cr.Name + "-mongos-0"
-	sans := []string{"*." + cr.Name + "-mongos." + cr.Namespace + ".svc.cluster.local"}
-	if perPodSAN {
-		sans = append(sans, podName+"."+cr.Namespace+".svc.cluster.local")
-	}
-	tlsCert, _, err := tls.IssueWithCA(sans, caCert, caKey)
-	require.NoError(t, err)
-
-	sslSecret := &corev1.Secret{
-		Name:      api.SSLSecretName(cr),
-		Namespace: cr.Namespace,
-		Data:      map[string][]byte{"tls.crt": tlsCert},
-	}
 	pod := corev1.Pod{
-		Name:        podName,
-		Namespace:   cr.Namespace,
-		Labels:      naming.MongosLabels(cr),
-		Annotations: map[string]string{naming.AnnotationSSLHash: secretHash(sslSecret)},
-	}
-	svc := &corev1.Service{
-		Name:      podName,
+		Name:      cr.Name + "-mongos-0",
 		Namespace: cr.Namespace,
-		Spec:      corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "mongos", Port: 27017}}},
+		Labels:    naming.MongosLabels(cr),
 	}
-	for _, obj := range []client.Object{sslSecret, pod.DeepCopy(), svc} {
-		require.NoError(t, r.client.Create(t.Context(), obj))
-	}
+	require.NoError(t, r.client.Create(t.Context(), pod.DeepCopy()))
 	return pod
 }

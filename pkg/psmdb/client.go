@@ -4,9 +4,13 @@ import (
 	"context"
 
 	"github.com/pkg/errors"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 )
@@ -84,12 +88,70 @@ func MongoConfig(ctx context.Context, cl client.Client, cr *api.PerconaServerMon
 	return conf, nil
 }
 
+// ErrMongosCertOutdated means mongos runs a certificate without the hostnames MongosClient dials,
+// e.g. per-pod services right after servicePerPod is enabled, until the operator reissues the
+// certificate and mongos restarts with it.
+var ErrMongosCertOutdated = errors.New("mongos certificate does not cover its hostnames yet")
+
 func MongosClient(ctx context.Context, k8sclient client.Client, cr *api.PerconaServerMongoDB, c Credentials, opts ...mongo.ConfigOption) (mongo.Client, error) {
+	certOK, err := mongosCertCoversHosts(ctx, k8sclient, cr)
+	if err != nil {
+		return nil, errors.Wrap(err, "check mongos certificate")
+	}
+	if !certOK {
+		return nil, ErrMongosCertOutdated
+	}
+
 	conf, err := MongosConfig(ctx, k8sclient, cr, c, true, cr.Spec.Sharding.Mongos.Expose.ServicePerPod)
 	if err != nil {
 		return nil, errors.Wrap(err, "get mongos config")
 	}
 	return mongo.Dial(ctx, conf, withDefaults(opts)...)
+}
+
+// mongosCertCoversHosts reports whether every mongos pod runs a certificate valid for the hostnames
+// MongosClient dials. Only per-pod services add hostnames a running mongos may lack.
+func mongosCertCoversHosts(ctx context.Context, cl client.Client, cr *api.PerconaServerMongoDB) (bool, error) {
+	if !cr.Spec.Sharding.Enabled || !cr.TLSEnabled() || cr.InvalidCertificatesAllowed() ||
+		!cr.Spec.Sharding.Mongos.Expose.ServicePerPod ||
+		cr.Spec.UpdateStrategy == appsv1.OnDeleteStatefulSetStrategyType {
+		return true, nil
+	}
+
+	pods, err := GetMongosPods(ctx, cl, cr)
+	if err != nil {
+		return false, errors.Wrap(err, "get mongos pods")
+	}
+	if len(pods.Items) == 0 {
+		return true, nil
+	}
+
+	secret := new(corev1.Secret)
+	if err := cl.Get(ctx, types.NamespacedName{Name: api.SSLSecretName(cr), Namespace: cr.Namespace}, secret); err != nil {
+		return false, errors.Wrapf(err, "get secret/%s", api.SSLSecretName(cr))
+	}
+
+	hash := tls.SecretHash(secret)
+	for _, pod := range pods.Items {
+		if pod.Annotations[naming.AnnotationSSLHash] != hash {
+			return false, nil
+		}
+	}
+
+	hosts, err := GetMongosAddrs(ctx, cl, cr, true, true)
+	if err != nil {
+		return false, errors.Wrap(err, "get mongos addrs")
+	}
+
+	covered, err := tls.CertCoversHosts(secret.Data["tls.crt"], hosts)
+	if err != nil || covered {
+		return covered, err
+	}
+	// the operator never reissues a user-provided certificate, so waiting would never end
+	if cr.Spec.TLS.CertManagementPolicy == api.CertManagementUserProvidedOnly {
+		return false, errors.Errorf("secret/%s does not cover mongos hosts %v", api.SSLSecretName(cr), hosts)
+	}
+	return false, nil
 }
 
 func MongosConfig(ctx context.Context, cl client.Client, cr *api.PerconaServerMongoDB, c Credentials, useInternalAddr, servicePerPod bool) (*mongo.Config, error) {

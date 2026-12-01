@@ -1554,6 +1554,7 @@ type shrinkMongoProvider struct {
 	rsRetryDials  int
 	dialErr       error
 	statusErr     error
+	mongosErr     error
 }
 
 func (p *shrinkMongoProvider) Mongo(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
@@ -1572,6 +1573,9 @@ func (p *shrinkMongoProvider) Mongo(ctx context.Context, cr *api.PerconaServerMo
 }
 
 func (p *shrinkMongoProvider) Mongos(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
+	if p.mongosErr != nil {
+		return nil, p.mongosErr
+	}
 	return &shrinkMongoClient{Client: mongoFake.NewClient(), p: p}, nil
 }
 
@@ -2601,6 +2605,39 @@ func TestShrinkPreflightSavesStateBeforeDeletingStatefulSet(t *testing.T) {
 
 		_, ok := sc.cr.GetPVCShrinkState(sc.sts.Name)
 		assert.False(t, ok, "state must not stay in memory")
+		vct := sc.sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
+		assert.Equal(t, actual.String(), vct.String(), "claim template must be reverted")
+		require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(sc.sts), &appsv1.StatefulSet{}), "statefulset must not be deleted")
+	})
+
+	t.Run("config server shrink starts once the balancer stops", func(t *testing.T) {
+		t.Parallel()
+		r, sc := mongosShrinkFixture(t, requested)
+		sc.component = naming.ComponentConfigSrv
+		r.mongoClientProvider = &shrinkMongoProvider{}
+
+		require.NoError(t, r.shrinkPreflight(t.Context(), sc, requested, actual))
+
+		stored := &api.PerconaServerMongoDB{}
+		require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(sc.cr), stored))
+		_, ok := stored.GetPVCShrinkState(sc.sts.Name)
+		assert.True(t, ok, "shrink state must be saved")
+		err := r.client.Get(t.Context(), client.ObjectKeyFromObject(sc.sts), &appsv1.StatefulSet{})
+		assert.True(t, k8serrors.IsNotFound(err), "statefulset must be deleted, got %v", err)
+	})
+
+	t.Run("outdated mongos certificate defers the shrink", func(t *testing.T) {
+		t.Parallel()
+		r, sc := mongosShrinkFixture(t, requested)
+		sc.component = naming.ComponentConfigSrv
+		r.mongoClientProvider = &shrinkMongoProvider{mongosErr: psmdb.ErrMongosCertOutdated}
+
+		require.NoError(t, r.shrinkPreflight(t.Context(), sc, requested, actual))
+
+		stored := &api.PerconaServerMongoDB{}
+		require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(sc.cr), stored))
+		_, ok := stored.GetPVCShrinkState(sc.sts.Name)
+		assert.False(t, ok, "shrink must not start")
 		vct := sc.sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
 		assert.Equal(t, actual.String(), vct.String(), "claim template must be reverted")
 		require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(sc.sts), &appsv1.StatefulSet{}), "statefulset must not be deleted")

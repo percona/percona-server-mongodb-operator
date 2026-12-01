@@ -31,6 +31,7 @@ import (
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/clustersync"
 	clustersyncclient "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/clustersync/client"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util"
@@ -177,6 +178,10 @@ func (r *ReconcilePerconaServerMongoDBClusterSync) Reconcile(ctx context.Context
 	}
 
 	targetCreds, err := r.ensureSyncTargetUser(ctx, cr, target)
+	if errors.Is(err, psmdb.ErrMongosCertOutdated) {
+		log.Info("Waiting for target mongos to serve a certificate valid for its hostnames")
+		return reconcile.Result{RequeueAfter: requeueInterval}, nil
+	}
 	if err != nil {
 		log.Info("ensure sync target user failed, surfacing in status", "err", err.Error())
 		return r.requeueWithStatusError(ctx, cr, errors.Wrap(err, "ensure sync target user"))

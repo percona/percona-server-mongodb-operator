@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/clustersync"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 )
@@ -325,6 +326,13 @@ func TestEnsureSyncTargetUser(t *testing.T) {
 			dialErr:    boom,
 			wantDialed: true,
 			wantErrMsg: "connect to target cluster: apiserver down",
+		},
+		// Reconcile waits on this error instead of surfacing it in status
+		"outdated target mongos certificate stays detectable": {
+			existing:    userSecret(complete, nil),
+			dialErr:     psmdb.ErrMongosCertOutdated,
+			wantDialed:  true,
+			wantErrKind: func(err error) bool { return errors.Is(err, psmdb.ErrMongosCertOutdated) },
 		},
 		"mongo user failure is returned and the client is still closed": {
 			existing:   userSecret(complete, nil),

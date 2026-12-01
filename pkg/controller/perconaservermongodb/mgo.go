@@ -287,18 +287,10 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCluster(ctx context.Context, cr
 			cr.Status.Mongos != nil &&
 			cr.Status.Mongos.Status == api.AppStateReady:
 
-			// mongos can't be reached through hostnames missing from the certificate it runs,
-			// e.g. per-pod services right after servicePerPod is enabled
-			certOK, err := r.mongosCertCoversHosts(ctx, cr)
-			if err != nil {
-				return api.AppStateError, nil, errors.Wrap(err, "check mongos certificate")
-			}
-			if !certOK {
-				log.V(1).Info("Waiting for mongos to serve a certificate valid for its hostnames", "replset", replset.Name)
+			mongosSession, err := r.mongosClientWithRole(ctx, cr, api.RoleClusterAdmin)
+			if errors.Is(err, psmdb.ErrMongosCertOutdated) {
 				break
 			}
-
-			mongosSession, err := r.mongosClientWithRole(ctx, cr, api.RoleClusterAdmin)
 			if err != nil {
 				return api.AppStateError, nil, errors.Wrap(err, "failed to get mongos connection")
 			}
@@ -330,7 +322,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCluster(ctx context.Context, cr
 
 			if !in {
 				log.Info("adding rs to shard", "rs", rsName)
-				err := r.handleRsAddToShard(ctx, cr, replset, pods.Items[0], mongosPods[0])
+				err := r.handleRsAddToShard(ctx, cr, mongosSession, replset, pods.Items[0], mongosPods[0])
 				if err != nil {
 					return api.AppStateError, nil, errors.Wrap(err, "add shard")
 				}
@@ -729,7 +721,7 @@ func (r *ReconcilePerconaServerMongoDB) removeRSFromShard(ctx context.Context, c
 
 	cli, err := r.mongosClientWithRole(ctx, cr, api.RoleClusterAdmin)
 	if err != nil {
-		return errors.Errorf("failed to get mongos connection: %v", err)
+		return errors.Wrap(err, "get mongos connection")
 	}
 
 	defer func() {
@@ -762,7 +754,7 @@ func (r *ReconcilePerconaServerMongoDB) removeRSFromShard(ctx context.Context, c
 	}
 }
 
-func (r *ReconcilePerconaServerMongoDB) handleRsAddToShard(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec, rspod corev1.Pod,
+func (r *ReconcilePerconaServerMongoDB) handleRsAddToShard(ctx context.Context, cr *api.PerconaServerMongoDB, cli mongo.Client, replset *api.ReplsetSpec, rspod corev1.Pod,
 	mongosPod corev1.Pod,
 ) error {
 	if !isContainerAndPodRunning(rspod, "mongod") || !isPodReady(rspod) {
@@ -776,18 +768,6 @@ func (r *ReconcilePerconaServerMongoDB) handleRsAddToShard(ctx context.Context, 
 	if err != nil {
 		return errors.Wrapf(err, "get rsPod %s host", rspod.Name)
 	}
-
-	cli, err := r.mongosClientWithRole(ctx, cr, api.RoleClusterAdmin)
-	if err != nil {
-		return errors.Wrap(err, "failed to get mongos client")
-	}
-
-	defer func() {
-		err := cli.Disconnect(ctx)
-		if err != nil {
-			logf.FromContext(ctx).Error(err, "failed to close mongos connection")
-		}
-	}()
 
 	rsName := replset.Name
 	name, err := replset.CustomReplsetName()

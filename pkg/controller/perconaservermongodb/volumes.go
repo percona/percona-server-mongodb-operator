@@ -909,7 +909,12 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 
 	// Disable balancer for sharded clusters when shrinking shard or configsvr
 	if sc.cr.Spec.Sharding.Enabled && (sc.component == naming.ComponentMongod || sc.component == naming.ComponentConfigSrv) {
-		if err := r.disableBalancer(ctx, sc.cr); err != nil {
+		err := r.disableBalancer(ctx, sc.cr)
+		if errors.Is(err, psmdb.ErrMongosCertOutdated) {
+			revertVCT()
+			return nil
+		}
+		if err != nil {
 			return errors.Wrap(err, "disable balancer for PVC shrink")
 		}
 	}
