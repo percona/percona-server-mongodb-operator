@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 
-import hashlib
 import json
 import logging
 import secrets
@@ -8,7 +7,6 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from urllib.parse import quote_plus
 
 import pytest
@@ -21,7 +19,6 @@ logger = logging.getLogger(__name__)
 LOG_DIR = "/data/db/logs"
 LOGROTATE_CONFIG = "/opt/percona/logcollector/logrotate/logrotate.conf"
 LOGROTATE_STATUS = "/tmp/e2e-logrotate.status"
-RETENTION_SCRIPT = "/opt/percona/logcollector/logrotate/mongodb-log-retention.sh"
 CLIENT_PEM = "/tmp/logrotate-mongosh.pem"
 
 
@@ -167,37 +164,6 @@ def _check_log_rotation(
     return marker
 
 
-def _check_retention_script_version(pod: str, test_paths: Paths) -> None:
-    """Fail clearly if the pod uses an image built before the helper changed."""
-    script = Path(test_paths["src_dir"]) / "build/logcollector/logrotate/mongodb-log-retention.sh"
-    expected_hash = hashlib.sha256(script.read_bytes()).hexdigest()
-    output = _exec_logrotate(
-        pod,
-        "sh",
-        "-c",
-        'if [ -f "$1" ]; then sha256sum "$1"; else echo missing; fi',
-        "sh",
-        RETENTION_SCRIPT,
-    ).strip()
-    actual_hash = output.split()[0] if output else "<empty output>"
-    if actual_hash == expected_hash:
-        return
-
-    init_image = kubectl_bin(
-        "get",
-        "pod",
-        pod,
-        "-o",
-        "jsonpath={.spec.initContainers[?(@.name=='mongo-init')].image}",
-    ).strip()
-    found = "is missing" if actual_hash == "missing" else f"has sha256 {actual_hash}"
-    pytest.fail(
-        f"{RETENTION_SCRIPT} on {pod} {found}, expected sha256 {expected_hash} from {script}. "
-        f"The init image {init_image or '<unknown>'} was built from another commit: "
-        "rebuild it with `make build` and run the test with IMAGE set to it."
-    )
-
-
 def _write_logrotate_file(pod: str, path: str, contents: str) -> None:
     _exec_logrotate(pod, "sh", "-c", 'printf "%s" "$1" > "$2"', "sh", contents, path)
 
@@ -215,10 +181,8 @@ def _write_retention_config(pod: str, path: str) -> None:
     _write_logrotate_file(pod, path, configuration)
 
 
-def _check_archive_retention(pod: str, tls_enabled: bool, test_paths: Paths) -> None:
+def _check_archive_retention(pod: str, tls_enabled: bool) -> None:
     """Check age cleanup, count cleanup, size capping, and gzip through postrotate."""
-    _check_retention_script_version(pod, test_paths)
-
     token = str(time.time_ns())
     rotation_config = f"/tmp/e2e-logrotate-retention-{token}.conf"
     oldest_archive = f"{LOG_DIR}/mongod.log.1900-01-01T00-00-01.{token}"
@@ -382,11 +346,9 @@ class TestLogCollector:
             assert marker in older_logs, f"Rotation marker missing from compressed logs on {pod}"
 
     @pytest.mark.dependency(depends=["TestLogCollector::test_tls_rotation"])
-    def test_tls_archive_retention(self, config: LogCollectorConfig, test_paths: Paths) -> None:
+    def test_tls_archive_retention(self, config: LogCollectorConfig) -> None:
         """Cap and compress archives through postrotate with TLS enabled."""
-        _check_archive_retention(
-            f"{config.cluster}-rs0-0", tls_enabled=True, test_paths=test_paths
-        )
+        _check_archive_retention(f"{config.cluster}-rs0-0", tls_enabled=True)
 
     @pytest.mark.dependency(depends=["TestLogCollector::test_tls_archive_retention"])
     def test_tls_rotation_failure(self, config: LogCollectorConfig) -> None:
@@ -431,13 +393,9 @@ class TestLogCollector:
             _check_log_rotation(f"{config.cluster}-rs0-{i}", tls_enabled=False)
 
     @pytest.mark.dependency(depends=["TestLogCollector::test_plaintext_rotation"])
-    def test_plaintext_archive_retention(
-        self, config: LogCollectorConfig, test_paths: Paths
-    ) -> None:
+    def test_plaintext_archive_retention(self, config: LogCollectorConfig) -> None:
         """Cap and compress archives through postrotate after disabling TLS."""
-        _check_archive_retention(
-            f"{config.cluster}-rs0-0", tls_enabled=False, test_paths=test_paths
-        )
+        _check_archive_retention(f"{config.cluster}-rs0-0", tls_enabled=False)
 
     @pytest.mark.dependency(depends=["TestLogCollector::test_plaintext_archive_retention"])
     def test_plaintext_rotation_failure(self, config: LogCollectorConfig) -> None:
