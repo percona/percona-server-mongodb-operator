@@ -1295,17 +1295,23 @@ pipeline {
                     def branches = [:]
                     def clusters = neededClusterCount()
                     echo "Creating ${clusters} of up to ${clusterCount} clusters for ${countSkippedTests()} tests"
-                    for (int i = 1; i <= clusters; i++) {
+                    // Every cluster stage is declared in every build, so the stage view keeps the same
+                    // columns; the clusters that are not needed show as skipped.
+                    for (int i = 1; i <= clusterCount; i++) {
                         def cluster = "cluster${i}".toString()
+                        def needed = i <= clusters
                         branches[cluster] = {
                             stage(cluster) {
-                                clusterRunner(cluster)
+                                if (needed) {
+                                    clusterRunner(cluster)
+                                } else {
+                                    echo "Skipping ${cluster}: the tests left to run need ${clusters} clusters"
+                                    org.jenkinsci.plugins.pipeline.modeldefinition.Utils.markStageSkippedForConditional(cluster)
+                                }
                             }
                         }
                     }
-                    if (branches) {
-                        parallel branches
-                    }
+                    parallel branches
                 }
             }
         }
