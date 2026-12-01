@@ -1277,7 +1277,6 @@ func TestMongosCertCoversHosts(t *testing.T) {
 				objs = append(objs, secret)
 			}
 
-			pods := make([]corev1.Pod, 0, cr.Spec.Sharding.Mongos.Size)
 			for i := range cr.Spec.Sharding.Mongos.Size {
 				pod := corev1.Pod{
 					Name:        fmt.Sprintf("test-cluster-mongos-%d", i),
@@ -1288,8 +1287,7 @@ func TestMongosCertCoversHosts(t *testing.T) {
 				if tt.outdatedPod && i == 0 {
 					pod.Annotations[naming.AnnotationSSLHash] = "outdated-hash"
 				}
-				pods = append(pods, pod)
-				objs = append(objs, pod.DeepCopy(), &corev1.Service{
+				objs = append(objs, &pod, &corev1.Service{
 					Name:      pod.Name,
 					Namespace: cr.Namespace,
 					Spec: corev1.ServiceSpec{
@@ -1299,7 +1297,7 @@ func TestMongosCertCoversHosts(t *testing.T) {
 			}
 			r := buildFakeClient(objs...)
 
-			got, err := r.mongosCertCoversHosts(t.Context(), cr, pods)
+			got, err := r.mongosCertCoversHosts(t.Context(), cr)
 			if tt.wantErr {
 				require.Error(t, err)
 				return

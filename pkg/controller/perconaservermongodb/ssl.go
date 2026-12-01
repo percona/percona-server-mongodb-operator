@@ -254,8 +254,16 @@ func (r *ReconcilePerconaServerMongoDB) updateMongosFirstIfTLSOutdated(ctx conte
 // mongosCertCoversHosts reports whether every mongos pod runs a certificate valid for the hostnames
 // the operator dials. The cached secret is enough: pods are stamped with hashes of the same cache,
 // so a stale secret either differs from their hash or lacks the hostnames the spec just added.
-func (r *ReconcilePerconaServerMongoDB) mongosCertCoversHosts(ctx context.Context, cr *api.PerconaServerMongoDB, pods []corev1.Pod) (bool, error) {
-	if !cr.Spec.Sharding.Enabled || len(pods) == 0 || !cr.TLSEnabled() || cr.InvalidCertificatesAllowed() {
+func (r *ReconcilePerconaServerMongoDB) mongosCertCoversHosts(ctx context.Context, cr *api.PerconaServerMongoDB) (bool, error) {
+	if !cr.Spec.Sharding.Enabled || !cr.TLSEnabled() || cr.InvalidCertificatesAllowed() {
+		return true, nil
+	}
+
+	pods, err := r.getMongosPods(ctx, cr)
+	if err != nil {
+		return false, errors.Wrap(err, "get mongos pods")
+	}
+	if len(pods.Items) == 0 {
 		return true, nil
 	}
 
@@ -265,7 +273,7 @@ func (r *ReconcilePerconaServerMongoDB) mongosCertCoversHosts(ctx context.Contex
 	}
 
 	hash := secretHash(secret)
-	for _, pod := range pods {
+	for _, pod := range pods.Items {
 		if pod.Annotations[naming.AnnotationSSLHash] != hash {
 			return false, nil
 		}
