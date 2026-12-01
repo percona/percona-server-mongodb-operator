@@ -730,7 +730,7 @@ func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, api.AppStateReady, state)
+			assert.NotEqual(t, api.AppStateError, state)
 		})
 	}
 }

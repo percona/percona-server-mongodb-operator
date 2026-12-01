@@ -522,11 +522,11 @@ func TestMongosCertCoversHosts(t *testing.T) {
 			noPods:  true,
 			want:    true,
 		},
+		// the reconcile creates the service, so MongosClient waits instead of dialing an empty host
 		"per-pod service is missing": {
 			tlsMode:    api.TLSModeRequire,
 			cert:       withPerPod,
 			noServices: true,
-			wantErr:    true,
 		},
 	}
 
