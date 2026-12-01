@@ -124,6 +124,16 @@ func (r *ReconcilePerconaServerMongoDB) disableBalancerIfNeeded(ctx context.Cont
 		cr.Spec.Unmanaged {
 		return nil
 	}
+
+	certOK, err := r.mongosCertCoversHosts(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "check mongos certificate")
+	}
+	if !certOK {
+		logf.FromContext(ctx).V(1).Info("Waiting for mongos to serve a certificate valid for its hostnames, skipping balancer disable")
+		return nil
+	}
+
 	return r.disableBalancer(ctx, cr)
 }
 
