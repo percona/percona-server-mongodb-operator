@@ -88,9 +88,7 @@ func MongoConfig(ctx context.Context, cl client.Client, cr *api.PerconaServerMon
 	return conf, nil
 }
 
-// ErrMongosCertOutdated means mongos runs a certificate without the hostnames MongosClient dials,
-// e.g. per-pod services right after servicePerPod is enabled, until the operator reissues the
-// certificate and mongos restarts with it.
+// ErrMongosCertOutdated means mongos runs a certificate without the hostnames MongosClient dials.
 var ErrMongosCertOutdated = errors.New("mongos certificate does not cover its hostnames yet")
 
 func MongosClient(ctx context.Context, k8sclient client.Client, cr *api.PerconaServerMongoDB, c Credentials, opts ...mongo.ConfigOption) (mongo.Client, error) {
@@ -109,8 +107,7 @@ func MongosClient(ctx context.Context, k8sclient client.Client, cr *api.PerconaS
 	return mongo.Dial(ctx, conf, withDefaults(opts)...)
 }
 
-// mongosCertCoversHosts reports whether every mongos pod runs a certificate valid for the hostnames
-// MongosClient dials. Only per-pod services add hostnames a running mongos may lack.
+// mongosCertCoversHosts reports whether every mongos pod runs a certificate valid for its hostnames.
 func mongosCertCoversHosts(ctx context.Context, cl client.Client, cr *api.PerconaServerMongoDB) (bool, error) {
 	if !cr.Spec.Sharding.Enabled || !cr.TLSEnabled() || cr.InvalidCertificatesAllowed() ||
 		!cr.Spec.Sharding.Mongos.Expose.ServicePerPod ||
@@ -147,7 +144,7 @@ func mongosCertCoversHosts(ctx context.Context, cl client.Client, cr *api.Percon
 	if err != nil || covered {
 		return covered, err
 	}
-	// the operator never reissues a user-provided certificate, so waiting would never end
+	// the operator never reissues a user-provided certificate
 	if cr.Spec.TLS.CertManagementPolicy == api.CertManagementUserProvidedOnly {
 		return false, errors.Errorf("secret/%s does not cover mongos hosts %v", api.SSLSecretName(cr), hosts)
 	}

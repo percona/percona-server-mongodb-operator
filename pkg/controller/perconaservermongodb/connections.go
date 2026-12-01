@@ -84,8 +84,6 @@ func (r *ReconcilePerconaServerMongoDB) mongoClientWithRole(ctx context.Context,
 	return r.getMongoClientProvider().Mongo(ctx, cr, rs, role, opts...)
 }
 
-// mongosClientWithRole returns psmdb.ErrMongosCertOutdated while mongos runs a certificate without
-// the hostnames the operator dials; callers wait for mongos to restart instead of failing.
 func (r *ReconcilePerconaServerMongoDB) mongosClientWithRole(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
 	cli, err := r.getMongoClientProvider().Mongos(ctx, cr, role, opts...)
 	if errors.Is(err, psmdb.ErrMongosCertOutdated) {

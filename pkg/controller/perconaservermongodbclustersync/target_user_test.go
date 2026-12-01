@@ -327,7 +327,6 @@ func TestEnsureSyncTargetUser(t *testing.T) {
 			wantDialed: true,
 			wantErrMsg: "connect to target cluster: apiserver down",
 		},
-		// Reconcile waits on this error instead of surfacing it in status
 		"outdated target mongos certificate stays detectable": {
 			existing:    userSecret(complete, nil),
 			dialErr:     psmdb.ErrMongosCertOutdated,

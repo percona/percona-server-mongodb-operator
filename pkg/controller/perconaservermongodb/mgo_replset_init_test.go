@@ -694,9 +694,7 @@ func TestReconcileClusterShardMembersDuringPVCShrink(t *testing.T) {
 	}
 }
 
-// psmdb.MongosClient returns ErrMongosCertOutdated while mongos runs a certificate without the
-// hostnames the operator dials, e.g. right after servicePerPod is enabled. Callers wait for mongos
-// to restart instead of failing the reconcile.
+// Callers wait on psmdb.ErrMongosCertOutdated instead of failing the reconcile.
 var mongosCertTests = map[string]struct {
 	mongosErr error
 	wantErr   bool
@@ -787,7 +785,6 @@ func TestEnableBalancerWaitsForMongosCert(t *testing.T) {
 	}
 }
 
-// fcvClient reports fcv as the cluster's feature compatibility version.
 type fcvClient struct {
 	mongo.Client
 	fcv string
@@ -829,7 +826,6 @@ func TestRemoveRSFromShardWaitsForMongosCert(t *testing.T) {
 	r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
 	setupMongos(t, r, cr)
 
-	// the reconcile skips deleting the replset statefulset on this error and retries
 	err := r.removeRSFromShard(t.Context(), cr, rs.Name)
 	require.ErrorIs(t, err, psmdb.ErrMongosCertOutdated)
 }
@@ -855,7 +851,6 @@ func TestReconcileCustomUsersWaitsForMongosCert(t *testing.T) {
 	}
 }
 
-// setupMongos makes cr a sharded cluster with one mongos pod.
 func setupMongos(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) corev1.Pod {
 	t.Helper()
 

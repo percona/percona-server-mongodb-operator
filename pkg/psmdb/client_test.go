@@ -497,7 +497,6 @@ func TestMongosCertCoversHosts(t *testing.T) {
 			outdatedPod:     true,
 			want:            true,
 		},
-		// nothing restarts mongos under OnDelete, so waiting would block the cluster indefinitely
 		"OnDelete never restarts mongos": {
 			tlsMode:        api.TLSModeRequire,
 			updateStrategy: appsv1.OnDeleteStatefulSetStrategyType,
@@ -509,7 +508,6 @@ func TestMongosCertCoversHosts(t *testing.T) {
 			tlsMode: api.TLSModeRequire,
 			wantErr: true,
 		},
-		// the operator never reissues it, so waiting would never end
 		"user-provided certificate lacks the per-pod hostnames": {
 			tlsMode:          api.TLSModeRequire,
 			userProvidedOnly: true,
