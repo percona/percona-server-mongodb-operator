@@ -17,12 +17,18 @@ import groovy.transform.Field
 //   this commit, so it reruns only the failed ones (like Build Now).
 // - Merge gate: with the label, a push build without a passed e2e run on its commit ends UNSTABLE,
 //   so the required Jenkins check is not green until a /run (or /retest) build passes on that commit.
+//   A push that changes only .e2eignore files keeps the previous green result.
+// - A test that failed on a PR keeps every later e2e build of the PR UNSTABLE until the test passes,
+//   also on a later commit, so a /run of other tests cannot hide the failure. Failures of tests that
+//   are no longer in the PR suite (renamed or removed) are ignored.
 // - A new build stops the running one (abortPrevious), so the trigger matches only well-formed
 //   commands; a typo such as "/run Arbiter" starts nothing. Unknown test or group names get a reply.
 @Field String targetedTestsLabel = 'only-targeted-e2e-tests'
 @Field def requestedTests = []
 @Field def requestedGroups = []
 @Field boolean waitingForTargetedRun = false
+@Field def failedEarlierOnPR = []
+@Field def prSuiteTests = []
 
 boolean isCommentBuild() {
     return env.GITHUB_COMMENT != null
@@ -107,6 +113,45 @@ void readRunComment() {
 // Marks a commit on which a build ran e2e tests and all of them passed. "_" never occurs in test names.
 String e2ePassedMarker() {
     return "${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}_e2e-passed"
+}
+
+// Failure markers are kept per PR, not per commit: a test that failed on any commit of the PR stays
+// listed until it passes, so a new push does not forget earlier failures.
+String failedTestsPath() {
+    return "s3://percona-jenkins-artifactory/${JOB_NAME}/failed-tests/"
+}
+
+void markTestFailed(String testName) {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh """
+            touch failed-${testName}
+            aws s3 cp --quiet failed-${testName} ${failedTestsPath()}${testName} || :
+        """
+    }
+}
+
+void clearTestFailed(String testName) {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh "aws s3 rm --quiet ${failedTestsPath()}${testName} || :"
+    }
+}
+
+// Tests of the current PR suite whose latest run on this PR failed, in this build or an earlier one.
+List failedTestsOnPR() {
+    def out = ''
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        out = sh(script: "aws s3 ls ${failedTestsPath()} || :", returnStdout: true).trim()
+    }
+    def failed = []
+    for (line in out.split('\n')) {
+        def parts = line.trim().tokenize(' ')
+        if (parts && prSuiteTests.contains(parts[-1])) {
+            failed.add(parts[-1])
+        } else if (parts && parts.size() == 4) {
+            echo "Ignoring the failure of ${parts[-1]}: it is not in the PR suite anymore."
+        }
+    }
+    return failed
 }
 
 boolean e2ePassedOnCommit() {
@@ -385,6 +430,7 @@ void initTests() {
         return output.split('\n').findAll { it }
     }
     def records = selectTests('')
+    prSuiteTests = records
 
     if (isTargetedRun()) {
         def suite = "the PR suite for GKE, cluster-wide, MongoDB ${mongoVersion}"
@@ -751,6 +797,7 @@ BASH
             """
         }
         pushArtifactFile("${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}-$testName")
+        clearTestFailed(testName)
         tests[TEST_ID]["result"] = "passed"
     }
     catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
@@ -764,6 +811,7 @@ BASH
             echo "Test $testName timed out after ${elapsedMin} minutes!"
             collectDebugLogs(testName, clusterSuffix)
             tests[TEST_ID]["result"] = "error"
+            markTestFailed(testName)
             currentBuild.result = 'FAILURE'
         } else {
             echo "Test $testName was interrupted (build aborted/superseded)!"
@@ -785,6 +833,7 @@ BASH
             collectDebugLogs(testName, clusterSuffix)
             tests[TEST_ID]["result"] = "failure"
         }
+        markTestFailed(testName)
         currentBuild.result = 'FAILURE'
     }
     finally {
@@ -930,10 +979,16 @@ void checkE2EIgnoreFiles() {
     needToRunTests = !changedFiles.every{changed -> excludedFilesRegex.any{regex -> changed ==~ regex}}
 
     if (skipRequested()) {
+        def ignoredOnly = !needToRunTests
         needToRunTests = false
         if (!hasLabel('skip-e2e-tests')) {
-            requireTargetedRun()
+            if (ignoredOnly && currentBuild.previousBuild?.result == 'SUCCESS') {
+                echo "All changed files are e2eignore files, and the previous build passed. Keeping the PR check green."
+            } else {
+                requireTargetedRun()
+            }
         }
+        recordProcessedCommit(lastProcessedCommitFile)
         return
     }
     if (needToRunTests) {
@@ -948,6 +1003,10 @@ void checkE2EIgnoreFiles() {
         }
     }
 
+    recordProcessedCommit(lastProcessedCommitFile)
+}
+
+void recordProcessedCommit(String lastProcessedCommitFile) {
     sh """
         echo \$(git rev-parse HEAD) > $lastProcessedCommitFile
     """
@@ -1139,8 +1198,15 @@ pipeline {
             script {
                 echo "CLUSTER ASSIGNMENTS\n" + tests.toString().replace("], ","]\n").replace("]]","]").replaceFirst("\\[","")
 
-                if (needToRunTests && tests && tests.every { it.result == 'passed' } && (currentBuild.result == null || currentBuild.result == 'SUCCESS')) {
-                    pushArtifactFile(e2ePassedMarker())
+                if (needToRunTests && (currentBuild.result == null || currentBuild.result == 'SUCCESS')) {
+                    failedEarlierOnPR = failedTestsOnPR()
+                    if (failedEarlierOnPR) {
+                        currentBuild.result = 'UNSTABLE'
+                        currentBuild.description = "Failed earlier on this PR: ${failedEarlierOnPR.join(', ')}"
+                        echo "Tests that failed earlier on this PR and have not passed since: ${failedEarlierOnPR.join(', ')}. The PR check stays failed until they pass."
+                    } else if (tests && tests.every { it.result == 'passed' }) {
+                        pushArtifactFile(e2ePassedMarker())
+                    }
                 }
 
                 if (currentBuild.result != null && currentBuild.result != 'SUCCESS' && currentBuild.nextBuild == null && !waitingForTargetedRun) {
@@ -1177,6 +1243,9 @@ pipeline {
 
                         unstash 'IMAGE'
                         def IMAGE = sh(returnStdout: true, script: "cat results/docker/TAG").trim()
+                        if (failedEarlierOnPR) {
+                            TestsReport = "Failed earlier on this PR and not passed since: ${failedEarlierOnPR.join(', ')}. The PR check stays failed until they pass. To rerun them, comment:\r\n\r\n```\r\n/run ${failedEarlierOnPR.join(' ')}\r\n```\r\n\r\n" + TestsReport
+                        }
                         if (isTargetedRun()) {
                             TestsReport = "Selected tests only, started by `/run` from @${env.GITHUB_COMMENT_AUTHOR}. Other tests did not run in this build.\r\n\r\n" + TestsReport
                         }

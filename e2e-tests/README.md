@@ -154,10 +154,10 @@ Rules:
 
 Labels:
 
-- `only-targeted-e2e-tests`: push builds skip e2e tests. The required Jenkins check stays failed until a `/run` or `/retest` build passes on the PR's latest commit, so every new push needs a new run before merge.
+- `only-targeted-e2e-tests`: push builds skip e2e tests. The required Jenkins check stays failed until a `/run` or `/retest` build passes on the PR's latest commit, so every new push needs a new run before merge. A push that changes only `.e2eignore` files (docs, README) keeps the previous green result.
 - `skip-e2e-tests`: push builds skip e2e tests, with no merge gate.
 
-The test report comment on the PR says when a build ran selected tests only.
+A test that failed on a PR keeps the Jenkins check failed until it passes, also after new pushes and when a later `/run` of other tests passes. The test report comment lists these tests with a `/run` command to rerun them. Failures of tests that are no longer in the PR suite (renamed or removed) are ignored. The report also says when a build ran selected tests only.
 
 ## Python development setup
 
