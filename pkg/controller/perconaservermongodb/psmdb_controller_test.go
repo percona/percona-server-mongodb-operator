@@ -647,15 +647,18 @@ func TestHandleShardingToggleConditionNotInCache(t *testing.T) {
 		require.ErrorIs(t, err, errShardingConditionNotInCache)
 	})
 
-	withoutBackups := func() *psmdbv1.PerconaServerMongoDB {
-		c := cr.DeepCopy()
+	// withoutBackups reads the cluster like the reconcile does, so status writes carry its resourceVersion.
+	withoutBackups := func(t *testing.T, r *ReconcilePerconaServerMongoDB) *psmdbv1.PerconaServerMongoDB {
+		t.Helper()
+		c := new(psmdbv1.PerconaServerMongoDB)
+		require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(cr), c))
 		c.Spec.Backup.Enabled = false
 		return c
 	}
 
 	t.Run("backups disabled, condition appears in cache", func(t *testing.T) {
 		r := staleCache(2)
-		c := withoutBackups()
+		c := withoutBackups(t, r)
 		require.NoError(t, r.handleShardingToggle(ctx, c))
 		assert.False(t, c.Spec.Pause)
 
@@ -665,7 +668,8 @@ func TestHandleShardingToggleConditionNotInCache(t *testing.T) {
 	})
 
 	t.Run("backups disabled, condition never appears in cache", func(t *testing.T) {
-		err := staleCache(100).handleShardingToggle(ctx, withoutBackups())
+		r := staleCache(100)
+		err := r.handleShardingToggle(ctx, withoutBackups(t, r))
 		require.ErrorIs(t, err, errShardingConditionNotInCache)
 	})
 }
@@ -693,6 +697,8 @@ func TestHandleShardingToggleWithBackupsDisabled(t *testing.T) {
 	}
 	r := buildFakeClient(cr.DeepCopy(), pod)
 	r.serverVersion = &version.ServerVersion{Platform: version.PlatformKubernetes}
+	// Read the cluster like the reconcile does, so status writes carry its resourceVersion.
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(cr), cr))
 
 	step := func(backupEnabled, shardingEnabled bool) {
 		t.Helper()
