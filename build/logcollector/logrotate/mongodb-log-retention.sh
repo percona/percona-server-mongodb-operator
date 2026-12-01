@@ -1,10 +1,10 @@
 #!/bin/bash
+# shellcheck disable=SC2153
 
 set -o errexit
 set -o pipefail
 
 export LC_ALL=C
-export LOG_PATH MAX_FILE_KIB MAX_COUNT DAYS
 
 validate_environment() {
 	local variable
@@ -46,10 +46,6 @@ prune_expired_archives() {
 	find "${log_directory}" -type f -name "${log_name}.*" -mtime "+${days}" -delete
 }
 
-archive_paths=()
-archive_sizes=()
-archive_timestamps=()
-
 add_archive_in_timestamp_order() {
 	local path="$1"
 	local size_bytes="$2"
@@ -75,9 +71,8 @@ add_archive_in_timestamp_order() {
 
 collect_archives() {
 	local log_path="$1"
-	local path suffix timestamp part size_bytes
-	# Include files produced by the previous splitting implementation.
-	local timestamp_pattern='^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?Z?)(\.part\.([a-z]+))?(\.gz)?$'
+	local path suffix timestamp size_bytes
+	local timestamp_pattern='^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?Z?)(\.gz)?$'
 	archive_paths=()
 	archive_sizes=()
 	archive_timestamps=()
@@ -93,11 +88,9 @@ collect_archives() {
 		fi
 
 		timestamp=${BASH_REMATCH[1]}
-		part=${BASH_REMATCH[4]}
 		timestamp=${timestamp%Z}
 		size_bytes=$(wc -c <"${path}")
-		# '!' sorts before a fractional second, keeping chunks in time order.
-		add_archive_in_timestamp_order "${path}" "${size_bytes}" "${timestamp}!${part}"
+		add_archive_in_timestamp_order "${path}" "${size_bytes}" "${timestamp}"
 	done
 }
 
@@ -161,7 +154,7 @@ prune_archives() {
 }
 
 main() {
-	validate_environment "$@"
+	validate_environment
 	local max_file_bytes
 	max_file_bytes=$((MAX_FILE_KIB * 1024))
 
@@ -172,4 +165,4 @@ main() {
 	compress_archives "${max_file_bytes}"
 }
 
-main "$@"
+main

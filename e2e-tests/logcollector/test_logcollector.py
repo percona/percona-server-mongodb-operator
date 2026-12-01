@@ -292,7 +292,6 @@ def _check_archive_retention(pod: str, tls_enabled: bool, test_paths: Paths) -> 
         ).splitlines()
         assert len(archives) == 3, f"Expected three retained archives on {pod}, got {archives}"
         assert all(path.endswith(".gz") for path in archives), archives
-        assert all(".part." not in path for path in archives), archives
     finally:
         cleanup_paths = [rotation_config]
         for path in test_files:
