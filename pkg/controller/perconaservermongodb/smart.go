@@ -71,7 +71,6 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 		return nil
 	}
 
-	// Pods would be waited on for a revision they may never get.
 	if k8s.IsStatefulSetStatusStale(sfs) {
 		log.Info("waiting for statefulset to be observed",
 			"generation", sfs.Generation, "observedGeneration", sfs.Status.ObservedGeneration)
@@ -564,7 +563,6 @@ func (r *ReconcilePerconaServerMongoDB) smartMongosUpdate(ctx context.Context, c
 		return nil
 	}
 
-	// Pods would be waited on for a revision they may never get. Mongos first stays set, so mongod keeps waiting.
 	if k8s.IsStatefulSetStatusStale(sts) {
 		log.Info("waiting for statefulset to be observed", "name", sts.Name,
 			"generation", sts.Generation, "observedGeneration", sts.Status.ObservedGeneration)

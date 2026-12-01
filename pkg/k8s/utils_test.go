@@ -30,8 +30,6 @@ func TestHasStatefulSetChanged(t *testing.T) {
 			podRevisions: []string{"rev-2", "rev-1"},
 			want:         true,
 		},
-		// The template was written again before the controller saw it: pods match a revision that is
-		// already outdated.
 		"status not observed yet": {
 			generation: 3, observedGeneration: 2, updateRevision: "rev-2",
 			podRevisions: []string{"rev-2", "rev-2"},

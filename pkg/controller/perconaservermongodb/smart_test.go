@@ -194,8 +194,6 @@ func TestSmartUpdateWaitsForReplsetMembers(t *testing.T) {
 	}
 }
 
-// The template is written twice in back-to-back reconciles (e.g. the PBM TLS hash changes in between),
-// so the StatefulSet returned by the second update still reports the first write's revision.
 func TestSmartUpdateWaitsForObservedStatefulSet(t *testing.T) {
 	data, journal := config.MongodDataVolClaimName, config.MongodJournalVolClaimName
 
@@ -301,7 +299,6 @@ func TestSmartMongosUpdateWaitsForObservedStatefulSet(t *testing.T) {
 
 	require.NoError(t, r.smartMongosUpdate(t.Context(), cr, sts))
 
-	// Pods matching the stale revision aren't up to date: mongod must keep waiting for mongos.
 	stored := new(api.PerconaServerMongoDB)
 	require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
 	assert.Contains(t, stored.Annotations, api.AnnotationUpdateMongosFirst)

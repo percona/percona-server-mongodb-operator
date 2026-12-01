@@ -599,7 +599,6 @@ func TestTerminateStatefulSetPods(t *testing.T) {
 		updateRevision     string
 		wantTerminated     bool
 	}{
-		// The pods match the revision from before the restore template was written.
 		"status not observed waits": {
 			observedGeneration: 1,
 			updateRevision:     "old-revision",
