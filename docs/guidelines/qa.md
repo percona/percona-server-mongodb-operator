@@ -32,6 +32,11 @@ both.
 - A negative check (an object must not exist, a line must not appear) has a
   positive control: the same check finds the object or line when it is
   present.
+- A new e2e check added with its fix needs evidence that it fails without
+  the fix. The review looks for it first: the check's pattern against the
+  error text in the code, the reproduction in the ticket or bug report, CI
+  logs of an earlier commit. When none shows it, the finding is Minor. Never
+  ask the author for a cluster run only to show the failure.
 - A test takes the path a user takes. For an OLM upgrade that is the channel
   the release ships in, a Subscription as a user creates it, and the starting
   CR from the old bundle's `alm-examples`. A step no user performs, such as a
