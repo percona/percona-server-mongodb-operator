@@ -194,6 +194,123 @@ func TestSmartUpdateWaitsForReplsetMembers(t *testing.T) {
 	}
 }
 
+// The template is written twice in back-to-back reconciles (e.g. the PBM TLS hash changes in between),
+// so the StatefulSet returned by the second update still reports the first write's revision.
+func TestSmartUpdateWaitsForObservedStatefulSet(t *testing.T) {
+	data, journal := config.MongodDataVolClaimName, config.MongodJournalVolClaimName
+
+	tests := map[string]struct {
+		observedGeneration int64
+		updateRevision     string
+		wantErrMsg         string
+		wantDeleted        []string
+	}{
+		"status not observed waits": {
+			observedGeneration: 2,
+			updateRevision:     "intermediate-revision",
+		},
+		"status observed starts the rollout": {
+			observedGeneration: 3,
+			updateRevision:     "new-revision",
+			wantErrMsg:         "failed to apply changes: wait pod restart: reach pod wait limit",
+			wantDeleted:        []string{"some-name-rs0-2"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			rs := &api.ReplsetSpec{Name: "rs0", Size: 3, LivenessProbe: &api.LivenessProbeExtended{}}
+			rs.LivenessProbe.InitialDelaySeconds = 1
+
+			pods := []corev1.Pod{claimRolloutPod(0, data, journal), claimRolloutPod(1, data, journal), claimRolloutPod(2, data, journal)}
+			members := make(map[string]api.ReplsetMemberStatus, len(pods))
+			for _, pod := range pods {
+				members[pod.Name] = api.ReplsetMemberStatus{}
+			}
+
+			cr := &api.PerconaServerMongoDB{
+				Name:      "some-name",
+				Namespace: "some-namespace",
+				Spec: api.PerconaServerMongoDBSpec{
+					CRVersion:      version.Version(),
+					UpdateStrategy: api.SmartUpdateStatefulSetStrategyType,
+					Replsets:       []*api.ReplsetSpec{rs},
+				},
+				Status: api.PerconaServerMongoDBStatus{
+					Replsets: map[string]api.ReplsetStatus{"rs0": {Initialized: true, Members: members}},
+				},
+			}
+
+			sts := claimRolloutSts(3)
+			sts.Generation = 3
+			sts.Status.ObservedGeneration = tc.observedGeneration
+			sts.Status.UpdateRevision = tc.updateRevision
+
+			objs := []client.Object{cr, sts}
+			for i := range pods {
+				objs = append(objs, &pods[i])
+			}
+			r := buildFakeClient(objs...)
+			r.mongoClientProvider = &primaryMongoProvider{primary: "some-name-rs0-0"}
+
+			err := r.smartUpdate(t.Context(), cr, sts, rs)
+			if tc.wantErrMsg != "" {
+				require.EqualError(t, err, tc.wantErrMsg)
+			} else {
+				require.NoError(t, err)
+			}
+
+			for _, pod := range pods {
+				getErr := r.client.Get(t.Context(), client.ObjectKeyFromObject(&pod), new(corev1.Pod))
+				if slices.Contains(tc.wantDeleted, pod.Name) {
+					assert.True(t, k8serrors.IsNotFound(getErr), "pod %s should be deleted", pod.Name)
+				} else {
+					assert.NoError(t, getErr, "pod %s should be kept", pod.Name)
+				}
+			}
+		})
+	}
+}
+
+func TestSmartMongosUpdateWaitsForObservedStatefulSet(t *testing.T) {
+	cr := newTestCR()
+	cr.Annotations = map[string]string{api.AnnotationUpdateMongosFirst: "true"}
+	cr.Spec.UpdateStrategy = api.SmartUpdateStatefulSetStrategyType
+	cr.Spec.Sharding = api.Sharding{
+		Enabled: true,
+		Mongos:  &api.MongosSpec{Size: 2},
+	}
+
+	sts := &appsv1.StatefulSet{}
+	sts.Name = cr.Name + "-mongos"
+	sts.Namespace = cr.Namespace
+	sts.Generation = 2
+	sts.Status.ObservedGeneration = 1
+	sts.Status.UpdateRevision = "old-revision"
+
+	objs := []client.Object{cr}
+	for i := range 2 {
+		pod := &corev1.Pod{}
+		pod.Name = cr.Name + "-mongos-" + strconv.Itoa(i)
+		pod.Namespace = cr.Namespace
+		pod.Labels = naming.MongosLabels(cr)
+		pod.Labels["controller-revision-hash"] = "old-revision"
+		objs = append(objs, pod)
+	}
+	r := buildFakeClient(objs...)
+
+	require.NoError(t, r.smartMongosUpdate(t.Context(), cr, sts))
+
+	// Pods matching the stale revision aren't up to date: mongod must keep waiting for mongos.
+	stored := new(api.PerconaServerMongoDB)
+	require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
+	assert.Contains(t, stored.Annotations, api.AnnotationUpdateMongosFirst)
+
+	pods, err := r.getMongosPods(t.Context(), cr)
+	require.NoError(t, err)
+	assert.Len(t, pods.Items, 2)
+}
+
 func claimRolloutPod(ordinal int, volumes ...string) corev1.Pod {
 	pod := mockReadyReplsetPod("some-name-rs0-"+strconv.Itoa(ordinal), "some-namespace", "some-name", "rs0", "mongod")
 	pod.Labels[appsv1.PodIndexLabel] = strconv.Itoa(ordinal)

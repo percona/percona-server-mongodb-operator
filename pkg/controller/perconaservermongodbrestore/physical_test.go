@@ -590,3 +590,53 @@ func TestCheckStatefulSetForPhysicalRestore(t *testing.T) {
 		})
 	}
 }
+
+func TestTerminateStatefulSetPods(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		observedGeneration int64
+		updateRevision     string
+		wantTerminated     bool
+	}{
+		// The pods match the revision from before the restore template was written.
+		"status not observed waits": {
+			observedGeneration: 1,
+			updateRevision:     "old-revision",
+		},
+		"status observed deletes pods": {
+			observedGeneration: 2,
+			updateRevision:     "restore-revision",
+			wantTerminated:     true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			labels := map[string]string{naming.LabelKubernetesReplset: "rs0"}
+			sts := &appsv1.StatefulSet{
+				Name: "my-cluster-rs0", Namespace: "default", Generation: 2,
+				Spec: appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+				Status: appsv1.StatefulSetStatus{
+					ObservedGeneration: tt.observedGeneration,
+					UpdateRevision:     tt.updateRevision,
+				},
+			}
+			podLabels := maps.Clone(labels)
+			podLabels["controller-revision-hash"] = "old-revision"
+			pod := &corev1.Pod{Name: "my-cluster-rs0-0", Namespace: "default", Labels: podLabels}
+
+			r := fakeReconciler(sts, pod)
+
+			terminated, err := r.terminateStatefulSetPods(t.Context(), client.ObjectKeyFromObject(sts), false)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantTerminated, terminated)
+
+			pods := &corev1.PodList{}
+			require.NoError(t, r.client.List(t.Context(), pods))
+			assert.Equal(t, tt.wantTerminated, len(pods.Items) == 0)
+		})
+	}
+}

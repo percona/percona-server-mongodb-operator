@@ -7,13 +7,14 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 )
 
 const WatchNamespaceEnvVar = "WATCH_NAMESPACE"
@@ -83,9 +84,21 @@ func HasVolumeClaimTemplate(sfs *appsv1.StatefulSet, name string) bool {
 	})
 }
 
+// IsStatefulSetStatusStale reports whether the StatefulSet controller hasn't observed the latest spec yet,
+// so Status.UpdateRevision may name a revision that no pod will get.
+func IsStatefulSetStatusStale(sfs *appsv1.StatefulSet) bool {
+	return sfs.Status.ObservedGeneration < sfs.Generation
+}
+
+// HasStatefulSetChanged reports whether any pod isn't on the update revision. A stale status counts as
+// changed, so callers don't treat the StatefulSet as up to date before the controller has seen the spec.
 func HasStatefulSetChanged(sfs *appsv1.StatefulSet, podList *corev1.PodList) bool {
 	if sfs.Status.UpdateRevision == "" {
 		return false
+	}
+
+	if IsStatefulSetStatusStale(sfs) {
+		return true
 	}
 
 	for _, pod := range podList.Items {

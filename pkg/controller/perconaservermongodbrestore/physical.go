@@ -593,7 +593,8 @@ func (r *ReconcilePerconaServerMongoDBRestore) terminateStatefulSetPods(
 				return nil
 			}
 
-			if !k8s.HasStatefulSetChanged(observed, podList) {
+			// The controller could recreate deleted pods from the old template.
+			if k8s.IsStatefulSetStatusStale(observed) || !k8s.HasStatefulSetChanged(observed, podList) {
 				terminated = false
 				return nil
 			}
