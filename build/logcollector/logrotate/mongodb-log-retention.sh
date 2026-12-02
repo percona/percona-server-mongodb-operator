@@ -1,6 +1,12 @@
 #!/bin/bash
 # shellcheck disable=SC2153
 
+# mongodb-log-retention.sh is a helper for archives of LOG_PATH that:
+# - removes archives once their age in complete days exceeds DAYS
+# - removes the oldest archives when their count exceeds MAX_COUNT
+# - caps uncompressed archives larger than MAX_FILE_KIB KiB to their latest complete lines
+# - compresses the rotated logs with gzip.
+
 set -o errexit
 set -o pipefail
 
