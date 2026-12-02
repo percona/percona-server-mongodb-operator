@@ -16,11 +16,7 @@ import groovy.transform.Field
 @Field int loadMemoryPercent = 70
 @Field int loadHighAfterSeconds = 120
 @Field def clusterLoadLines = [:]
-// Start guard: a slot does not start a test next to running ones while the cluster is busy. Busy
-// means, in the last two samples, the busiest node at admitCpuPercent CPU or admitMemoryPercent
-// memory, or a pod the scheduler cannot place (Unschedulable). Also, a test starts at least
-// admitAfterStartSeconds after the previous start on the cluster, so the load of the tests that
-// just started shows in the samples. A cluster with nothing running always starts a test.
+// Start guard thresholds, described with ownCluster and locks in e2e-tests/README.md.
 @Field int admitCpuPercent = 60
 @Field int admitMemoryPercent = 60
 @Field int admitAfterStartSeconds = 120
@@ -438,11 +434,11 @@ done
 '''
 }
 
-// Reads the node samples and the unschedulable pod lines (told apart by their fields) and prints
-// why a new test must wait, "free", or "unknown" when there was never a node sample. Busy needs
-// two samples in a row: one sample can catch a short spike or a pod that is still being placed.
-// Node samples that stopped coming count as busy: under load `kubectl top` times out. A sample
-// cycle can take two kubectl timeouts (20s each) longer than the interval, hence the 40s slack.
+// Prints why a new test must wait, "free", or "unknown" when there was never a node sample.
+// - Busy needs two samples in a row: one can catch a short spike or a pod still being placed.
+// - Under load kubectl times out, so node samples that stopped coming count as busy, and
+//   Unschedulable pods count until a pod query shows none.
+// - The 40s slack covers two kubectl timeouts in one sample cycle.
 String clusterBusyAwk() {
     return '''
 NF == 6 && $4 ~ /%$/ && $6 ~ /%$/ {
@@ -457,7 +453,7 @@ NF == 6 && $4 ~ /%$/ && $6 ~ /%$/ {
 }
 END {
     gap = 2 * interval + 40
-    if (pods > 0 && prev_pods > 0 && now - pods_ts <= gap && pods_ts - prev_pods_ts <= gap) {
+    if (pods > 0 && prev_pods > 0 && pods_ts - prev_pods_ts <= gap) {
         printf "unschedulable pods: %d (%s)\\n", pods, pod
     } else if (ts == "") {
         print "unknown"
@@ -473,9 +469,9 @@ END {
 '''
 }
 
-// Why a slot must not start a test next to the running ones, from the state the sampler wrote
-// after its last sample. null when the cluster has room. Also null without a state from the
-// sampler (no metrics-server yet, the sampler stopped); the log says when that starts and ends.
+// Why a slot must not start a test next to the running ones, or null when the cluster has room.
+// Without node samples (no metrics-server) the guard checks only Unschedulable pods. A sampler that
+// stopped writing its state keeps the cluster busy.
 String clusterBusyReason(String cluster) {
     def state = ''
     try {
@@ -488,12 +484,15 @@ String clusterBusyReason(String cluster) {
     def parts = state.split(' ', 2)
     def recent = parts.size() == 2 && parts[0] ==~ /\d+/ &&
         (parts[0] as Long) * 1000L >= new Date().getTime() - 1000L * (3 * loadIntervalSeconds + 40)
+    if (startGuardSamplerStopped(cluster, recent)) {
+        return 'no recent state from the load sampler'
+    }
     def reason = recent ? parts[1] : 'unknown'
     def unknown = reason == 'unknown'
     // An Unschedulable reason says nothing about the node samples: keep the last known/unknown.
     if (!reason.startsWith('unschedulable') && startGuardUnknownChanged(cluster, unknown)) {
         echo unknown ?
-            "${CLUSTER_NAME}-${cluster}: no node load samples (no metrics-server, or the load sampler stopped), starting tests without the node load check" :
+            "${CLUSTER_NAME}-${cluster}: no node load samples (no metrics-server?), starting tests without the node load check" :
             "${CLUSTER_NAME}-${cluster}: node load samples are back"
     }
     return (unknown || reason == 'free') ? null : reason
@@ -504,7 +503,7 @@ String clusterBusyReason(String cluster) {
 Map startGuard(String cluster) {
     def guard = startGuards[cluster]
     if (guard == null) {
-        guard = [lastStart: 0L, waitingSince: null, waits: 0, waitedMillis: 0L, note: null, unknown: false]
+        guard = [lastStart: 0L, waitingSince: null, waits: 0, waitedMillis: 0L, note: null, unknown: false, sampled: false]
         startGuards[cluster] = guard
     }
     return guard
@@ -540,6 +539,16 @@ Boolean startGuardUnknownChanged(String cluster, Boolean unknown) {
         def changed = guard.unknown != unknown
         guard.unknown = unknown
         return changed
+    }
+}
+
+// True when the sampler wrote a state for the cluster before but has no recent one now.
+@NonCPS
+Boolean startGuardSamplerStopped(String cluster, Boolean recent) {
+    synchronized (tests) {
+        def guard = startGuard(cluster)
+        guard.sampled = guard.sampled || recent
+        return guard.sampled && !recent
     }
 }
 
@@ -1179,18 +1188,10 @@ void cleanupSlotTest(String kubeconfig, String testName, Boolean ownCluster, Str
     }
 }
 
-// Returns the next test a slot on this cluster may start, null when no test is left, or a wait:
-// -1 an ownCluster test or a lock, -2 the cluster load, -3 a test started on the cluster less than
-// admitAfterStartSeconds ago (or the slot did not read the load).
-// - ownCluster tests are taken first, then tests with locks, then the rest, so the tests that need
-//   a cluster alone start while the clusters are empty.
-// - An ownCluster test starts only on a cluster with nothing running, and nothing starts next to
-//   it. While one is waiting, busy clusters start nothing new, so it is not starved.
-// - A test with locks does not start while a test with one of those locks runs on the cluster.
-// - Next to running tests, a test starts only when the slot read the load (loadChecked), busyReason
-//   (clusterBusyReason) is null and the previous start was admitAfterStartSeconds ago. A cluster
-//   with nothing running always starts one.
-// A load wait ends with any other result, so the cluster's wait total counts only load waits.
+// The next test id for a slot, null when no test is left, or a wait: -1 an ownCluster test or a
+// lock, -2 the cluster load, -3 the ramp-up after the previous start.
+// - A waiting ownCluster test stops busy clusters from starting others, so it is not starved.
+// - The guard applies only next to running tests: an empty cluster always starts one.
 @NonCPS
 Integer claimNextTest(String cluster, Boolean loadChecked, String busyReason) {
     synchronized (tests) {
