@@ -19,6 +19,7 @@ from lib.kubectl import (
     detect_platform,
     get_k8s_versions,
     kubectl_bin,
+    label_test_namespace,
     wait_pod,
 )
 from lib.mongo import MongoManager
@@ -165,7 +166,7 @@ def pytest_report_teststatus(
 
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_logreport(report: pytest.TestReport) -> None:
-    """Print a clear separator around call-phase results so they aren't buried in logs."""
+    """Print a separator with the step duration around call-phase results."""
     if report.when != "call":
         return
     if report.passed:
@@ -177,7 +178,7 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
     else:
         return
     sep = "=" * 100
-    _console.print(f"\n{sep}\n[{status}] {report.nodeid}\n{sep}\n")
+    _console.print(f"\n{sep}\n[{status} {report.duration:.0f}s] {report.nodeid}\n{sep}\n")
 
 
 def _get_current_namespace() -> str | None:
@@ -361,6 +362,7 @@ def create_namespace() -> Callable[[str], str]:
             logger.info(f"Create namespace {namespace}")
             kubectl_bin("create", "namespace", namespace)
             kubectl_bin("config", "set-context", "--current", f"--namespace={namespace}")
+        label_test_namespace(namespace)
         return namespace
 
     return _create_namespace
@@ -484,7 +486,7 @@ def create_infra(
         # Namespaced: operator lives in the test namespace, which must exist first.
         if operator_ns:
             create_namespace(operator_ns)
-            deploy_operator(test_paths["test_dir"], test_paths["src_dir"])
+            deploy_operator(test_paths["test_dir"], test_paths["src_dir"], namespace)
             create_namespace(namespace)
         else:
             create_namespace(namespace)
