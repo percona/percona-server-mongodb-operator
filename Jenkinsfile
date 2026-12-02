@@ -16,6 +16,16 @@ import groovy.transform.Field
 @Field int loadMemoryPercent = 70
 @Field int loadHighAfterSeconds = 120
 @Field def clusterLoadLines = [:]
+// Start guard: a slot does not start a test next to running ones while the cluster is busy. Busy
+// means, in the last two samples, the busiest node at admitCpuPercent CPU or admitMemoryPercent
+// memory, or a pod the scheduler cannot place (Unschedulable). Also, a test starts at least
+// admitAfterStartSeconds after the previous start on the cluster, so the load of the tests that
+// just started shows in the samples. A cluster with nothing running always starts a test.
+@Field int admitCpuPercent = 60
+@Field int admitMemoryPercent = 60
+@Field int admitAfterStartSeconds = 120
+// Per cluster: last test start, the open load wait and the wait totals. Guarded by tests.
+@Field def startGuards = [:]
 
 void createCluster(String CLUSTER_SUFFIX) {
     withCredentials([string(credentialsId: 'GCP_PROJECT_ID', variable: 'GCP_PROJECT'), file(credentialsId: 'gcloud-key-file', variable: 'CLIENT_SECRET_FILE')]) {
@@ -182,13 +192,15 @@ boolean publishAllureReport() {
 // agent, so pytest gives every test the same host. This sets host to the cluster and thread to the
 // slot, adds a "Cluster" parameter and the cluster load while each test case ran, attaches the
 // cleanup log to the test case that finished last, and moves the results into
-// e2e-tests/allure-results. A problem here does not fail the build.
-void finishSlotAllureResults(String resultsDir, String cluster, String slot, String cleanupLog) {
+// e2e-tests/allure-results. loadWaitSeconds: how long the slot waited for the cluster load before
+// it started the test. A problem here does not fail the build.
+void finishSlotAllureResults(String resultsDir, String cluster, String slot, String cleanupLog, Integer loadWaitSeconds) {
     try {
         withEnv([
             "RESULTS=${resultsDir}",
             "LABEL_HOST=${CLUSTER_NAME}-${cluster}",
             "LABEL_THREAD=${slot}",
+            "LOAD_WAIT=${loadWaitSeconds > 0 ? formatDuration(loadWaitSeconds) : ''}",
             "CLEANUP_LOG=${cleanupLog}",
             "LOAD_SAMPLES=${clusterLoadSamples(cluster)}",
             "CPU_LIMIT=${loadCpuPercent}",
@@ -201,11 +213,12 @@ void finishSlotAllureResults(String resultsDir, String cluster, String slot, Str
                     [ -f "$result" ] || continue
                     # excluded parameters: the values differ between attempts, and Allure groups a retry
                     # with its earlier attempts only when their parameters match.
-                    jq --arg host "$LABEL_HOST" --arg thread "$LABEL_THREAD" '
+                    jq --arg host "$LABEL_HOST" --arg thread "$LABEL_THREAD" --arg wait "$LOAD_WAIT" '
                         .labels = ([(.labels // [])[] | select(.name != "host" and .name != "thread")]
                             + [{"name": "host", "value": $host}, {"name": "thread", "value": $thread}])
                         | .parameters = ((.parameters // [])
-                            + [{"name": "Cluster", "value": ($host + " (" + $thread + ")"), "excluded": true}])
+                            + [{"name": "Cluster", "value": ($host + " (" + $thread + ")"), "excluded": true}]
+                            + (if $wait == "" then [] else [{"name": "Waited for cluster load", "value": $wait, "excluded": true}] end))
                     ' "$result" > "$result.tmp" && mv "$result.tmp" "$result"
 
                     [ -s "$LOAD_SAMPLES" ] || continue
@@ -265,32 +278,28 @@ String clusterLoadSamples(String cluster) {
     return "${env.WORKSPACE}/cluster-load-${CLUSTER_NAME}-${cluster}.samples"
 }
 
-// Appends `kubectl top nodes` of the cluster to its samples file every loadIntervalSeconds, in a
-// background loop on the agent: <epoch> <node> <cpu cores> <cpu%> <memory> <memory%>. The loop
-// stops when finishClusterLoad deletes the pid file or the workspace is deleted. GKE has
-// metrics-server by default; without it the file stays empty.
+// Samples the cluster every loadIntervalSeconds in a background loop on the agent
+// (clusterLoadSampler). The loop stops when finishClusterLoad deletes the pid file or the
+// workspace is deleted. GKE has metrics-server by default; without it the samples file stays empty.
 void startClusterLoad(String cluster) {
     def samples = clusterLoadSamples(cluster)
     try {
-        // Written once here: the slots of the cluster read it at the same time.
+        // Written once here: the slots of the cluster read them at the same time.
         writeFile file: "${samples}.awk", text: clusterLoadAwk()
+        writeFile file: "${samples}.busy.awk", text: clusterBusyAwk()
+        writeFile file: "${samples}.sh", text: clusterLoadSampler()
         withEnv([
             "KUBECONFIG=/tmp/${CLUSTER_NAME}-${cluster}",
             "LOAD_SAMPLES=${samples}",
-            "LOAD_INTERVAL=${loadIntervalSeconds}"
+            "LOAD_INTERVAL=${loadIntervalSeconds}",
+            "ADMIT_CPU=${admitCpuPercent}",
+            "ADMIT_MEMORY=${admitMemoryPercent}"
         ]) {
             // JENKINS_NODE_COOKIE and BUILD_ID keep Jenkins from killing the loop when this step ends.
             sh '''
-                rm -f "$LOAD_SAMPLES" "$LOAD_SAMPLES.pid"
-                touch "$LOAD_SAMPLES"
-                JENKINS_NODE_COOKIE=dontKillMe BUILD_ID=dontKillMe nohup bash -c '
-                    while [ -e "$LOAD_SAMPLES" ]; do
-                        now=$(date +%s)
-                        kubectl top nodes --no-headers --request-timeout=20s 2>/dev/null \
-                            | sed "s/^/$now /" >> "$LOAD_SAMPLES"
-                        sleep "$LOAD_INTERVAL"
-                    done
-                ' </dev/null >/dev/null 2>&1 &
+                rm -f "$LOAD_SAMPLES" "$LOAD_SAMPLES.pid" "$LOAD_SAMPLES.unschedulable" "$LOAD_SAMPLES.busy"
+                touch "$LOAD_SAMPLES" "$LOAD_SAMPLES.unschedulable"
+                JENKINS_NODE_COOKIE=dontKillMe BUILD_ID=dontKillMe nohup bash "$LOAD_SAMPLES.sh" </dev/null >/dev/null 2>&1 &
                 echo $! > "$LOAD_SAMPLES.pid"
             '''
         }
@@ -323,14 +332,16 @@ void finishClusterLoad(String cluster) {
                 s[parts[0]] = parts[1]
             }
         }
+        def waits = finishStartGuard(cluster)
+        def waitsText = "start waits: ${waits.count}" + (waits.count > 0 ? ", ${formatDuration(waits.seconds)} total" : '')
         if (s.samples == '0') {
-            echo "Cluster load on ${CLUSTER_NAME}-${cluster}: no samples (is metrics-server running?)"
+            echo "Cluster load on ${CLUSTER_NAME}-${cluster}: no samples (is metrics-server running?), ${waitsText}"
             return
         }
         def high = (s.cpu_longest as Integer) >= loadHighAfterSeconds || (s.mem_longest as Integer) >= loadHighAfterSeconds
         def summary = "${high ? 'HIGH ' : ''}busiest node CPU peak ${s.cpu_peak}% " +
             "(${s.cpu_over}s at ${loadCpuPercent}%+), memory peak ${s.mem_peak}% " +
-            "(${s.mem_over}s at ${loadMemoryPercent}%+), cluster average CPU peak ${s.cluster_cpu_peak}%"
+            "(${s.mem_over}s at ${loadMemoryPercent}%+), cluster average CPU peak ${s.cluster_cpu_peak}%, ${waitsText}"
         echo "Cluster load on ${CLUSTER_NAME}-${cluster}: ${summary}"
         recordClusterLoad(cluster, summary)
     } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
@@ -400,6 +411,165 @@ END {
     printf "cluster_cpu_peak=%d\\ncluster_cpu_mean=%d\\n", cluster_peak, mean_total / n
 }
 '''
+}
+
+// The background loop of startClusterLoad. Each sample appends `kubectl top nodes` to the samples
+// file (<epoch> <node> <cpu cores> <cpu%> <memory> <memory%>) and the Pending pods the scheduler
+// cannot place to <samples>.unschedulable (<epoch> <count> [<namespace>/<name> of the first]), then
+// writes the start guard state to <samples>.busy (<epoch> <clusterBusyAwk output>), which the
+// slots read.
+String clusterLoadSampler() {
+    return '''
+set -o pipefail
+unschedulable='[.items[] | select([.status.conditions[]? | select(.type == "PodScheduled" and .reason == "Unschedulable")] | length > 0)]
+    | "\\(length)" + (if length > 0 then " \\(.[0].metadata.namespace)/\\(.[0].metadata.name)" else "" end)'
+while [ -e "$LOAD_SAMPLES" ]; do
+    now=$(date +%s)
+    kubectl top nodes --no-headers --request-timeout=20s 2>/dev/null | sed "s/^/$now /" >> "$LOAD_SAMPLES"
+    if pods=$(kubectl get pods --all-namespaces --field-selector=status.phase=Pending -o json --request-timeout=20s 2>/dev/null \\
+        | jq -r "$unschedulable"); then
+        echo "$now $pods" >> "$LOAD_SAMPLES.unschedulable"
+    fi
+    state=$(awk -v now="$(date +%s)" -v interval="$LOAD_INTERVAL" -v cpu_limit="$ADMIT_CPU" -v mem_limit="$ADMIT_MEMORY" \\
+        -f "$LOAD_SAMPLES.busy.awk" "$LOAD_SAMPLES" "$LOAD_SAMPLES.unschedulable")
+    echo "$(date +%s) $state" > "$LOAD_SAMPLES.busy.tmp" && mv "$LOAD_SAMPLES.busy.tmp" "$LOAD_SAMPLES.busy"
+    sleep "$LOAD_INTERVAL"
+done
+'''
+}
+
+// Reads the node samples and the unschedulable pod lines (told apart by their fields) and prints
+// why a new test must wait, "free", or "unknown" when there was never a node sample. Busy needs
+// two samples in a row: one sample can catch a short spike or a pod that is still being placed.
+// Node samples that stopped coming count as busy: under load `kubectl top` times out. A sample
+// cycle can take two kubectl timeouts (20s each) longer than the interval, hence the 40s slack.
+String clusterBusyAwk() {
+    return '''
+NF == 6 && $4 ~ /%$/ && $6 ~ /%$/ {
+    if ($1 != ts) { prev_ts = ts; prev_cpu = cpu; prev_mem = mem; ts = $1; cpu = -1; mem = -1 }
+    c = $4 + 0
+    m = $6 + 0
+    if (c > cpu) cpu = c
+    if (m > mem) mem = m
+}
+(NF == 2 || NF == 3) && $2 ~ /^[0-9]+$/ {
+    prev_pods_ts = pods_ts; prev_pods = pods; pods_ts = $1; pods = $2 + 0; pod = $3
+}
+END {
+    gap = 2 * interval + 40
+    if (pods > 0 && prev_pods > 0 && now - pods_ts <= gap && pods_ts - prev_pods_ts <= gap) {
+        printf "unschedulable pods: %d (%s)\\n", pods, pod
+    } else if (ts == "") {
+        print "unknown"
+    } else if (now - ts > gap) {
+        printf "no node load sample for %ds\\n", now - ts
+    } else if (prev_ts != "" && ts - prev_ts <= gap \\
+        && (cpu >= cpu_limit || mem >= mem_limit) && (prev_cpu >= cpu_limit || prev_mem >= mem_limit)) {
+        printf "busiest node CPU %d%%, memory %d%%\\n", cpu, mem
+    } else {
+        print "free"
+    }
+}
+'''
+}
+
+// Why a slot must not start a test next to the running ones, from the state the sampler wrote
+// after its last sample. null when the cluster has room. Also null without a state from the
+// sampler (no metrics-server yet, the sampler stopped); the log says when that starts and ends.
+String clusterBusyReason(String cluster) {
+    def state = ''
+    try {
+        state = readFile("${clusterLoadSamples(cluster)}.busy").trim()
+    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
+        throw exc
+    } catch (ignored) {
+        // No state yet.
+    }
+    def parts = state.split(' ', 2)
+    def recent = parts.size() == 2 && parts[0] ==~ /\d+/ &&
+        (parts[0] as Long) * 1000L >= new Date().getTime() - 1000L * (3 * loadIntervalSeconds + 40)
+    def reason = recent ? parts[1] : 'unknown'
+    def unknown = reason == 'unknown'
+    // An Unschedulable reason says nothing about the node samples: keep the last known/unknown.
+    if (!reason.startsWith('unschedulable') && startGuardUnknownChanged(cluster, unknown)) {
+        echo unknown ?
+            "${CLUSTER_NAME}-${cluster}: no node load samples (no metrics-server, or the load sampler stopped), starting tests without the node load check" :
+            "${CLUSTER_NAME}-${cluster}: node load samples are back"
+    }
+    return (unknown || reason == 'free') ? null : reason
+}
+
+// The start guard state of a cluster. The caller holds the tests lock.
+@NonCPS
+Map startGuard(String cluster) {
+    def guard = startGuards[cluster]
+    if (guard == null) {
+        guard = [lastStart: 0L, waitingSince: null, waits: 0, waitedMillis: 0L, note: null, unknown: false]
+        startGuards[cluster] = guard
+    }
+    return guard
+}
+
+// True when a slot must read the cluster load before it claims: tests run on the cluster and the
+// last start is admitAfterStartSeconds ago. Before that claimNextTest returns -3.
+@NonCPS
+Boolean loadCheckDue(String cluster) {
+    synchronized (tests) {
+        def since = new Date().getTime() - startGuard(cluster).lastStart
+        return since >= admitAfterStartSeconds * 1000L && tests.any { it.running && it.cluster == cluster }
+    }
+}
+
+// The line claimNextTest left for the log when the cluster started or stopped waiting, or null.
+@NonCPS
+String takeStartGuardNote(String cluster) {
+    synchronized (tests) {
+        def guard = startGuard(cluster)
+        def note = guard.note
+        guard.note = null
+        return note
+    }
+}
+
+// True when the state changed between known and unknown (clusterBusyReason). Starts as known, so a
+// cluster whose samples work never logs this.
+@NonCPS
+Boolean startGuardUnknownChanged(String cluster, Boolean unknown) {
+    synchronized (tests) {
+        def guard = startGuard(cluster)
+        def changed = guard.unknown != unknown
+        guard.unknown = unknown
+        return changed
+    }
+}
+
+// Seconds until the next start next to running tests is allowed on the cluster, at least 0.
+@NonCPS
+Integer rampUpLeftSeconds(String cluster) {
+    synchronized (tests) {
+        def left = admitAfterStartSeconds * 1000L - (new Date().getTime() - startGuard(cluster).lastStart)
+        return left > 0 ? ((left / 1000L) as Integer) + 1 : 0
+    }
+}
+
+// Closes a wait still open when the tests ran out and returns the cluster's load waits.
+@NonCPS
+Map finishStartGuard(String cluster) {
+    synchronized (tests) {
+        def guard = startGuard(cluster)
+        if (guard.waitingSince != null) {
+            guard.waitedMillis += new Date().getTime() - guard.waitingSince
+            guard.waitingSince = null
+        }
+        return [count: guard.waits, seconds: (guard.waitedMillis / 1000L) as Integer]
+    }
+}
+
+String formatDuration(def seconds) {
+    def total = (seconds ?: 0) as Integer
+    def rest = total % 60
+    def minutes = ((total - rest) / 60) as Integer
+    return minutes > 0 ? (rest > 0 ? "${minutes}m${rest}s" : "${minutes}m") : "${rest}s"
 }
 
 void pushReportFile() {
@@ -781,18 +951,38 @@ void runTestSlots(String cluster) {
     for (int i = 1; i <= testsPerCluster; i++) {
         def slot = "${cluster}-slot${i}".toString()
         branches[slot] = {
+            def loadWait = 0
             while (currentBuild.nextBuild == null) {
-                def testId = claimNextTest(cluster)
+                def checked = loadCheckDue(cluster)
+                def busy = checked ? clusterBusyReason(cluster) : null
+                def testId = claimNextTest(cluster, checked, busy)
+                def note = takeStartGuardNote(cluster)
+                if (note) {
+                    echo "${CLUSTER_NAME}-${cluster}: ${note}"
+                }
                 if (testId == null) {
                     break
                 }
                 if (testId < 0) {
-                    // Tests are left, but an ownCluster test or a lock keeps this slot waiting.
+                    // Tests are left, but an ownCluster test or a lock (-1), the cluster load (-2) or a
+                    // test that just started (-3) keeps this slot waiting. After a start the slot sleeps
+                    // until the next start is allowed, in one step. loadWait counts this slot's own
+                    // waits, so the tests' waits do not add up to the cluster's wait total.
+                    if (testId == -3) {
+                        def left = rampUpLeftSeconds(cluster)
+                        sleep(time: left > 0 ? left : 1, unit: 'SECONDS')
+                        continue
+                    }
                     sleep(time: 30, unit: 'SECONDS')
+                    if (testId == -2) {
+                        loadWait += 30
+                    }
                     continue
                 }
+                def waited = loadWait
+                loadWait = 0
                 try {
-                    runSlotTest(testId, slot)
+                    runSlotTest(testId, slot, waited)
                 } finally {
                     markTestFinished(testId)
                 }
@@ -815,7 +1005,7 @@ void runTestSlots(String cluster) {
 //   ClusterRoleBinding and watch only the test namespace.
 // A test that fails next to other tests is retried once, alone on a cluster, so a failure caused
 // by sharing does not fail the build, and "passed alone" shows which tests need ownCluster.
-void runSlotTest(Integer testId, String slot) {
+void runSlotTest(Integer testId, String slot, Integer loadWaitSeconds) {
     def test = tests[testId]
     def testName = test.name
     def clusterKubeconfig = "/tmp/${CLUSTER_NAME}-${test.cluster}"
@@ -869,7 +1059,7 @@ void runSlotTest(Integer testId, String slot) {
         if (test.retriedAlone) {
             test.time = (test.time as Double) + (test.sharedTime as Double)
             if (!failed) {
-                echo "The $testName test passed alone after it failed next to other tests. If this repeats, tag it ownCluster or with a lock in e2e-tests/tests.yaml"
+                echo "The $testName test passed alone after it failed next to other tests. If this repeats, check the cluster load and the timeline; tag it ownCluster or with a lock in e2e-tests/tests.yaml only for cluster-wide state"
             }
         }
         if (failed) {
@@ -884,7 +1074,7 @@ void runSlotTest(Integer testId, String slot) {
     } catch (cleanupErr) {
         echo "Warning: failed to clean up after ${testName}: ${cleanupErr}"
     }
-    finishSlotAllureResults(allureDir, test.cluster, slot, "${slotDir}/cleanup.log")
+    finishSlotAllureResults(allureDir, test.cluster, slot, "${slotDir}/cleanup.log", loadWaitSeconds)
 }
 
 // Frees the cluster for the next tests. Runs after every test, also a failed one, whose own
@@ -989,60 +1179,94 @@ void cleanupSlotTest(String kubeconfig, String testName, Boolean ownCluster, Str
     }
 }
 
-// Returns the next test a slot on this cluster may start, -1 when tests are left but none may
-// start here yet, or null when no test is left.
+// Returns the next test a slot on this cluster may start, null when no test is left, or a wait:
+// -1 an ownCluster test or a lock, -2 the cluster load, -3 a test started on the cluster less than
+// admitAfterStartSeconds ago (or the slot did not read the load).
 // - ownCluster tests are taken first, then tests with locks, then the rest, so the tests that need
 //   a cluster alone start while the clusters are empty.
 // - An ownCluster test starts only on a cluster with nothing running, and nothing starts next to
 //   it. While one is waiting, busy clusters start nothing new, so it is not starved.
 // - A test with locks does not start while a test with one of those locks runs on the cluster.
+// - Next to running tests, a test starts only when the slot read the load (loadChecked), busyReason
+//   (clusterBusyReason) is null and the previous start was admitAfterStartSeconds ago. A cluster
+//   with nothing running always starts one.
+// A load wait ends with any other result, so the cluster's wait total counts only load waits.
 @NonCPS
-Integer claimNextTest(String cluster) {
+Integer claimNextTest(String cluster, Boolean loadChecked, String busyReason) {
     synchronized (tests) {
-        def running = []
-        def held = []
-        def pending = false
-        for (test in tests) {
-            if (test.result == 'skipped') {
-                pending = true
-            } else if (test.running && test.cluster == cluster) {
-                running << test
-                for (lock in (test.locks ?: [])) {
-                    held << lock
-                }
-            }
+        def guard = startGuard(cluster)
+        def id = pickNextTest(cluster, loadChecked, busyReason, guard)
+        if (id != -2 && id != -3 && guard.waitingSince != null) {
+            guard.waitedMillis += new Date().getTime() - guard.waitingSince
+            guard.waitingSince = null
+            guard.note = id == null ? 'stopped waiting for the load, no test left' :
+                (id >= 0 ? 'starting tests again' : 'stopped waiting for the load, a lock or an ownCluster test is next')
         }
-        if (!pending) {
-            return null
-        }
-        for (test in running) {
-            if (test.ownCluster) {
-                return -1
-            }
-        }
-
-        for (int group = 0; group < 3; group++) {
-            for (int i = 0; i < tests.size(); i++) {
-                def test = tests[i]
-                def testGroup = test.ownCluster ? 0 : (test.locks ? 1 : 2)
-                if (test.result != 'skipped' || testGroup != group) {
-                    continue
-                }
-                if (test.ownCluster) {
-                    if (running) {
-                        return -1
-                    }
-                } else if ((test.locks ?: []).any { held.contains(it) }) {
-                    continue
-                }
-                test.result = 'failure'
-                test.cluster = cluster
-                test.running = true
-                return i
-            }
-        }
-        return -1
+        return id
     }
+}
+
+// claimNextTest without the lock and the end of a load wait. The caller holds the tests lock.
+@NonCPS
+Integer pickNextTest(String cluster, Boolean loadChecked, String busyReason, Map guard) {
+    def running = []
+    def held = []
+    def pending = false
+    for (test in tests) {
+        if (test.result == 'skipped') {
+            pending = true
+        } else if (test.running && test.cluster == cluster) {
+            running << test
+            for (lock in (test.locks ?: [])) {
+                held << lock
+            }
+        }
+    }
+    if (!pending) {
+        return null
+    }
+    for (test in running) {
+        if (test.ownCluster) {
+            return -1
+        }
+    }
+
+    def now = new Date().getTime()
+    for (int group = 0; group < 3; group++) {
+        for (int i = 0; i < tests.size(); i++) {
+            def test = tests[i]
+            def testGroup = test.ownCluster ? 0 : (test.locks ? 1 : 2)
+            if (test.result != 'skipped' || testGroup != group) {
+                continue
+            }
+            if (test.ownCluster) {
+                if (running) {
+                    return -1
+                }
+            } else if ((test.locks ?: []).any { held.contains(it) }) {
+                continue
+            }
+            if (running) {
+                if (busyReason) {
+                    if (guard.waitingSince == null) {
+                        guard.waitingSince = now
+                        guard.waits++
+                        guard.note = "not starting a test, ${busyReason}".toString()
+                    }
+                    return -2
+                }
+                if (!loadChecked || now - guard.lastStart < admitAfterStartSeconds * 1000L) {
+                    return -3
+                }
+            }
+            guard.lastStart = now
+            test.result = 'failure'
+            test.cluster = cluster
+            test.running = true
+            return i
+        }
+    }
+    return -1
 }
 
 // Clears running under the lock. A test marked for a retry alone goes back to the queue as an
