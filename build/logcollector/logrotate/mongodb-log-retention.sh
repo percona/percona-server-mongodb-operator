@@ -49,7 +49,8 @@ prune_expired_archives() {
 	log_directory=$(dirname "${log_path}")
 	log_name=$(basename "${log_path}")
 
-	find "${log_directory}" -type f -name "${log_name}.*" -mtime "+${days}" -delete
+	find "${log_directory}" -type f -name "${log_name}.*" -mtime "+${days}" \
+		-exec printf 'Pruned expired MongoDB archive: %s\n' {} \; -delete
 }
 
 add_archive_in_timestamp_order() {
