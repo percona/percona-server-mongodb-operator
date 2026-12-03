@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -32,7 +33,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 )
 
-func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
+func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB, clusterStatus psmdbv1.AppState) error {
 	log := logf.FromContext(ctx).WithName("PBM")
 	ctx = logf.IntoContext(ctx, log)
 
@@ -41,7 +42,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *ps
 	}
 
 	if cr.CompareVersion("1.20.0") >= 0 {
-		if err := r.reconcilePBMConfig(ctx, cr); err != nil {
+		if err := r.reconcilePBMConfig(ctx, cr, clusterStatus); err != nil {
 			return errors.Wrap(err, "reconcile configuration")
 		}
 	}
@@ -60,10 +61,11 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *ps
 func isPBMUnreachable(err error) bool {
 	return errors.Is(err, backup.ErrNoReplsetAddrs) ||
 		mongo.IsTimeout(err) ||
-		mongo.IsNetworkError(err)
+		mongo.IsNetworkError(err) ||
+		errors.As(err, &topology.ConnectionError{})
 }
 
-func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
+func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB, clusterStatus psmdbv1.AppState) error {
 	log := logf.FromContext(ctx)
 
 	if !cr.Spec.Backup.Enabled ||
@@ -82,6 +84,11 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, 
 		return nil
 	}
 
+	if clusterStatus != psmdbv1.AppStateReady {
+		log.V(1).Info("waiting for cluster to be ready", "status", clusterStatus)
+		return nil
+	}
+
 	mainStgName, mainStg, err := cr.Spec.Backup.MainStorage()
 	if err != nil {
 		// no storage found
@@ -91,14 +98,6 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, 
 	for rs, status := range cr.Status.Replsets {
 		if !status.Initialized {
 			log.V(1).Info("waiting for replset to be initialized", "replset", rs)
-			return nil
-		}
-
-		// A restore is marked as ready as soon as PBM finishes, but mongod is
-		// still starting up at that point. Configuring PBM before the replset is
-		// ready fails the whole reconcile and puts the cluster into error state.
-		if status.Status != psmdbv1.AppStateReady {
-			log.V(1).Info("waiting for replset to be ready", "replset", rs, "status", status.Status)
 			return nil
 		}
 

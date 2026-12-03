@@ -527,7 +527,7 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 		return reconcile.Result{}, errors.Wrap(err, "schedule telemetry job")
 	}
 
-	err = r.reconcilePBM(ctx, cr)
+	err = r.reconcilePBM(ctx, cr, clusterStatus)
 	if err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "reconcile PBM")
 	}
