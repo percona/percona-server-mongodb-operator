@@ -173,6 +173,19 @@ spec:
 #      votes: 0
 #      priority: 0
 #    - host: 34.124.76.92
+#    # Sets net.maxIncomingConnections from the expected connections with the
+#    # MongoDB operator calculator, and warns when the mongod CPU and memory
+#    # cannot serve them. A value set in configuration wins. Applies to the
+#    # voting members and the arbiter, not to hidden or non-voting ones.
+#    # connections is per member; for a shard, the total across all mongos.
+#    # maxMongos (sharded clusters) reserves pools for that many mongos and
+#    # defaults to sharding.mongos.size; set it to scale mongos up to that
+#    # number without restarting the shard pods. Not allowed with VPA Auto.
+#    autoConfig:
+#      enabled: true
+#      loadType: someWrites
+#      connections: 500
+#      maxMongos: 5
 #    # for more configuration fields refer to https://docs.mongodb.com/manual/reference/configuration-options/
 #    configuration: |
 #      operationProfiling:
@@ -591,6 +604,12 @@ spec:
 #      enabled: true
     configsvrReplSet:
       size: 3
+#      # Sets net.maxIncomingConnections with the MongoDB operator calculator.
+#      # connections defaults to the mongos pools (maxMongos x 20), maxMongos
+#      # to sharding.mongos.size and loadType to mostlyReads.
+#      autoConfig:
+#        enabled: true
+#        maxMongos: 5
 #      terminationGracePeriodSeconds: 300
 #      serviceAccountName: default
 #      topologySpreadConstraints:
@@ -739,6 +758,14 @@ spec:
 
     mongos:
       size: 3
+#      # Sets net.maxIncomingConnections for each mongos with the MongoDB
+#      # operator calculator and warns when resources are below its sizing.
+#      # connections is per mongos and required, so scaling mongos does not
+#      # change the limit.
+#      autoConfig:
+#        enabled: true
+#        loadType: someWrites
+#        connections: 500
 #      # vpa per-mongos overrides (requires spec.vpa.enabled: true).
 #      # objectName defaults to "<cluster>-mongos-vpa" when omitted.
 #      vpa:

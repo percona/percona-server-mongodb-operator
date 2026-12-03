@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -97,6 +98,7 @@ func reconciler() *ReconcilePerconaServerMongoDB {
 		restConfig:             cfg,
 		newPBM:                 backup.NewPBM,
 		newCertManagerCtrlFunc: tls.NewCertManagerController,
+		recorder:               &events.FakeRecorder{},
 		pvcUsageBackoff:        testPVCUsageBackoff,
 		podRestartPoll:         testPodRestartPoll,
 		serverVersion: &version.ServerVersion{
