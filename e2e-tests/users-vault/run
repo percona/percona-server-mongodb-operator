@@ -9,11 +9,6 @@ set_debug
 vault_name="users-vault-service"
 
 setup_vault() {
-	local sa_namespace=$namespace
-	if [ -n "$OPERATOR_NS" ]; then
-		sa_namespace=$OPERATOR_NS
-	fi
-
 	local tls_secret_name="vault-server-tls"
 	create_tls_secret $tls_secret_name $vault_name
 	deploy_vault $vault_name \
@@ -49,10 +44,9 @@ storage "file" {
 	sleep 20
 
 	kubectl_bin exec $vault_name-0 -- vault auth enable kubernetes
-	cat "$test_dir"/conf/role-binding.yml \
-		| yq ".metadata.namespace=\"$namespace\"" \
-		| yq ".subjects[0].namespace=\"$sa_namespace\"" \
-		| kubectl_bin apply -f -
+	# the operator logs in to Vault with a token of this service account,
+	# never with its own one
+	kubectl_bin create serviceaccount vault-sync
 
 	token=$(kubectl_bin exec $vault_name-0 -- vault token create -policy=operator -format=json | jq -r '.auth.client_token')
 	kubectl_bin create secret generic vault-sync-secret --from-literal=token="${token}"
@@ -74,8 +68,9 @@ EOF
 '
 
 	kubectl_bin exec $vault_name-0 -- vault write auth/kubernetes/role/operator \
-		bound_service_account_names=percona-server-mongodb-operator \
-		bound_service_account_namespaces="$sa_namespace" \
+		bound_service_account_names=vault-sync \
+		bound_service_account_namespaces="$namespace" \
+		audience=vault \
 		policies=operator \
 		ttl=1h
 
@@ -186,6 +181,39 @@ _wait_accessor_growth() {
 		waited=$((waited + 5))
 	done
 	return 1
+}
+
+wait_for_operator_log() {
+	local pattern=$1
+	local timeout=${2:-120}
+	local waited=0
+	while ((waited < timeout)); do
+		if kubectl_bin logs ${OPERATOR_NS:+-n $OPERATOR_NS} "$(get_operator_pod)" | grep -qF "$pattern"; then
+			return 0
+		fi
+		sleep 5
+		waited=$((waited + 5))
+	done
+	echo "operator log does not contain after ${timeout}s: $pattern"
+	echo "last operator log lines:"
+	kubectl_bin logs ${OPERATOR_NS:+-n $OPERATOR_NS} "$(get_operator_pod)" | tail -n 50
+	echo "psmdb/$psmdb status:"
+	kubectl_bin get psmdb $psmdb -o jsonpath='{.status.state}{"\n"}{.status.message}{"\n"}'
+	exit 1
+}
+
+# prints how many Kubernetes auth login requests Vault received, including
+# rejected ones. Fails the test if the audit log cannot be read, so an empty
+# read is never taken for zero logins.
+vault_login_count() {
+	local audit_log
+	if ! audit_log=$(kubectl_bin exec $vault_name-0 -- cat /tmp/audit.log); then
+		echo "cannot read the Vault audit log" >&2
+		return 1
+	fi
+	echo "$audit_log" \
+		| jq -r 'select(.type == "request" and .request.path == "auth/kubernetes/login") | .type' \
+		| wc -l | tr -d ' '
 }
 
 check_vault_reinit_interval() {
@@ -443,11 +471,36 @@ main() {
 	desc 'check that rotating the vault-sync-secret token content triggers an immediate reinit'
 	check_vault_token_secret_rotation
 
-	desc 'removing tokenSecret to check kubernetes auth'
+	desc 'removing tokenSecret without serviceAccountName must not log in to Vault'
+	local logins_before logins_after
+	logins_before=$(vault_login_count)
 	kubectl_bin patch psmdb $psmdb \
 		--type='json' \
 		-p='[{"op":"remove","path":"/spec/vault/syncUsers/tokenSecret"}]'
 	kubectl_bin delete secret vault-sync-secret
+	wait_for_operator_log "spec.vault.syncUsers.serviceAccountName must be set"
+	logins_after=$(vault_login_count)
+	if [ "$logins_after" != "$logins_before" ]; then
+		echo "operator sent $((logins_after - logins_before)) Kubernetes auth login(s) to Vault without spec.vault.syncUsers.serviceAccountName"
+		exit 1
+	fi
+
+	desc 'setting serviceAccountName to check kubernetes auth'
+	kubectl_bin patch psmdb $psmdb \
+		--type=merge \
+		-p='{"spec":{"vault":{"syncUsers":{"serviceAccountName":"vault-sync"}}}}'
+	# positive control: the same audit log count must see the login now
+	local waited=0 logins_now
+	logins_now=$(vault_login_count)
+	while ((logins_now <= logins_after)); do
+		if ((waited >= 120)); then
+			echo "no Kubernetes auth login reached Vault ${waited}s after setting serviceAccountName (count stayed at $logins_now)"
+			exit 1
+		fi
+		sleep 5
+		waited=$((waited + 5))
+		logins_now=$(vault_login_count)
+	done
 
 	desc 'change MONGODB_DATABASE_ADMIN_PASSWORD'
 	vault_append "MONGODB_DATABASE_ADMIN_PASSWORD" "$newpass"
