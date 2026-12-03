@@ -34,7 +34,11 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 )
 
-func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB, clusterStatus psmdbv1.AppState) error {
+func (r *ReconcilePerconaServerMongoDB) reconcilePBM(
+	ctx context.Context,
+	cr *psmdbv1.PerconaServerMongoDB,
+	currentState psmdbv1.AppState,
+) error {
 	log := logf.FromContext(ctx).WithName("PBM")
 	ctx = logf.IntoContext(ctx, log)
 
@@ -42,8 +46,16 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *ps
 		return errors.Wrap(err, "reconcile backup version")
 	}
 
+	// clusterStatus is what reconcileCluster found by connecting to mongod in this reconcile.
+	// cr.Status.State is ready only once PBM is configured, so it can't gate this, and
+	// cr.Status.Replsets[].Status only counts ready pods, which can be ready with no primary.
+	if currentState != psmdbv1.AppStateReady {
+		log.V(1).Info("waiting for cluster to be ready", "status", currentState)
+		return nil
+	}
+
 	if cr.CompareVersion("1.20.0") >= 0 {
-		if err := r.reconcilePBMConfig(ctx, cr, clusterStatus); err != nil {
+		if err := r.reconcilePBMConfig(ctx, cr); err != nil {
 			return errors.Wrap(err, "reconcile configuration")
 		}
 	}
@@ -71,7 +83,7 @@ func isPBMUnreachable(err error) bool {
 		errors.As(err, &topology.ConnectionError{})
 }
 
-func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB, clusterStatus psmdbv1.AppState) error {
+func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
 	log := logf.FromContext(ctx)
 
 	if !cr.Spec.Backup.Enabled ||
@@ -87,14 +99,6 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, 
 	}
 
 	if isRestoring {
-		return nil
-	}
-
-	// clusterStatus is what reconcileCluster found by connecting to mongod in this reconcile.
-	// cr.Status.State is ready only once PBM is configured, so it can't gate this, and
-	// cr.Status.Replsets[].Status only counts ready pods, which can be ready with no primary.
-	if clusterStatus != psmdbv1.AppStateReady {
-		log.V(1).Info("waiting for cluster to be ready", "status", clusterStatus)
 		return nil
 	}
 
