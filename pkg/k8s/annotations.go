@@ -10,7 +10,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// PatchAnnotations sets the annotations on obj and removes those with a nil value.
+// PatchAnnotations merge-patches the given annotations on the stored obj, removing those with a nil value.
 func PatchAnnotations(ctx context.Context, c client.Client, obj client.Object, annotations map[string]*string) error {
 	if len(annotations) == 0 {
 		return nil

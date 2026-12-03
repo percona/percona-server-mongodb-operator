@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -657,7 +658,7 @@ func (r *ReconcilePerconaServerMongoDB) resyncPBMIfNeeded(ctx context.Context, c
 	go func(cr *psmdbv1.PerconaServerMongoDB) {
 		defer l.resyncMutex.Unlock()
 
-		if !r.resyncPBM(ctx, cr) {
+		if failed := r.resyncPBM(ctx, cr, l.statusMutex); failed {
 			*l.resyncFailedAt = time.Now()
 		}
 	}(cr.DeepCopy())
@@ -696,32 +697,33 @@ func (r *ReconcilePerconaServerMongoDB) claimPBMResync(ctx context.Context, cr *
 	return true, nil
 }
 
-func (r *ReconcilePerconaServerMongoDB) resyncPBM(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) bool {
+func (r *ReconcilePerconaServerMongoDB) resyncPBM(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB, statusMutex *sync.Mutex) (failed bool) {
 	log := logf.FromContext(ctx)
 
-	ok := true
 	annotations := map[string]*string{psmdbv1.AnnotationResyncInProgress: nil}
 	if err := r.resyncPBMStorages(ctx, cr); err != nil {
 		if ctx.Err() != nil {
 			log.Info("resync interrupted", "reason", ctx.Err().Error())
-			return true
+			return false
 		}
 
-		ok = false
+		failed = true
 		log.Error(err, "resync failed, retrying", "after", resyncRetryDelay)
 		note := err.Error()
 		if len(note) > maxEventNoteLength {
-			note = note[:maxEventNoteLength-3] + "..."
+			note = strings.ToValidUTF8(note[:maxEventNoteLength-3], "") + "..."
 		}
 		r.recorder.Eventf(cr, nil, corev1.EventTypeWarning, "PBMResyncFailed", "Resync", "%s", note)
 		annotations[psmdbv1.AnnotationResyncPBM] = new("true")
 	}
 
+	statusMutex.Lock()
+	defer statusMutex.Unlock()
 	if err := k8s.PatchAnnotations(ctx, r.client, cr, annotations); err != nil {
 		log.Error(err, "update resync annotations")
 	}
 
-	return ok
+	return failed
 }
 
 func (r *ReconcilePerconaServerMongoDB) resyncPBMStorages(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
