@@ -318,7 +318,8 @@ def wait_physical_restore(
     when the cluster is `ready` and both annotations are gone. While volumes reattach
     the cluster can report `error`; that fails only after `error_grace` seconds in a
     row. A cluster that is `ready` but keeps a resync annotation for `resync_timeout`
-    seconds fails too: the operator does not retry a failed resync, its log says why.
+    seconds fails too: the operator retries a failed resync, and one that keeps failing
+    keeps an annotation. The operator log and a `PBMResyncFailed` event say why.
     """
 
     MAX_EMPTY_READS = 6
