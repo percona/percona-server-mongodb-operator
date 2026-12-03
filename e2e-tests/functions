@@ -3557,6 +3557,9 @@ create_runtime_class() {
 	fi
 
 	local handler="runc"
+	if [[ -n "$OPENSHIFT" ]]; then
+		handler="crun"
+	fi
 	desc "Create RuntimeClass with handler $handler"
 	yq eval ".handler = \"$handler\"" "$conf_dir/container-rc.yaml" \
 		| kubectl_bin apply -f -

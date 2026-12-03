@@ -303,7 +303,7 @@ def compare_metadata(test_dir: str, resource: str, postfix: str = "") -> None:
 
 
 def apply_runtime_class(test_dir: str) -> None:
-    """Create the cluster-wide RuntimeClass container-rc with the runc handler.
+    """Create the cluster-wide RuntimeClass container-rc.
 
     Tests that share a cluster may use it at the same time, so an existing one is kept.
     """
@@ -313,7 +313,7 @@ def apply_runtime_class(test_dir: str) -> None:
     with open(f"{test_dir}/../conf/container-rc.yaml", "r") as f:
         config = yaml.safe_load(f)
 
-    handler = "runc"
+    handler = "crun" if os.environ.get("OPENSHIFT") else "runc"
     logger.info(f"Create RuntimeClass with handler {handler}")
     config["handler"] = handler
     # A test next to this one may create it at the same moment; that is fine.
