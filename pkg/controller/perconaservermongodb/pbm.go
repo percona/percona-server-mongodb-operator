@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/auth"
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
@@ -59,6 +60,11 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *ps
 }
 
 func isPBMUnreachable(err error) bool {
+	// The driver wraps authentication failures in a ConnectionError too.
+	if errors.As(err, new(*auth.Error)) {
+		return false
+	}
+
 	return errors.Is(err, backup.ErrNoReplsetAddrs) ||
 		mongo.IsTimeout(err) ||
 		mongo.IsNetworkError(err) ||
@@ -84,9 +90,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, 
 		return nil
 	}
 
-	// PBM may not be reachable if the statefulsets are not ready.
-	// clusterStatus is the current live state, we could use also cr.Status but
-	// that would be stale for at least 1 reconcile
+	// clusterStatus is what reconcileCluster found by connecting to mongod in this reconcile.
+	// cr.Status.State is ready only once PBM is configured, so it can't gate this, and
+	// cr.Status.Replsets[].Status only counts ready pods, which can be ready with no primary.
 	if clusterStatus != psmdbv1.AppStateReady {
 		log.V(1).Info("waiting for cluster to be ready", "status", clusterStatus)
 		return nil
