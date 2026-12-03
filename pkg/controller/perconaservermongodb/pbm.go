@@ -84,6 +84,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, 
 		return nil
 	}
 
+	// PBM may not be reachable if the statefulsets are not ready.
+	// clusterStatus is the current live state, we could use also cr.Status but
+	// that would be stale for at least 1 reconcile
 	if clusterStatus != psmdbv1.AppStateReady {
 		log.V(1).Info("waiting for cluster to be ready", "status", clusterStatus)
 		return nil
