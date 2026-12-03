@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pkg/errors"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -30,6 +31,11 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
+)
+
+const (
+	resyncRetryDelay   = 30 * time.Second
+	maxEventNoteLength = 1024
 )
 
 func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
@@ -625,9 +631,8 @@ func updateCompressionIfNeeded(ctx context.Context, pbm backup.PBM, cr *psmdbv1.
 }
 
 func (r *ReconcilePerconaServerMongoDB) resyncPBMIfNeeded(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
-	log := logf.FromContext(ctx)
-
-	if cr.Status.State != psmdbv1.AppStateReady || !cr.Spec.Backup.Enabled || !cr.PBMResyncNeeded() {
+	if cr.Status.State != psmdbv1.AppStateReady || !cr.Spec.Backup.Enabled ||
+		(!cr.PBMResyncNeeded() && !cr.PBMResyncInProgress()) {
 		return nil
 	}
 
@@ -636,58 +641,113 @@ func (r *ReconcilePerconaServerMongoDB) resyncPBMIfNeeded(ctx context.Context, c
 		return nil
 	}
 
-	log.Info("resync is needed for all storages")
-
-	orig := cr.DeepCopy()
-	if cr.Annotations == nil {
-		cr.Annotations = make(map[string]string)
-	}
-	cr.Annotations[psmdbv1.AnnotationResyncInProgress] = "true"
-	delete(cr.Annotations, psmdbv1.AnnotationResyncPBM)
-	if err := r.patchCR(ctx, cr, orig); err != nil {
-		cr.Annotations = orig.Annotations
+	if time.Since(*l.resyncFailedAt) < resyncRetryDelay {
 		l.resyncMutex.Unlock()
-		return errors.Wrap(err, "patch resync annotations")
+		return nil
+	}
+
+	start, err := r.claimPBMResync(ctx, cr)
+	if err != nil || !start {
+		l.resyncMutex.Unlock()
+		return err
 	}
 
 	// running in separate goroutine to not block reconciliation
 	// until all resync operations finished
-	go func() {
+	go func(cr *psmdbv1.PerconaServerMongoDB) {
 		defer l.resyncMutex.Unlock()
 
-		pbm, err := backup.NewPBM(ctx, r.client, cr)
-		if err != nil {
-			log.Error(err, "failed to open PBM connection")
-			return
+		if !r.resyncPBM(ctx, cr) {
+			*l.resyncFailedAt = time.Now()
 		}
-		defer func() {
-			if err := pbm.Close(ctx); err != nil {
-				log.Error(err, "failed to close PBM connection")
-			}
-		}()
+	}(cr.DeepCopy())
 
-		log.Info("starting resync for main storage")
+	return nil
+}
 
-		if err := pbm.ResyncMainStorageAndWait(ctx); err != nil {
-			log.Error(err, "failed to resync main storage")
-			return
+func (r *ReconcilePerconaServerMongoDB) claimPBMResync(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) (bool, error) {
+	log := logf.FromContext(ctx)
+
+	if cr.PBMResyncNeeded() {
+		log.Info("resync is needed for all storages")
+
+		orig := cr.DeepCopy()
+		if cr.Annotations == nil {
+			cr.Annotations = make(map[string]string)
+		}
+		cr.Annotations[psmdbv1.AnnotationResyncInProgress] = "true"
+		delete(cr.Annotations, psmdbv1.AnnotationResyncPBM)
+		if err := r.patchCR(ctx, cr, orig); err != nil {
+			cr.Annotations = orig.Annotations
+			return false, errors.Wrap(err, "patch resync annotations")
+		}
+		return true, nil
+	}
+
+	fresh := new(psmdbv1.PerconaServerMongoDB)
+	if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(cr), fresh); err != nil {
+		return false, errors.Wrap(err, "get cluster")
+	}
+	if !fresh.PBMResyncInProgress() {
+		return false, nil
+	}
+
+	log.Info("restarting resync that did not finish")
+	return true, nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) resyncPBM(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) bool {
+	log := logf.FromContext(ctx)
+
+	ok := true
+	annotations := map[string]*string{psmdbv1.AnnotationResyncInProgress: nil}
+	if err := r.resyncPBMStorages(ctx, cr); err != nil {
+		if ctx.Err() != nil {
+			log.Info("resync interrupted", "reason", ctx.Err().Error())
+			return true
 		}
 
-		if len(cr.Spec.Backup.Storages) > 1 {
-			log.Info("starting resync for all profiles")
-
-			if err := pbm.ResyncProfileAndWait(ctx, "all"); err != nil {
-				log.Error(err, "failed to resync profiles")
-				return
-			}
+		ok = false
+		log.Error(err, "resync failed, retrying", "after", resyncRetryDelay)
+		note := err.Error()
+		if len(note) > maxEventNoteLength {
+			note = note[:maxEventNoteLength-3] + "..."
 		}
+		r.recorder.Eventf(cr, nil, corev1.EventTypeWarning, "PBMResyncFailed", "Resync", "%s", note)
+		annotations[psmdbv1.AnnotationResyncPBM] = new("true")
+	}
 
-		err = k8s.DeannotateObject(ctx, r.client, cr, psmdbv1.AnnotationResyncInProgress)
-		if err != nil {
-			log.Error(err, "failed to delete annotation")
-			return
+	if err := k8s.PatchAnnotations(ctx, r.client, cr, annotations); err != nil {
+		log.Error(err, "update resync annotations")
+	}
+
+	return ok
+}
+
+func (r *ReconcilePerconaServerMongoDB) resyncPBMStorages(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
+	log := logf.FromContext(ctx)
+
+	pbm, err := r.newPBM(ctx, r.client, cr)
+	if err != nil {
+		return errors.Wrap(err, "open PBM connection")
+	}
+	defer func() {
+		if err := pbm.Close(ctx); err != nil {
+			log.Error(err, "failed to close PBM connection")
 		}
 	}()
+
+	log.Info("starting resync for main storage")
+	if err := pbm.ResyncMainStorageAndWait(ctx); err != nil {
+		return errors.Wrap(err, "resync main storage")
+	}
+
+	if len(cr.Spec.Backup.Storages) > 1 {
+		log.Info("starting resync for all profiles")
+		if err := pbm.ResyncProfileAndWait(ctx, "all"); err != nil {
+			return errors.Wrap(err, "resync profiles")
+		}
+	}
 
 	return nil
 }

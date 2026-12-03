@@ -2,10 +2,27 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 
+	"github.com/pkg/errors"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// PatchAnnotations sets the annotations on obj and removes those with a nil value.
+func PatchAnnotations(ctx context.Context, c client.Client, obj client.Object, annotations map[string]*string) error {
+	if len(annotations) == 0 {
+		return nil
+	}
+
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"annotations": annotations}})
+	if err != nil {
+		return errors.Wrap(err, "marshal annotations patch")
+	}
+
+	return c.Patch(ctx, obj.DeepCopyObject().(client.Object), client.RawPatch(types.MergePatchType, patch))
+}
 
 // AnnotateObject adds the specified annotations to the object
 func AnnotateObject(ctx context.Context, c client.Client, obj client.Object, annotations map[string]string) error {
