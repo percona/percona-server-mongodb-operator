@@ -34110,6 +34110,8 @@ spec:
                         type: string
                       role:
                         type: string
+                      serviceAccountName:
+                        type: string
                       tokenSecret:
                         type: string
                     type: object
@@ -34441,6 +34443,12 @@ rules:
   - update
   - patch
   - delete
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts/token
+  verbs:
+  - create
 - apiGroups:
   - apps
   resources:

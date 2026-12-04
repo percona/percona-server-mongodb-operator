@@ -87,6 +87,8 @@ spec:
 #      mountPath: secrets
 #      keyPath: psmdb/operator/namespace/my-cluster-name/users
 #      tokenSecret: my-vault-sync-token-secret
+#      # used when tokenSecret is empty; the Vault role must be bound to this SA and have audience=vault
+#      serviceAccountName: my-vault-sync-sa
   secrets:
     users: my-cluster-name-secrets
     encryptionKey: my-cluster-name-mongodb-encryption-key
