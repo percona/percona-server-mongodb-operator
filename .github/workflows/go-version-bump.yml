@@ -1,0 +1,112 @@
+name: Bump Go version
+
+# Dependabot does not update the go directive in go.mod, so this workflow
+# opens a PR when a newer stable Go release is out.
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # 01:00 UTC on the 1st and 15th of each month, roughly every two weeks.
+    - cron: "0 1 1,15 * *"
+  workflow_dispatch:
+
+jobs:
+  bump:
+    name: Bump Go version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GOTOOLCHAIN: local
+      MODULES: ". cmd/mongodb-healthcheck/logger/lumberjack .github/linters"
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Find the latest stable Go release
+        id: latest
+        run: |
+          latest="$(curl -fsSL 'https://go.dev/VERSION?m=text' | head -n1 | sed 's/^go//')"
+          current="$(sed -n 's/^go //p' go.mod)"
+          echo "current=${current} latest=${latest}"
+          echo "version=${latest}" >>"$GITHUB_OUTPUT"
+          echo "minor=$(echo "$latest" | cut -d. -f1,2)" >>"$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.latest.outputs.version }}
+          cache: false
+
+      - name: Bump the go directive
+        id: bump
+        env:
+          VERSION: ${{ steps.latest.outputs.version }}
+          MINOR: ${{ steps.latest.outputs.minor }}
+        run: |
+          for dir in $MODULES; do
+            current="$(sed -n 's/^go //p' "$dir/go.mod")"
+            # Keep each module's precision: a module that declares only
+            # major.minor (go 1.27) moves on minor releases only.
+            target="$VERSION"
+            case "$current" in
+              *.*.*) ;;
+              *) target="$MINOR" ;;
+            esac
+            # Only move forward: skip modules already at or above the target.
+            if [ "$(printf '%s\n%s\n' "$current" "$target" | sort -V | tail -n1)" = "$current" ]; then
+              echo "$dir: go $current is up to date"
+              continue
+            fi
+            echo "$dir: go $current -> $target"
+            (cd "$dir" && go mod edit -go="$target" && go mod tidy)
+          done
+
+          # Keep the builder images on the same Go minor version, once Docker
+          # Hub has the tag (it can lag a Go release by a few hours).
+          if docker manifest inspect "golang:${MINOR}" >/dev/null 2>&1; then
+            sed -i -E "s/golang:1\.[0-9]+([^0-9.]|$)/golang:${MINOR}\1/" build/Dockerfile Jenkinsfile
+          else
+            echo "::warning::golang:${MINOR} is not on Docker Hub yet, builder images left as they are"
+          fi
+
+          git diff --stat
+          if git diff --quiet; then
+            echo "changed=false" >>"$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      # Run here because a PR opened with GITHUB_TOKEN does not trigger the
+      # test workflow, so the PR is opened only once the unit tests pass.
+      - name: Build and run unit tests
+        if: steps.bump.outputs.changed == 'true'
+        run: |
+          go build ./...
+          make test
+
+      - name: Open a pull request
+        if: steps.bump.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          # PRs opened with GITHUB_TOKEN do not trigger other workflows. Set
+          # GO_BUMP_TOKEN (a PAT or GitHub App token) to get CI on the PR.
+          token: ${{ secrets.GO_BUMP_TOKEN || github.token }}
+          branch: go-version-bump
+          delete-branch: true
+          commit-message: "CLOUD-727: Bump Go to ${{ steps.latest.outputs.version }}"
+          title: "CLOUD-727: Bump Go to ${{ steps.latest.outputs.version }}"
+          body: |
+            Bumps the `go` directive to ${{ steps.latest.outputs.version }} in the go.mod
+            files of ${{ env.MODULES }} (a module that declares only major.minor moves on
+            minor releases only), runs `go mod tidy`, and moves the `golang` builder image
+            in `build/Dockerfile` and `Jenkinsfile` to ${{ steps.latest.outputs.minor }}
+            when Docker Hub has that tag. `go build ./...` and `make test` passed before
+            this PR was opened.
+
+            Opened by `.github/workflows/go-version-bump.yml`.
+          labels: dependencies
+          reviewers: hors, egegunes, gkech
