@@ -5,8 +5,10 @@ platformSkips:
     - name: demand-backup-eks-credentials-irsa
       reason: requires EKS IRSA
   gke-arm64:
-    - name: monitoring-pmm3
-      reason: PMM 3 images are unavailable for ARM64
+    - name: demand-backup-eks-credentials
+      reason: requires EKS credentials integration
+    - name: demand-backup-eks-credentials-irsa
+      reason: requires EKS IRSA
     - name: upgrade
       reason: upgrade images are unavailable for ARM64
     - name: upgrade-sharded
@@ -43,6 +45,8 @@ platformSkips:
       reason: requires EKS credentials integration
     - name: demand-backup-eks-credentials-irsa
       reason: requires EKS IRSA
+    - name: demand-backup-gcs-workload-identity
+      reason: requires GKE Workload Identity
     - name: multi-cluster-service
       reason: requires GKE Multi-Cluster Services
 
@@ -51,13 +55,19 @@ mongoVersionSkips:
     tests:
       - name: vector-search
         reason: requires MongoDB 8.3+
+      - name: vector-search-sharded
+        reason: requires MongoDB 8.3+
   - version: [7, 0]
     tests:
       - name: vector-search
         reason: requires MongoDB 8.3+
+      - name: vector-search-sharded
+        reason: requires MongoDB 8.3+
   - version: [8, 0]
     tests:
       - name: vector-search
+        reason: requires MongoDB 8.3+
+      - name: vector-search-sharded
         reason: requires MongoDB 8.3+
 
 # suites: pr, release, minikube, distro, backups
