@@ -969,6 +969,12 @@ type ReplsetSpec struct {
 	// LogStorage moves mongod logs to their own PVC at /data/db/logs. Needs the log collector.
 	// Toggling it on running pods needs SmartUpdate and recreates the statefulset; data PVCs are kept.
 	LogStorage *StorageSpec `json:"logStorage,omitempty"`
+
+	// AutoConfig sets net.maxIncomingConnections for the replset with the
+	// MongoDB operator calculator, and warns when the mongod resources cannot
+	// serve the connections. It applies to the voting members and the
+	// arbiter; hidden and non-voting members keep their own configuration.
+	AutoConfig *AutoConfigSpec `json:"autoConfig,omitempty"`
 }
 
 func (r *ReplsetSpec) SearchStorage(cr *PerconaServerMongoDB) *VolumeSpec {
@@ -1229,6 +1235,12 @@ type MongosSpec struct {
 	HostAliases              []corev1.HostAlias         `json:"hostAliases,omitempty"`
 	VPA                      *ComponentVPASpec          `json:"vpa,omitempty"`
 	Logs                     *MongosLogsSpec            `json:"logs,omitempty"`
+
+	// AutoConfig sets net.maxIncomingConnections for each mongos with the
+	// MongoDB operator calculator, and warns when the mongos resources are
+	// below what it recommends. Connections is per mongos and required.
+	// +kubebuilder:validation:XValidation:rule="!has(self.enabled) || !self.enabled || has(self.connections)",message="autoConfig.connections is required for mongos"
+	AutoConfig *AutoConfigSpec `json:"autoConfig,omitempty"`
 }
 
 type MongosLogsSpec struct {

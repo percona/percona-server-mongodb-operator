@@ -24,7 +24,6 @@ import (
 	psmdbconfig "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector/logrotate"
-	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/vectorsearch"
 )
 
 var errConfigNotInCache = errors.New("config map is not in the cache yet")
@@ -253,8 +252,6 @@ func (r *ReconcilePerconaServerMongoDB) getStatefulsetFromReplset(ctx context.Co
 	}
 
 	sfsName := cr.Name + "-" + rs.Name
-	mongodCustomConfigName := naming.MongodCustomConfigName(cr, rs)
-	mongodConfiguration := string(rs.Configuration)
 
 	if rs.ClusterRole == api.ClusterRoleConfigSvr {
 		ls[naming.LabelKubernetesComponent] = api.ConfigReplSetName
@@ -265,16 +262,18 @@ func (r *ReconcilePerconaServerMongoDB) getStatefulsetFromReplset(ctx context.Co
 		sfsName += "-" + naming.ComponentArbiter
 	case naming.ComponentNonVoting:
 		sfsName += "-" + naming.ComponentNonVotingShort
-		mongodCustomConfigName = naming.NonVotingConfigMapName(cr, rs)
-		mongodConfiguration = string(rs.NonVoting.Configuration)
 	case naming.ComponentHidden:
 		sfsName += "-" + naming.ComponentHidden
-		mongodCustomConfigName = naming.HiddenConfigMapName(cr, rs)
-		mongodConfiguration = string(rs.Hidden.Configuration)
 	}
 
+	mongodConf, err := mongodConfigFor(cr, rs, ls[naming.LabelKubernetesComponent])
+	if err != nil {
+		return nil, err
+	}
+	mongodCustomConfigName := mongodConf.name
+
 	sfs := psmdb.NewStatefulSet(sfsName, cr.Namespace)
-	err := setControllerReference(cr, sfs, r.scheme)
+	err = setControllerReference(cr, sfs, r.scheme)
 	if err != nil {
 		return nil, errors.Wrapf(err, "set owner ref for StatefulSet %s", sfs.Name)
 	}
@@ -291,13 +290,9 @@ func (r *ReconcilePerconaServerMongoDB) getStatefulsetFromReplset(ctx context.Co
 
 	// ConfigMap is created earlier and may not be in the cache yet
 	if !mongodCustomConfig.Type.IsUsable() {
-		// even if user doesn't have custom config, we might need to inject something for vector search
-		mongodConfiguration, err = vectorsearch.InjectMongodConfig(mongodConfiguration, cr, rs)
-		if err != nil {
-			return nil, errors.Wrap(err, "inject search setParameters")
-		}
-
-		if mongodConfiguration != "" {
+		// the config map step writes the same configuration; wait for it
+		// unless it is empty and the config map was not written
+		if mongodConf.conf != "" {
 			err = retry.OnError(retry.DefaultBackoff, func(err error) bool {
 				return errors.Is(err, errConfigNotInCache)
 			}, func() error {

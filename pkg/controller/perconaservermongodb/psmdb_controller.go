@@ -45,6 +45,7 @@ import (
 	k8sutils "github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/autoconfig"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 	psmdbconfig "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector"
@@ -218,6 +219,12 @@ type ReconcilePerconaServerMongoDB struct {
 	restConfig *rest.Config
 	recorder   events.EventRecorder
 
+	// autoConfigReports holds the last autoConfig problem reported for each
+	// cluster component, so one that persists across reconciles is logged
+	// and evented once. Entries are dropped when the problem goes away,
+	// autoConfig is turned off, or the cluster is deleted.
+	autoConfigReports sync.Map
+
 	crons                 CronRegistry
 	clientcmd             ClientCmd
 	serverVersion         *version.ServerVersion
@@ -304,6 +311,7 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 			// Request object not found, could have been deleted after reconcile request.
 			// Owned objects are automatically garbage collected. For additional cleanup logic use finalizers.
 			// Return and don't requeue
+			r.forgetAutoConfigReports(request.NamespacedName)
 			return reconcile.Result{}, nil
 		}
 		// Error reading the object - requeue the request.
@@ -1181,11 +1189,15 @@ func (r *ReconcilePerconaServerMongoDB) deleteMongosIfNeeded(ctx context.Context
 }
 
 func (r *ReconcilePerconaServerMongoDB) reconcileMongodConfigMaps(ctx context.Context, cr *api.PerconaServerMongoDB, repls []*api.ReplsetSpec) error {
-	reconcileConfigMap := func(rs *api.ReplsetSpec, name string, configuration string) error {
-		configuration, err := vectorsearch.InjectMongodConfig(configuration, cr, rs)
+	reconcileConfigMap := func(rs *api.ReplsetSpec, component string) error {
+		m, err := mongodConfigFor(cr, rs, component)
 		if err != nil {
-			return errors.Wrap(err, "inject search setParameters")
+			return err
 		}
+		if component != naming.ComponentNonVoting && component != naming.ComponentHidden {
+			r.reportMongodAutoConfig(ctx, cr, rs, m)
+		}
+		name, configuration := m.name, m.conf
 		if configuration == "" {
 			if err := deleteConfigMapIfExists(ctx, r.client, cr, name); err != nil {
 				return errors.Wrapf(err, "failed to delete mongod config map %s", name)
@@ -1230,7 +1242,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongodConfigMaps(ctx context.Co
 	}
 
 	for _, rs := range repls {
-		if err := reconcileConfigMap(rs, naming.MongodCustomConfigName(cr, rs), string(rs.Configuration)); err != nil {
+		if err := reconcileConfigMap(rs, naming.ComponentMongod); err != nil {
 			return errors.Wrap(err, "failed to reconcile config map")
 		}
 		component := naming.ComponentMongod
@@ -1242,7 +1254,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongodConfigMaps(ctx context.Co
 		}
 
 		if rs.NonVoting.Enabled {
-			if err := reconcileConfigMap(rs, naming.NonVotingConfigMapName(cr, rs), string(rs.NonVoting.Configuration)); err != nil {
+			if err := reconcileConfigMap(rs, naming.ComponentNonVoting); err != nil {
 				return errors.Wrap(err, "failed to reconcile config map")
 			}
 			if err := reconcileHookscript(rs, naming.ComponentNonVoting, rs.NonVoting.HookScript); err != nil {
@@ -1251,7 +1263,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongodConfigMaps(ctx context.Co
 		}
 
 		if rs.Hidden.Enabled {
-			if err := reconcileConfigMap(rs, naming.HiddenConfigMapName(cr, rs), string(rs.Hidden.Configuration)); err != nil {
+			if err := reconcileConfigMap(rs, naming.ComponentHidden); err != nil {
 				return errors.Wrap(err, "failed to reconcile config map")
 			}
 			if err := reconcileHookscript(rs, naming.ComponentHidden, rs.Hidden.HookScript); err != nil {
@@ -1269,12 +1281,138 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongodConfigMaps(ctx context.Co
 	return nil
 }
 
+// mongodConfig is the mongod config map of a set of replset members.
+type mongodConfig struct {
+	name string
+	conf string
+	// autoConfig and autoConfigErr are the outcome of the autoConfig
+	// calculation; both are nil when autoConfig does not apply.
+	autoConfig    *autoconfig.Result
+	autoConfigErr error
+}
+
+// mongodConfigFor returns the mongod config map of a replset's members
+// (component naming.ComponentNonVoting, naming.ComponentHidden, or any other
+// for the voting members and the arbiter, which share one). It is the user
+// configuration with autoConfig (voting members and the arbiter only) and the
+// vector search parameters merged in. The config map step writes it and the
+// StatefulSet step waits for it, so both use this function.
+func mongodConfigFor(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, component string) (mongodConfig, error) {
+	var m mongodConfig
+	switch component {
+	case naming.ComponentNonVoting:
+		m.name, m.conf = naming.NonVotingConfigMapName(cr, rs), string(rs.NonVoting.Configuration)
+	case naming.ComponentHidden:
+		m.name, m.conf = naming.HiddenConfigMapName(cr, rs), string(rs.Hidden.Configuration)
+	default:
+		m.name = naming.MongodCustomConfigName(cr, rs)
+		// The limit is applied also when the resources are overloaded; only a
+		// value the user sets in the configuration overrides it. When the
+		// calculation fails, the user configuration is used as it is.
+		m.conf, m.autoConfig, m.autoConfigErr = autoconfig.InjectMongodConfig(string(rs.Configuration), cr, rs)
+	}
+
+	conf, err := vectorsearch.InjectMongodConfig(m.conf, cr, rs)
+	if err != nil {
+		return mongodConfig{}, errors.Wrap(err, "inject search setParameters")
+	}
+	m.conf = conf
+	return m, nil
+}
+
+// reportMongodAutoConfig reports the autoConfig outcome of a replset's voting
+// members as a warning event when it needs attention.
+func (r *ReconcilePerconaServerMongoDB) reportMongodAutoConfig(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, m mongodConfig) {
+	component := "replset " + rs.Name
+	res := m.autoConfig
+	switch {
+	case m.autoConfigErr != nil:
+		r.autoConfigFailed(ctx, cr, component, m.autoConfigErr, "replset", rs.Name)
+	case res != nil && res.Overloaded:
+		r.autoConfigWarn(cr, component, "AutoConfigOverloaded",
+			fmt.Sprintf("%s: maxIncomingConnections=%d; %s", component, res.MaxIncomingConnections, res.Message))
+	case res != nil && res.CloseToLimit:
+		r.autoConfigWarn(cr, component, "AutoConfigCloseToLimit",
+			fmt.Sprintf("%s: maxIncomingConnections=%d; %s", component, res.MaxIncomingConnections, res.Message))
+	default:
+		r.autoConfigClear(cr, component)
+	}
+}
+
+// autoConfigMongos does the same as autoConfigMongod for mongos, and warns
+// when the mongos resources are below the calculator's recommendation.
+func (r *ReconcilePerconaServerMongoDB) autoConfigMongos(ctx context.Context, cr *api.PerconaServerMongoDB, userConfig string) string {
+	const component = "mongos"
+	conf, res, err := autoconfig.InjectMongosConfig(userConfig, cr)
+	switch {
+	case err != nil:
+		r.autoConfigFailed(ctx, cr, component, err)
+	case res != nil && res.Overloaded:
+		r.autoConfigWarn(cr, component, "AutoConfigOverloaded",
+			fmt.Sprintf("%s: maxIncomingConnections=%d; %s", component, res.MaxIncomingConnections, res.Message))
+	case res != nil && res.Undersized != "":
+		r.autoConfigWarn(cr, component, "AutoConfigMongosUndersized",
+			fmt.Sprintf("%s: %s; maxIncomingConnections=%d", component, res.Undersized, res.MaxIncomingConnections))
+	default:
+		r.autoConfigClear(cr, component)
+	}
+	return conf
+}
+
+// autoConfigFailed reports a calculation that produced no limit. The
+// configuration falls back to the user's own.
+func (r *ReconcilePerconaServerMongoDB) autoConfigFailed(ctx context.Context, cr *api.PerconaServerMongoDB, component string, err error, logKeysAndValues ...any) {
+	msg := fmt.Sprintf("%s: %v", component, err)
+	if !r.autoConfigReportChanged(cr, component, "AutoConfigFailed: "+msg) {
+		return
+	}
+	logf.FromContext(ctx).Error(err, "autoconfig calculation failed, using the user configuration", logKeysAndValues...)
+	r.recorder.Eventf(cr, nil, corev1.EventTypeWarning, "AutoConfigFailed", "AutoConfig", "%s", msg)
+}
+
+// autoConfigWarn emits a warning event unless the same one was the last
+// reported for the component.
+func (r *ReconcilePerconaServerMongoDB) autoConfigWarn(cr *api.PerconaServerMongoDB, component, reason, msg string) {
+	if r.autoConfigReportChanged(cr, component, reason+": "+msg) {
+		r.recorder.Eventf(cr, nil, corev1.EventTypeWarning, reason, "AutoConfig", "%s", msg)
+	}
+}
+
+// autoConfigClear forgets the last report for a component once its
+// calculation succeeds without a warning, so a later problem is reported
+// again.
+func (r *ReconcilePerconaServerMongoDB) autoConfigClear(cr *api.PerconaServerMongoDB, component string) {
+	r.autoConfigReports.Delete(autoConfigReportKey(cr, component))
+}
+
+// autoConfigReportChanged records report as the last one for a component and
+// tells whether it differs from the previous one.
+func (r *ReconcilePerconaServerMongoDB) autoConfigReportChanged(cr *api.PerconaServerMongoDB, component, report string) bool {
+	prev, loaded := r.autoConfigReports.Swap(autoConfigReportKey(cr, component), report)
+	return !loaded || prev != report
+}
+
+// forgetAutoConfigReports drops the reports of a deleted cluster.
+func (r *ReconcilePerconaServerMongoDB) forgetAutoConfigReports(nn types.NamespacedName) {
+	prefix := nn.String() + "/"
+	r.autoConfigReports.Range(func(key, _ any) bool {
+		if strings.HasPrefix(key.(string), prefix) {
+			r.autoConfigReports.Delete(key)
+		}
+		return true
+	})
+}
+
+func autoConfigReportKey(cr *api.PerconaServerMongoDB, component string) string {
+	return types.NamespacedName{Namespace: cr.Namespace, Name: cr.Name}.String() + "/" + component
+}
+
 func (r *ReconcilePerconaServerMongoDB) reconcileMongosConfigMaps(ctx context.Context, cr *api.PerconaServerMongoDB) error {
 	reconcileConfigMap := func() error {
 		name := naming.MongosCustomConfigName(cr)
 		var userConfig string
 		if cr.Spec.Sharding.Enabled {
-			userConfig = string(cr.Spec.Sharding.Mongos.Configuration)
+			userConfig = r.autoConfigMongos(ctx, cr, string(cr.Spec.Sharding.Mongos.Configuration))
 		}
 		configuration, err := vectorsearch.InjectMongosConfig(userConfig, cr)
 		if err != nil {
