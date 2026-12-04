@@ -87,6 +87,8 @@ spec:
 #      mountPath: secrets
 #      keyPath: psmdb/operator/namespace/my-cluster-name/users
 #      tokenSecret: my-vault-sync-token-secret
+#      # used when tokenSecret is empty; the Vault role must be bound to this SA and have audience=vault
+#      serviceAccountName: my-vault-sync-sa
   secrets:
     users: my-cluster-name-secrets
     encryptionKey: my-cluster-name-mongodb-encryption-key
@@ -1190,7 +1192,8 @@ spec:
 #                   echo 'ERROR: failed to rotate mongod.log with mongosh' >&2
 #                   exit 1
 #               fi
-#               find /data/db/logs/ -type f -name 'mongod.log.*' -mtime +7 -delete
+#               LOG_PATH=/data/db/logs/mongod.log MAX_FILE_KIB=512000 MAX_COUNT=7 DAYS=7 \
+#                   bash /opt/percona/logcollector/logrotate/mongodb-log-retention.sh || exit 1
 #           endscript
 #        }
 #
@@ -1228,7 +1231,8 @@ spec:
 #                   echo 'ERROR: failed to rotate mongos.log with mongosh' >&2
 #                   exit 1
 #               fi
-#               find /data/db/logs/ -type f -name 'mongos.log.*' -mtime +7 -delete
+#               LOG_PATH=/data/db/logs/mongos.log MAX_FILE_KIB=512000 MAX_COUNT=7 DAYS=7 \
+#                   bash /opt/percona/logcollector/logrotate/mongodb-log-retention.sh || exit 1
 #           endscript
 #        }
 #      extraConfig:
