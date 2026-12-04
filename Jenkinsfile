@@ -23,6 +23,207 @@ import groovy.transform.Field
 // Per cluster: last test start, the open load wait and the wait totals. Guarded by tests.
 @Field def startGuards = [:]
 
+// Targeted e2e tests for PRs:
+// - With the "only-targeted-e2e-tests" label, push builds do not run e2e tests.
+// - A PR comment "/run arbiter limits" (or "/run tests=arbiter,limits") from a repository
+//   collaborator starts a build (issueCommentTrigger) that runs only those tests, also when
+//   they already passed on this commit. "/run group=backup" (or "groups=backup,sharding")
+//   runs the PR suite tests of those groups from e2e-tests/tests.yaml; names and groups mix.
+// - Plain "/run" or "/retest" runs the PR suite without the tests that already passed on
+//   this commit, so it reruns only the failed ones (like Build Now).
+// - Merge gate: with the label, a push build without a passed e2e run on its commit ends UNSTABLE,
+//   so the required Jenkins check is not green until a /run (or /retest) build passes on that commit.
+//   A push that changes only .e2eignore files keeps the previous green result.
+// - A test that failed on a PR keeps every later e2e build of the PR UNSTABLE until the test passes,
+//   also on a later commit, so a /run of other tests cannot hide the failure. Failures of tests that
+//   are no longer in the PR suite (renamed or removed) are ignored.
+// - A new build stops the running one (abortPrevious), so the trigger matches only well-formed
+//   commands; a typo such as "/run Arbiter" starts nothing. Unknown test or group names get a reply.
+@Field String targetedTestsLabel = 'only-targeted-e2e-tests'
+@Field def requestedTests = []
+@Field def requestedGroups = []
+@Field boolean waitingForTargetedRun = false
+@Field def failedEarlierOnPR = []
+@Field def prSuiteTests = []
+
+boolean isCommentBuild() {
+    return env.GITHUB_COMMENT != null
+}
+
+boolean isTargetedRun() {
+    return requestedTests || requestedGroups
+}
+
+// Parses the first line of a "/run" or "/retest" comment into [tests: [...], groups: [...]].
+// Both empty means the PR suite without the tests that already passed on this commit.
+Map parseRunComment(String comment) {
+    def line = comment.trim().split('\n')[0].trim()
+    def words = line.split('\\s+')
+    def usage = "Use '/run name1 name2', '/run tests=name1,name2' or '/run groups=group1,group2'."
+    if (words[0] == '/retest') {
+        if (words.size() > 1) {
+            error "'/retest' takes no test names. Use '/run name1 name2' to run selected tests."
+        }
+        return [tests: [], groups: []]
+    }
+    if (words[0] != '/run') {
+        error "The first line must start with '/run' or '/retest'."
+    }
+    def result = [tests: [], groups: []]
+    for (int i = 1; i < words.size(); i++) {
+        def word = words[i]
+        def kind = 'tests'
+        def eq = word.indexOf('=')
+        if (eq >= 0) {
+            def key = word.substring(0, eq)
+            if (['test', 'tests'].contains(key)) {
+                kind = 'tests'
+            } else if (['group', 'groups'].contains(key)) {
+                kind = 'groups'
+            } else {
+                error "Unknown option '${key}=' in '${line}'. ${usage}"
+            }
+            word = word.substring(eq + 1)
+        }
+        for (name in word.split(',')) {
+            if (!name) {
+                continue
+            }
+            if (!(name ==~ /[a-z0-9][a-z0-9-]*/)) {
+                error "Invalid ${kind == 'groups' ? 'group' : 'test'} name '${name}' in '${line}'. ${usage}"
+            }
+            if (!result[kind].contains(name)) {
+                result[kind].add(name)
+            }
+        }
+    }
+    if (!result.tests && !result.groups && words.size() > 1) {
+        error "No test or group names in '${line}'."
+    }
+    return result
+}
+
+void readRunComment() {
+    if (!isCommentBuild()) {
+        return
+    }
+    echo "Build started by a comment from ${env.GITHUB_COMMENT_AUTHOR}: ${env.GITHUB_COMMENT}"
+    try {
+        def parsed = parseRunComment(env.GITHUB_COMMENT)
+        requestedTests = parsed.tests
+        requestedGroups = parsed.groups
+    } catch (Exception e) {
+        rejectRunComment(e.message)
+    }
+    if (requestedTests) {
+        echo "Requested tests: ${requestedTests.join(', ')}"
+    }
+    if (requestedGroups) {
+        echo "Requested groups: ${requestedGroups.join(', ')}"
+    }
+    if (!isTargetedRun()) {
+        echo "Running the tests that did not pass on this commit yet."
+    }
+}
+
+// Marks a commit on which a build ran e2e tests and all of them passed. "_" never occurs in test names.
+String e2ePassedMarker() {
+    return "${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}_e2e-passed"
+}
+
+// Failure markers are kept per PR, not per commit: a test that failed on any commit of the PR stays
+// listed until it passes, so a new push does not forget earlier failures.
+String failedTestsPath() {
+    return "s3://percona-jenkins-artifactory/${JOB_NAME}/failed-tests/"
+}
+
+void markTestFailed(String testName) {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh """
+            touch failed-${testName}
+            aws s3 cp --quiet failed-${testName} ${failedTestsPath()}${testName} || :
+        """
+    }
+}
+
+void clearTestFailed(String testName) {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh "aws s3 rm --quiet ${failedTestsPath()}${testName} || :"
+    }
+}
+
+// Tests of the current PR suite whose latest run on this PR failed, in this build or an earlier one.
+List failedTestsOnPR() {
+    def out = ''
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        out = sh(script: "aws s3 ls ${failedTestsPath()} || :", returnStdout: true).trim()
+    }
+    def failed = []
+    for (line in out.split('\n')) {
+        def parts = line.trim().tokenize(' ')
+        if (parts && prSuiteTests.contains(parts[-1])) {
+            failed.add(parts[-1])
+        } else if (parts && parts.size() == 4) {
+            echo "Ignoring the failure of ${parts[-1]}: it is not in the PR suite anymore."
+        }
+    }
+    return failed
+}
+
+boolean e2ePassedOnCommit() {
+    def status = 1
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        status = sh(
+            script: "aws s3api head-object --bucket percona-jenkins-artifactory --key ${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${e2ePassedMarker()} >/dev/null 2>&1",
+            returnStatus: true
+        )
+    }
+    return status == 0
+}
+
+// Merge gate for PRs with the targeted label: the push build skips e2e tests, and its result keeps
+// the required Jenkins check failed until an e2e run passes on this commit.
+void requireTargetedRun() {
+    if (e2ePassedOnCommit()) {
+        echo "An e2e run already passed on ${env.GIT_SHORT_COMMIT}. Keeping the PR check green."
+        return
+    }
+    waitingForTargetedRun = true
+    currentBuild.result = 'UNSTABLE'
+    currentBuild.description = "No e2e run on this commit yet: comment /run <test> ..."
+    echo "No e2e run passed on ${env.GIT_SHORT_COMMIT} yet. The PR check stays failed until a '/run <test> ...' or '/retest' build passes on this commit."
+}
+
+void rejectRunComment(String reason) {
+    needToRunTests = false
+    pullRequest.comment("@${env.GITHUB_COMMENT_AUTHOR} Your comment did not start the tests: ${reason}${stoppedBuildNote()}")
+    error reason
+}
+
+// disableConcurrentBuilds(abortPrevious) stops the running build as soon as a comment build is
+// queued, before the comment is checked. Tell the author when a rejected comment did that.
+String stoppedBuildNote() {
+    def prev = currentBuild.previousBuild
+    if (prev == null) {
+        return ''
+    }
+    def stoppedByThis = prev.result == null ||
+        (prev.result == 'ABORTED' && prev.startTimeInMillis + prev.duration >= currentBuild.timeInMillis - 60000)
+    if (!stoppedByThis) {
+        return ''
+    }
+    return " It also stopped build #${prev.number}; comment `/retest` (or repeat its `/run` command) to run those tests again."
+}
+
+boolean hasLabel(String label) {
+    try {
+        return pullRequest.labels.contains(label)
+    } catch (Exception e) {
+        echo "Could not read PR labels: ${e.message}"
+    }
+    return false
+}
+
 void createCluster(String CLUSTER_SUFFIX) {
     withCredentials([string(credentialsId: 'GCP_PROJECT_ID', variable: 'GCP_PROJECT'), file(credentialsId: 'gcloud-key-file', variable: 'CLIENT_SECRET_FILE')]) {
         sh """
@@ -630,11 +831,37 @@ void initTests() {
     def mongoVersion = detectMongoVersion()
     echo "Detected MongoDB version: ${mongoVersion}"
 
-    def output = sh(
-        script: "export PATH=\"\$HOME/.local/bin:\$PATH\"; uv run e2e-tests/select_tests.py list --suite pr --platform gke --operator-mode cluster-wide --mongo-version ${mongoVersion} --format lines",
-        returnStdout: true
-    ).trim()
-    def records = output.split('\n').findAll { it }
+    def selectTests = { String extraArgs ->
+        def output = sh(
+            script: "export PATH=\"\$HOME/.local/bin:\$PATH\"; uv run e2e-tests/select_tests.py list --suite pr --platform gke --operator-mode cluster-wide --mongo-version ${mongoVersion} ${extraArgs} --format lines",
+            returnStdout: true
+        ).trim()
+        return output.split('\n').findAll { it }
+    }
+    def records = selectTests('')
+    prSuiteTests = records
+
+    if (isTargetedRun()) {
+        def suite = "the PR suite for GKE, cluster-wide, MongoDB ${mongoVersion}"
+        def unknown = requestedTests.findAll { !records.contains(it) }
+        if (unknown) {
+            rejectRunComment("not in ${suite}: ${unknown.join(', ')}")
+        }
+        def selected = [] + requestedTests
+        def emptyGroups = []
+        for (group in requestedGroups) {
+            def groupTests = selectTests("--group ${group}")
+            if (!groupTests) {
+                emptyGroups.add(group)
+            }
+            selected.addAll(groupTests)
+        }
+        if (emptyGroups) {
+            rejectRunComment("no tests of group(s) ${emptyGroups.join(', ')} in ${suite}. Groups are listed in e2e-tests/tests.yaml.")
+        }
+        records = records.findAll { selected.contains(it) }
+        echo "Running ${records.size()} selected test(s): ${records.join(', ')}"
+    }
 
     for (int i=0; i<records.size(); i++) {
         tests.add(["name": records[i], "cluster": "NA", "result": "skipped", "time": "0"])
@@ -643,7 +870,29 @@ void initTests() {
     if (testsPerCluster > 1) {
         loadTestPlacement()
     }
-    markPassedTests()
+
+    // This run decides again whether e2e tests passed on this commit (merge gate).
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh "aws s3 rm --quiet s3://percona-jenkins-artifactory/${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${e2ePassedMarker()} || :"
+    }
+
+    // A /run comment with names or groups reruns those tests even when they passed on this commit.
+    // Their old pass markers are removed first, so a failure here is not hidden by a later /retest.
+    if (isTargetedRun()) {
+        clearPassMarkers()
+    } else {
+        markPassedTests()
+    }
+}
+
+void clearPassMarkers() {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        for (int i=0; i<tests.size(); i++) {
+            def file = "${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}-${tests[i]["name"]}"
+            sh "aws s3 rm --quiet s3://percona-jenkins-artifactory/${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${file} || :"
+        }
+    }
+    echo "Removed the pass markers of the ${tests.size()} selected test(s) on this commit"
 }
 
 // The number of clusters to create: enough for the tests left to run, at most clusterCount, so a
@@ -1068,6 +1317,7 @@ void runSlotTest(Integer testId, String slot, Integer loadWaitSeconds) {
             }
         }
         if (failed) {
+            markTestFailed(testName)
             currentBuild.result = 'FAILURE'
         }
     }
@@ -1402,6 +1652,7 @@ BASH
             """
         }
         pushArtifactFile("${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}-$testName")
+        clearTestFailed(testName)
         tests[TEST_ID]["result"] = "passed"
     }
     catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
@@ -1416,6 +1667,7 @@ BASH
             collectDebugLogs(testName, clusterSuffix, operatorNs)
             tests[TEST_ID]["result"] = "error"
             if (failBuild) {
+                markTestFailed(testName)
                 currentBuild.result = 'FAILURE'
             }
         } else {
@@ -1439,6 +1691,7 @@ BASH
             tests[TEST_ID]["result"] = "failure"
         }
         if (failBuild) {
+            markTestFailed(testName)
             currentBuild.result = 'FAILURE'
         }
     }
@@ -1519,21 +1772,21 @@ boolean isManualBuild() {
 }
 
 def skipRequested() {
-    try {
-        if (pullRequest.labels.contains('skip-e2e-tests')) {
-            echo "PR has the 'skip-e2e-tests' label. Skipping e2e tests."
-            return true
-        }
-    } catch (Exception e) {
-        echo "Could not read PR labels: ${e.message}"
+    if (hasLabel('skip-e2e-tests')) {
+        echo "PR has the 'skip-e2e-tests' label. Skipping e2e tests."
+        return true
+    }
+    if (hasLabel(targetedTestsLabel)) {
+        echo "PR has the '${targetedTestsLabel}' label. Push builds skip e2e tests; comment '/run <test> ...' to run tests or '/retest' to run the ones that did not pass."
+        return true
     }
     return false
 }
 
 @Field def needToRunTests = true
 void checkE2EIgnoreFiles() {
-    if (isManualBuild()) {
-        echo "This is a manual rebuild. Forcing pipeline execution."
+    if (isManualBuild() || isCommentBuild()) {
+        echo "This is a manual rebuild or a /run or /retest comment. Forcing pipeline execution."
         return
     }
 
@@ -1585,7 +1838,16 @@ void checkE2EIgnoreFiles() {
     needToRunTests = !changedFiles.every{changed -> excludedFilesRegex.any{regex -> changed ==~ regex}}
 
     if (skipRequested()) {
+        def ignoredOnly = !needToRunTests
         needToRunTests = false
+        if (!hasLabel('skip-e2e-tests')) {
+            if (ignoredOnly && currentBuild.previousBuild?.result == 'SUCCESS') {
+                echo "All changed files are e2eignore files, and the previous build passed. Keeping the PR check green."
+            } else {
+                requireTargetedRun()
+            }
+        }
+        recordProcessedCommit(lastProcessedCommitFile)
         return
     }
     if (needToRunTests) {
@@ -1600,6 +1862,10 @@ void checkE2EIgnoreFiles() {
         }
     }
 
+    recordProcessedCommit(lastProcessedCommitFile)
+}
+
+void recordProcessedCommit(String lastProcessedCommitFile) {
     sh """
         echo \$(git rev-parse HEAD) > $lastProcessedCommitFile
     """
@@ -1628,6 +1894,10 @@ pipeline {
         disableConcurrentBuilds(abortPrevious: true)
         copyArtifactPermission("$JOB_NAME/PR-*")
     }
+    triggers {
+        // Only well-formed commands start a build (and stop the running one); see parseRunComment.
+        issueCommentTrigger('(?s)^\\s*(/retest|/run([ \\t]+((tests?|groups?)=)?[a-z0-9][a-z0-9-]*(,[a-z0-9][a-z0-9-]*)*,?)*)[ \\t]*(\\r?\\n.*)?$')
+    }
     stages {
         stage('Check Ignore Files') {
             when {
@@ -1636,6 +1906,7 @@ pipeline {
                 }
             }
             steps {
+                readRunComment()
                 checkE2EIgnoreFiles()
             }
         }
@@ -1796,7 +2067,18 @@ pipeline {
             script {
                 echo "CLUSTER ASSIGNMENTS\n" + tests.toString().replace("], ","]\n").replace("]]","]").replaceFirst("\\[","")
 
-                if (currentBuild.result != null && currentBuild.result != 'SUCCESS' && currentBuild.nextBuild == null) {
+                if (needToRunTests && (currentBuild.result == null || currentBuild.result == 'SUCCESS')) {
+                    failedEarlierOnPR = failedTestsOnPR()
+                    if (failedEarlierOnPR) {
+                        currentBuild.result = 'UNSTABLE'
+                        currentBuild.description = "Failed earlier on this PR: ${failedEarlierOnPR.join(', ')}"
+                        echo "Tests that failed earlier on this PR and have not passed since: ${failedEarlierOnPR.join(', ')}. The PR check stays failed until they pass."
+                    } else if (tests && tests.every { it.result == 'passed' }) {
+                        pushArtifactFile(e2ePassedMarker())
+                    }
+                }
+
+                if (currentBuild.result != null && currentBuild.result != 'SUCCESS' && currentBuild.nextBuild == null && !waitingForTargetedRun) {
                     try {
                         slackSend channel: "@${AUTHOR_NAME}", color: '#FF0000', message: "[${JOB_NAME}]: build ${currentBuild.result}, ${BUILD_URL} owner: @${AUTHOR_NAME}"
                     }
@@ -1831,6 +2113,12 @@ pipeline {
 
                         unstash 'IMAGE'
                         def IMAGE = sh(returnStdout: true, script: "cat results/docker/TAG").trim()
+                        if (failedEarlierOnPR) {
+                            TestsReport = "Failed earlier on this PR and not passed since: ${failedEarlierOnPR.join(', ')}. The PR check stays failed until they pass. To rerun them, comment:\r\n\r\n```\r\n/run ${failedEarlierOnPR.join(' ')}\r\n```\r\n\r\n" + TestsReport
+                        }
+                        if (isTargetedRun()) {
+                            TestsReport = "Selected tests only, started by `/run` from @${env.GITHUB_COMMENT_AUTHOR}. Other tests did not run in this build.\r\n\r\n" + TestsReport
+                        }
                         TestsReport = TestsReport + "\r\n\r\nCommit: ${env.CHANGE_URL}/commits/${env.GIT_COMMIT}\r\nImage: `${IMAGE}`\r\n"
 
                         if (hasHtmlReports) {

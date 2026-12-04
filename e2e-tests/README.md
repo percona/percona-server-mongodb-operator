@@ -133,6 +133,32 @@ Test execution produces excessive output. It is recommended to redirect the outp
 ./e2e-tests/run >> /tmp/tests-run.out 2>&1
 ```
 
+## Running e2e tests on a PR from a comment
+
+PR checks run the PR suite of `e2e-tests/tests.yaml` on GKE (cluster-wide mode). A repository collaborator can choose what runs with a PR comment. Jenkins starts a build for the comment within seconds; comments from other users are ignored.
+
+| Comment | What runs |
+| ------- | --------- |
+| `/run arbiter limits` or `/run tests=arbiter,limits` | Only these tests, also when they already passed on this commit |
+| `/run group=backup` or `/run groups=backup,sharding` | The PR suite tests of these groups (`groups:` in `tests.yaml`) |
+| `/run arbiter groups=tls` | Tests and groups together |
+| `/retest` (or plain `/run`) | The tests that did not pass on this commit yet, like Build Now in Jenkins |
+
+Rules:
+
+- Only the first line of the comment counts, and it must start with the command. Text on the next lines is ignored.
+- Some names are both a test and a group (`pitr`, `storage`, `upgrade`, `users`): `/run pitr` runs one test, `/run group=pitr` runs the group.
+- A malformed comment (for example `/run Arbiter` or `/retest arbiter`) starts nothing and gets no reply. An unknown test or group name gets a reply on the PR and starts no tests.
+- A new build stops the build still running on the same PR. Use `/retest` afterwards to run what is left.
+- Editing a command comment starts a new build.
+
+Labels:
+
+- `only-targeted-e2e-tests`: push builds skip e2e tests. The required Jenkins check stays failed until a `/run` or `/retest` build passes on the PR's latest commit, so every new push needs a new run before merge. A push that changes only `.e2eignore` files (docs, README) keeps the previous green result.
+- `skip-e2e-tests`: push builds skip e2e tests, with no merge gate.
+
+A test that failed on a PR keeps the Jenkins check failed until it passes, also after new pushes and when a later `/run` of other tests passes. The test report comment lists these tests with a `/run` command to rerun them. Failures of tests that are no longer in the PR suite (renamed or removed) are ignored. The report also says when a build ran selected tests only.
+
 ## Python development setup
 
 The e2e tests are being migrated to pytest. This section covers setting up the Python environment.
