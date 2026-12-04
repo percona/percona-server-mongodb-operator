@@ -6,6 +6,217 @@ import groovy.transform.Field
 @Field def reportHtml = 'e2e-test-report.html'
 @Field def reportXml = 'e2e-test-report.xml'
 @Field int clusterCount = 15
+// Tests that run at the same time on each cluster. 1 runs one test at a time per cluster.
+@Field int testsPerCluster = 3
+// Cluster load with several tests per cluster: `kubectl top nodes` every loadIntervalSeconds. A
+// cluster counts as highly loaded when its busiest node stays at loadCpuPercent CPU or
+// loadMemoryPercent memory for loadHighAfterSeconds without a break.
+@Field int loadIntervalSeconds = 30
+@Field int loadCpuPercent = 90
+@Field int loadMemoryPercent = 70
+@Field int loadHighAfterSeconds = 120
+@Field def clusterLoadLines = [:]
+
+// Targeted e2e tests for PRs:
+// - With the "only-targeted-e2e-tests" label, push builds do not run e2e tests.
+// - A PR comment "/run arbiter limits" (or "/run tests=arbiter,limits") from a repository
+//   collaborator starts a build (issueCommentTrigger) that runs only those tests, also when
+//   they already passed on this commit. "/run group=backup" (or "groups=backup,sharding")
+//   runs the PR suite tests of those groups from e2e-tests/tests.yaml; names and groups mix.
+// - Plain "/run" or "/retest" runs the PR suite without the tests that already passed on
+//   this commit, so it reruns only the failed ones (like Build Now).
+// - Merge gate: with the label, a push build without a passed e2e run on its commit ends UNSTABLE,
+//   so the required Jenkins check is not green until a /run (or /retest) build passes on that commit.
+//   A push that changes only .e2eignore files keeps the previous green result.
+// - A test that failed on a PR keeps every later e2e build of the PR UNSTABLE until the test passes,
+//   also on a later commit, so a /run of other tests cannot hide the failure. Failures of tests that
+//   are no longer in the PR suite (renamed or removed) are ignored.
+// - A new build stops the running one (abortPrevious), so the trigger matches only well-formed
+//   commands; a typo such as "/run Arbiter" starts nothing. Unknown test or group names get a reply.
+@Field String targetedTestsLabel = 'only-targeted-e2e-tests'
+@Field def requestedTests = []
+@Field def requestedGroups = []
+@Field boolean waitingForTargetedRun = false
+@Field def failedEarlierOnPR = []
+@Field def prSuiteTests = []
+
+boolean isCommentBuild() {
+    return env.GITHUB_COMMENT != null
+}
+
+boolean isTargetedRun() {
+    return requestedTests || requestedGroups
+}
+
+// Parses the first line of a "/run" or "/retest" comment into [tests: [...], groups: [...]].
+// Both empty means the PR suite without the tests that already passed on this commit.
+Map parseRunComment(String comment) {
+    def line = comment.trim().split('\n')[0].trim()
+    def words = line.split('\\s+')
+    def usage = "Use '/run name1 name2', '/run tests=name1,name2' or '/run groups=group1,group2'."
+    if (words[0] == '/retest') {
+        if (words.size() > 1) {
+            error "'/retest' takes no test names. Use '/run name1 name2' to run selected tests."
+        }
+        return [tests: [], groups: []]
+    }
+    if (words[0] != '/run') {
+        error "The first line must start with '/run' or '/retest'."
+    }
+    def result = [tests: [], groups: []]
+    for (int i = 1; i < words.size(); i++) {
+        def word = words[i]
+        def kind = 'tests'
+        def eq = word.indexOf('=')
+        if (eq >= 0) {
+            def key = word.substring(0, eq)
+            if (['test', 'tests'].contains(key)) {
+                kind = 'tests'
+            } else if (['group', 'groups'].contains(key)) {
+                kind = 'groups'
+            } else {
+                error "Unknown option '${key}=' in '${line}'. ${usage}"
+            }
+            word = word.substring(eq + 1)
+        }
+        for (name in word.split(',')) {
+            if (!name) {
+                continue
+            }
+            if (!(name ==~ /[a-z0-9][a-z0-9-]*/)) {
+                error "Invalid ${kind == 'groups' ? 'group' : 'test'} name '${name}' in '${line}'. ${usage}"
+            }
+            if (!result[kind].contains(name)) {
+                result[kind].add(name)
+            }
+        }
+    }
+    if (!result.tests && !result.groups && words.size() > 1) {
+        error "No test or group names in '${line}'."
+    }
+    return result
+}
+
+void readRunComment() {
+    if (!isCommentBuild()) {
+        return
+    }
+    echo "Build started by a comment from ${env.GITHUB_COMMENT_AUTHOR}: ${env.GITHUB_COMMENT}"
+    try {
+        def parsed = parseRunComment(env.GITHUB_COMMENT)
+        requestedTests = parsed.tests
+        requestedGroups = parsed.groups
+    } catch (Exception e) {
+        rejectRunComment(e.message)
+    }
+    if (requestedTests) {
+        echo "Requested tests: ${requestedTests.join(', ')}"
+    }
+    if (requestedGroups) {
+        echo "Requested groups: ${requestedGroups.join(', ')}"
+    }
+    if (!isTargetedRun()) {
+        echo "Running the tests that did not pass on this commit yet."
+    }
+}
+
+// Marks a commit on which a build ran e2e tests and all of them passed. "_" never occurs in test names.
+String e2ePassedMarker() {
+    return "${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}_e2e-passed"
+}
+
+// Failure markers are kept per PR, not per commit: a test that failed on any commit of the PR stays
+// listed until it passes, so a new push does not forget earlier failures.
+String failedTestsPath() {
+    return "s3://percona-jenkins-artifactory/${JOB_NAME}/failed-tests/"
+}
+
+void markTestFailed(String testName) {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh """
+            touch failed-${testName}
+            aws s3 cp --quiet failed-${testName} ${failedTestsPath()}${testName} || :
+        """
+    }
+}
+
+void clearTestFailed(String testName) {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh "aws s3 rm --quiet ${failedTestsPath()}${testName} || :"
+    }
+}
+
+// Tests of the current PR suite whose latest run on this PR failed, in this build or an earlier one.
+List failedTestsOnPR() {
+    def out = ''
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        out = sh(script: "aws s3 ls ${failedTestsPath()} || :", returnStdout: true).trim()
+    }
+    def failed = []
+    for (line in out.split('\n')) {
+        def parts = line.trim().tokenize(' ')
+        if (parts && prSuiteTests.contains(parts[-1])) {
+            failed.add(parts[-1])
+        } else if (parts && parts.size() == 4) {
+            echo "Ignoring the failure of ${parts[-1]}: it is not in the PR suite anymore."
+        }
+    }
+    return failed
+}
+
+boolean e2ePassedOnCommit() {
+    def status = 1
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        status = sh(
+            script: "aws s3api head-object --bucket percona-jenkins-artifactory --key ${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${e2ePassedMarker()} >/dev/null 2>&1",
+            returnStatus: true
+        )
+    }
+    return status == 0
+}
+
+// Merge gate for PRs with the targeted label: the push build skips e2e tests, and its result keeps
+// the required Jenkins check failed until an e2e run passes on this commit.
+void requireTargetedRun() {
+    if (e2ePassedOnCommit()) {
+        echo "An e2e run already passed on ${env.GIT_SHORT_COMMIT}. Keeping the PR check green."
+        return
+    }
+    waitingForTargetedRun = true
+    currentBuild.result = 'UNSTABLE'
+    currentBuild.description = "No e2e run on this commit yet: comment /run <test> ..."
+    echo "No e2e run passed on ${env.GIT_SHORT_COMMIT} yet. The PR check stays failed until a '/run <test> ...' or '/retest' build passes on this commit."
+}
+
+void rejectRunComment(String reason) {
+    needToRunTests = false
+    pullRequest.comment("@${env.GITHUB_COMMENT_AUTHOR} Your comment did not start the tests: ${reason}${stoppedBuildNote()}")
+    error reason
+}
+
+// disableConcurrentBuilds(abortPrevious) stops the running build as soon as a comment build is
+// queued, before the comment is checked. Tell the author when a rejected comment did that.
+String stoppedBuildNote() {
+    def prev = currentBuild.previousBuild
+    if (prev == null) {
+        return ''
+    }
+    def stoppedByThis = prev.result == null ||
+        (prev.result == 'ABORTED' && prev.startTimeInMillis + prev.duration >= currentBuild.timeInMillis - 60000)
+    if (!stoppedByThis) {
+        return ''
+    }
+    return " It also stopped build #${prev.number}; comment `/retest` (or repeat its `/run` command) to run those tests again."
+}
+
+boolean hasLabel(String label) {
+    try {
+        return pullRequest.labels.contains(label)
+    } catch (Exception e) {
+        echo "Could not read PR labels: ${e.message}"
+    }
+    return false
+}
 
 void createCluster(String CLUSTER_SUFFIX) {
     withCredentials([string(credentialsId: 'GCP_PROJECT_ID', variable: 'GCP_PROJECT'), file(credentialsId: 'gcloud-key-file', variable: 'CLIENT_SECRET_FILE')]) {
@@ -148,6 +359,250 @@ EOF
     }
 }
 
+// Publishes the Allure report of the tests run in this build. It is kept with the build in
+// Jenkins (not uploaded to S3) and removed by the build retention. A publishing problem
+// does not fail the build. Returns true when the report was published.
+boolean publishAllureReport() {
+    if (sh(returnStatus: true, script: 'ls e2e-tests/allure-results/*-result.json >/dev/null 2>&1') != 0) {
+        echo 'No Allure results in e2e-tests/allure-results, skipping the Allure report'
+        return false
+    }
+    try {
+        allure includeProperties: false, results: [[path: 'e2e-tests/allure-results']]
+        return true
+    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
+        throw exc
+    } catch (Throwable exc) {
+        // Throwable: a missing plugin raises NoSuchMethodError, which is not an Exception.
+        echo "Warning: failed to publish the Allure report: ${exc}"
+        return false
+    }
+}
+
+// The Allure timeline groups tests by their host and thread labels. All slots run on one Jenkins
+// agent, so pytest gives every test the same host. This sets host to the cluster and thread to the
+// slot, adds a "Cluster" parameter and the cluster load while each test case ran, attaches the
+// cleanup log to the test case that finished last, and moves the results into
+// e2e-tests/allure-results. A problem here does not fail the build.
+void finishSlotAllureResults(String resultsDir, String cluster, String slot, String cleanupLog) {
+    try {
+        withEnv([
+            "RESULTS=${resultsDir}",
+            "LABEL_HOST=${CLUSTER_NAME}-${cluster}",
+            "LABEL_THREAD=${slot}",
+            "CLEANUP_LOG=${cleanupLog}",
+            "LOAD_SAMPLES=${clusterLoadSamples(cluster)}",
+            "CPU_LIMIT=${loadCpuPercent}",
+            "MEM_LIMIT=${loadMemoryPercent}",
+            "INTERVAL=${loadIntervalSeconds}"
+        ]) {
+            sh '''
+                [ -d "$RESULTS" ] || exit 0
+                for result in "$RESULTS"/*-result.json; do
+                    [ -f "$result" ] || continue
+                    # excluded parameters: the values differ between attempts, and Allure groups a retry
+                    # with its earlier attempts only when their parameters match.
+                    jq --arg host "$LABEL_HOST" --arg thread "$LABEL_THREAD" '
+                        .labels = ([(.labels // [])[] | select(.name != "host" and .name != "thread")]
+                            + [{"name": "host", "value": $host}, {"name": "thread", "value": $thread}])
+                        | .parameters = ((.parameters // [])
+                            + [{"name": "Cluster", "value": ($host + " (" + $thread + ")"), "excluded": true}])
+                    ' "$result" > "$result.tmp" && mv "$result.tmp" "$result"
+
+                    [ -s "$LOAD_SAMPLES" ] || continue
+                    # The window starts one interval before the test case, so a short case still gets a sample.
+                    start=$(jq -r '((.start // 0) / 1000 | floor)' "$result")
+                    stop=$(jq -r '((.stop // 0) / 1000 | ceil)' "$result")
+                    from=$((start - INTERVAL))
+                    summary=$(awk -v cpu_limit="$CPU_LIMIT" -v mem_limit="$MEM_LIMIT" -v interval="$INTERVAL" \
+                        -v from="$from" -v to="$stop" -f "$LOAD_SAMPLES.awk" "$LOAD_SAMPLES")
+                    get() { printf '%s\\n' "$summary" | sed -n "s/^$1=//p"; }
+                    [ "$(get samples)" != 0 ] || continue
+
+                    value="busiest node CPU $(get cpu_peak)%, memory $(get mem_peak)%"
+                    [ "$(get cpu_over)" = 0 ] || value="$value; CPU ${CPU_LIMIT}%+ for $(get cpu_over)s"
+                    [ "$(get mem_over)" = 0 ] || value="$value; memory ${MEM_LIMIT}%+ for $(get mem_over)s"
+
+                    attachment="$(basename "$result" -result.json)-cluster-load-attachment.txt"
+                    {
+                        echo "Cluster load while the test case ran ($value)."
+                        echo "Samples every ${INTERVAL}s from kubectl top nodes, seconds from the test case start."
+                        echo
+                        echo "second node cpu cpu% memory memory%"
+                        awk -v from="$from" -v to="$stop" -v start="$start" \
+                            '$1 >= from && $1 <= to { $1 = $1 - start; print }' "$LOAD_SAMPLES"
+                    } > "$RESULTS/$attachment"
+
+                    jq --arg value "$value" --arg source "$attachment" '
+                        .parameters = ((.parameters // []) + [{"name": "Cluster load", "value": $value, "excluded": true}])
+                        | .attachments = ((.attachments // []) + [{"name": "Cluster load", "source": $source, "type": "text/plain"}])
+                    ' "$result" > "$result.tmp" && mv "$result.tmp" "$result"
+                done
+
+                # The cleanup runs once after the whole test, so its log goes to the last test case.
+                last=$(for result in "$RESULTS"/*-result.json; do
+                    [ -f "$result" ] && printf '%s %s\\n' "$(jq -r '.stop // 0' "$result")" "$result"
+                done | sort -n | tail -1 | cut -d' ' -f2-)
+                if [ -n "$last" ] && [ -s "$CLEANUP_LOG" ]; then
+                    attachment="$(basename "$last" -result.json)-cleanup-attachment.txt"
+                    cp "$CLEANUP_LOG" "$RESULTS/$attachment"
+                    jq --arg source "$attachment" '
+                        .attachments = ((.attachments // []) + [{"name": "Cleanup after the test", "source": $source, "type": "text/plain"}])
+                    ' "$last" > "$last.tmp" && mv "$last.tmp" "$last"
+                fi
+                mkdir -p e2e-tests/allure-results
+                find "$RESULTS" -mindepth 1 -maxdepth 1 -exec mv -f {} e2e-tests/allure-results/ \\;
+                rm -rf "$RESULTS"
+            '''
+        }
+    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
+        throw exc
+    } catch (allureErr) {
+        echo "Warning: failed to label the Allure results in ${resultsDir}: ${allureErr}"
+    }
+}
+
+String clusterLoadSamples(String cluster) {
+    return "${env.WORKSPACE}/cluster-load-${CLUSTER_NAME}-${cluster}.samples"
+}
+
+// Appends `kubectl top nodes` of the cluster to its samples file every loadIntervalSeconds, in a
+// background loop on the agent: <epoch> <node> <cpu cores> <cpu%> <memory> <memory%>. The loop
+// stops when finishClusterLoad deletes the pid file or the workspace is deleted. GKE has
+// metrics-server by default; without it the file stays empty.
+void startClusterLoad(String cluster) {
+    def samples = clusterLoadSamples(cluster)
+    try {
+        // Written once here: the slots of the cluster read it at the same time.
+        writeFile file: "${samples}.awk", text: clusterLoadAwk()
+        withEnv([
+            "KUBECONFIG=/tmp/${CLUSTER_NAME}-${cluster}",
+            "LOAD_SAMPLES=${samples}",
+            "LOAD_INTERVAL=${loadIntervalSeconds}"
+        ]) {
+            // JENKINS_NODE_COOKIE and BUILD_ID keep Jenkins from killing the loop when this step ends.
+            sh '''
+                rm -f "$LOAD_SAMPLES" "$LOAD_SAMPLES.pid"
+                touch "$LOAD_SAMPLES"
+                JENKINS_NODE_COOKIE=dontKillMe BUILD_ID=dontKillMe nohup bash -c '
+                    while [ -e "$LOAD_SAMPLES" ]; do
+                        now=$(date +%s)
+                        kubectl top nodes --no-headers --request-timeout=20s 2>/dev/null \
+                            | sed "s/^/$now /" >> "$LOAD_SAMPLES"
+                        sleep "$LOAD_INTERVAL"
+                    done
+                ' </dev/null >/dev/null 2>&1 &
+                echo $! > "$LOAD_SAMPLES.pid"
+            '''
+        }
+    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
+        throw exc
+    } catch (loadErr) {
+        echo "Warning: cluster load sampling did not start on ${CLUSTER_NAME}-${cluster}: ${loadErr}"
+    }
+}
+
+// Stops sampling and prints one line with the cluster's load, which writeClusterLoadEnvironment
+// also adds to the Allure overview. Never fails the build.
+void finishClusterLoad(String cluster) {
+    def samples = clusterLoadSamples(cluster)
+    try {
+        def output = sh(returnStdout: true, script: """
+            if [ -f '${samples}.pid' ]; then
+                kill "\$(cat '${samples}.pid')" 2>/dev/null || true
+                rm -f '${samples}.pid'
+            fi
+            if [ ! -s '${samples}' ]; then echo samples=0; exit 0; fi
+            awk -v cpu_limit=${loadCpuPercent} -v mem_limit=${loadMemoryPercent} \
+                -v interval=${loadIntervalSeconds} -v from=0 -v to=0 \
+                -f '${samples}.awk' '${samples}'
+        """).trim()
+        def s = [samples: '0']
+        for (line in output.split('\n')) {
+            def parts = line.split('=', 2)
+            if (parts.size() == 2) {
+                s[parts[0]] = parts[1]
+            }
+        }
+        if (s.samples == '0') {
+            echo "Cluster load on ${CLUSTER_NAME}-${cluster}: no samples (is metrics-server running?)"
+            return
+        }
+        def high = (s.cpu_longest as Integer) >= loadHighAfterSeconds || (s.mem_longest as Integer) >= loadHighAfterSeconds
+        def summary = "${high ? 'HIGH ' : ''}busiest node CPU peak ${s.cpu_peak}% " +
+            "(${s.cpu_over}s at ${loadCpuPercent}%+), memory peak ${s.mem_peak}% " +
+            "(${s.mem_over}s at ${loadMemoryPercent}%+), cluster average CPU peak ${s.cluster_cpu_peak}%"
+        echo "Cluster load on ${CLUSTER_NAME}-${cluster}: ${summary}"
+        recordClusterLoad(cluster, summary)
+    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
+        throw exc
+    } catch (loadErr) {
+        echo "Warning: cluster load report failed on ${CLUSTER_NAME}-${cluster}: ${loadErr}"
+    }
+}
+
+@NonCPS
+void recordClusterLoad(String cluster, String summary) {
+    synchronized (clusterLoadLines) {
+        clusterLoadLines[cluster] = summary
+    }
+}
+
+// One Environment entry per cluster on the Allure overview. Tests write environment.properties
+// into their results, so this runs after they all finished.
+void writeClusterLoadEnvironment() {
+    if (!clusterLoadLines || !fileExists('e2e-tests/allure-results')) {
+        return
+    }
+    def lines = ["Tests.per.cluster=${testsPerCluster}"]
+    for (cluster in clusterLoadLines.keySet().sort()) {
+        lines << "Cluster.load.${cluster}=${clusterLoadLines[cluster]}"
+    }
+    def file = 'e2e-tests/allure-results/environment.properties'
+    def existing = fileExists(file) ? readFile(file).trim() : ''
+    writeFile file: file, text: (existing ? existing + '\n' : '') + lines.join('\n') + '\n'
+}
+
+// Reduces the samples to one line per timestamp (the busiest node) and prints key=value lines.
+// Time above a limit counts whole sample intervals; *_longest is the longest unbroken stretch.
+String clusterLoadAwk() {
+    return '''
+BEGIN { cpu_peak = -1; mem_peak = -1; cluster_peak = -1 }
+function flush() {
+    if (ts == "") return
+    n++
+    if (maxc >= cpu_limit) { cpu_over += interval; cpu_run += interval } else cpu_run = 0
+    if (cpu_run > cpu_longest) cpu_longest = cpu_run
+    if (maxm >= mem_limit) { mem_over += interval; mem_run += interval } else mem_run = 0
+    if (mem_run > mem_longest) mem_longest = mem_run
+    mean = sumc / cnt
+    mean_total += mean
+    if (mean > cluster_peak) cluster_peak = mean
+    if (maxc > cpu_peak) { cpu_peak = maxc; cpu_node = maxcn; cpu_at = ts }
+    if (maxm > mem_peak) { mem_peak = maxm; mem_node = maxmn; mem_at = ts }
+}
+$4 ~ /%$/ && $6 ~ /%$/ && $1 >= from && (to == 0 || $1 <= to) {
+    if ($1 != ts) { flush(); ts = $1; maxc = -1; maxm = -1; sumc = 0; cnt = 0 }
+    c = $4 + 0
+    m = $6 + 0
+    if (c > maxc) { maxc = c; maxcn = $2 }
+    if (m > maxm) { maxm = m; maxmn = $2 }
+    sumc += c
+    cnt++
+}
+END {
+    flush()
+    if (n == 0) { print "samples=0"; exit }
+    printf "samples=%d\\n", n
+    printf "cpu_peak=%d\\ncpu_node=%s\\ncpu_at=%s\\n", cpu_peak, cpu_node, cpu_at
+    printf "cpu_over=%d\\ncpu_longest=%d\\n", cpu_over, cpu_longest
+    printf "mem_peak=%d\\nmem_node=%s\\nmem_at=%s\\n", mem_peak, mem_node, mem_at
+    printf "mem_over=%d\\nmem_longest=%d\\n", mem_over, mem_longest
+    printf "cluster_cpu_peak=%d\\ncluster_cpu_mean=%d\\n", cluster_peak, mean_total / n
+}
+'''
+}
+
 void pushReportFile() {
     echo "Push ${reportHtml} to S3!"
     withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
@@ -201,17 +656,139 @@ void initTests() {
     def mongoVersion = detectMongoVersion()
     echo "Detected MongoDB version: ${mongoVersion}"
 
-    def output = sh(
-        script: "export PATH=\"\$HOME/.local/bin:\$PATH\"; uv run e2e-tests/select_tests.py list --suite pr --platform gke --operator-mode cluster-wide --mongo-version ${mongoVersion} --format lines",
-        returnStdout: true
-    ).trim()
-    def records = output.split('\n').findAll { it }
+    def selectTests = { String extraArgs ->
+        def output = sh(
+            script: "export PATH=\"\$HOME/.local/bin:\$PATH\"; uv run e2e-tests/select_tests.py list --suite pr --platform gke --operator-mode cluster-wide --mongo-version ${mongoVersion} ${extraArgs} --format lines",
+            returnStdout: true
+        ).trim()
+        return output.split('\n').findAll { it }
+    }
+    def records = selectTests('')
+    prSuiteTests = records
+
+    if (isTargetedRun()) {
+        def suite = "the PR suite for GKE, cluster-wide, MongoDB ${mongoVersion}"
+        def unknown = requestedTests.findAll { !records.contains(it) }
+        if (unknown) {
+            rejectRunComment("not in ${suite}: ${unknown.join(', ')}")
+        }
+        def selected = [] + requestedTests
+        def emptyGroups = []
+        for (group in requestedGroups) {
+            def groupTests = selectTests("--group ${group}")
+            if (!groupTests) {
+                emptyGroups.add(group)
+            }
+            selected.addAll(groupTests)
+        }
+        if (emptyGroups) {
+            rejectRunComment("no tests of group(s) ${emptyGroups.join(', ')} in ${suite}. Groups are listed in e2e-tests/tests.yaml.")
+        }
+        records = records.findAll { selected.contains(it) }
+        echo "Running ${records.size()} selected test(s): ${records.join(', ')}"
+    }
 
     for (int i=0; i<records.size(); i++) {
         tests.add(["name": records[i], "cluster": "NA", "result": "skipped", "time": "0"])
     }
 
-    markPassedTests()
+    if (testsPerCluster > 1) {
+        loadTestPlacement()
+    }
+
+    // This run decides again whether e2e tests passed on this commit (merge gate).
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        sh "aws s3 rm --quiet s3://percona-jenkins-artifactory/${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${e2ePassedMarker()} || :"
+    }
+
+    // A /run comment with names or groups reruns those tests even when they passed on this commit.
+    // Their old pass markers are removed first, so a failure here is not hidden by a later /retest.
+    if (isTargetedRun()) {
+        clearPassMarkers()
+    } else {
+        markPassedTests()
+    }
+}
+
+void clearPassMarkers() {
+    withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        for (int i=0; i<tests.size(); i++) {
+            def file = "${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}-${tests[i]["name"]}"
+            sh "aws s3 rm --quiet s3://percona-jenkins-artifactory/${JOB_NAME}/${env.GIT_SHORT_COMMIT}/${file} || :"
+        }
+    }
+    echo "Removed the pass markers of the ${tests.size()} selected test(s) on this commit"
+}
+
+// The number of clusters to create: enough for the tests left to run, at most clusterCount, so a
+// rebuild or a run of a few tests does not create clusters that get no test.
+// - One test per cluster at a time: one cluster per test.
+// - Several tests per cluster: one cluster per ownCluster test, plus one per testsPerCluster other
+//   tests, and at least as many as the tests that hold the same lock (they cannot share a cluster).
+@NonCPS
+int neededClusterCount() {
+    def own = 0
+    def shared = 0
+    def lockCounts = [:]
+    for (test in tests) {
+        if (test.result != 'skipped') {
+            continue
+        }
+        if (testsPerCluster > 1 && test.ownCluster) {
+            own++
+            continue
+        }
+        shared++
+        for (lock in (test.locks ?: [])) {
+            lockCounts[lock] = (lockCounts[lock] ?: 0) + 1
+        }
+    }
+    def perCluster = testsPerCluster > 1 ? testsPerCluster : 1
+    def sharedClusters = (shared + perCluster - 1).intdiv(perCluster)
+    for (count in lockCounts.values()) {
+        sharedClusters = Math.max(sharedClusters, count)
+    }
+    return Math.min(clusterCount, own + sharedClusters)
+}
+
+// Reads the placement tags from e2e-tests/tests.yaml: an ownCluster test runs alone on a cluster,
+// and tests with the same lock never run at the same time on one cluster.
+void loadTestPlacement() {
+    // One line per tagged test: "<name> <own|shared> <lock,lock|->". No pipe after select_tests.py,
+    // so its failure fails this step instead of leaving every test shared.
+    def output = sh(
+        script: '''
+            export PATH="$HOME/.local/bin:$PATH"
+            out=$(mktemp)
+            trap 'rm -f "$out"' EXIT
+            uv run e2e-tests/select_tests.py placement > "$out"
+            tail -n 1 "$out" \
+                | jq -r 'to_entries[] | [.key, (if .value.ownCluster then "own" else "shared" end), ((.value.locks // []) | if length == 0 then "-" else join(",") end)] | join(" ")'
+        ''',
+        returnStdout: true
+    ).trim()
+    if (!output) {
+        error("select_tests.py placement returned no tagged tests")
+    }
+
+    def placement = [:]
+    for (line in output.split('\n')) {
+        def fields = line.trim().split(' ')
+        if (fields.size() != 3 || !(fields[1] in ['own', 'shared'])) {
+            error("Unexpected line in the output of select_tests.py placement: '${line}'")
+        }
+        placement[fields[0]] = [own: fields[1] == 'own', locks: fields[2] == '-' ? [] : fields[2].split(',').toList()]
+    }
+    def own = 0
+    def locked = 0
+    for (test in tests) {
+        def entry = placement[test.name]
+        test.ownCluster = entry ? entry.own : false
+        test.locks = entry ? entry.locks : []
+        own += test.ownCluster ? 1 : 0
+        locked += test.locks ? 1 : 0
+    }
+    echo "Placement: ${own} tests run alone on a cluster, ${locked} tests have locks"
 }
 
 void markPassedTests() {
@@ -408,6 +985,20 @@ boolean isClusterReachable(String clusterSuffix) {
 
 void clusterRunner(String cluster) {
     withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+        if (testsPerCluster > 1) {
+            if (countSkippedTests() > 0 && currentBuild.nextBuild == null) {
+                createCluster(cluster)
+                startClusterLoad(cluster)
+                try {
+                    runTestSlots(cluster)
+                } finally {
+                    finishClusterLoad(cluster)
+                }
+                shutdownCluster(cluster)
+            }
+            return
+        }
+
         def clusterCreated=0
 
         for (int i=0; i<tests.size(); i++) {
@@ -431,7 +1022,305 @@ void clusterRunner(String cluster) {
     }
 }
 
-void collectDebugLogs(String testName, String clusterSuffix) {
+// Runs up to testsPerCluster tests at the same time on one cluster. Each slot takes the next test it
+// may start (claimNextTest), so a slot that finishes a short test starts the next one at once.
+void runTestSlots(String cluster) {
+    echo "Running up to ${testsPerCluster} tests at a time on cluster ${CLUSTER_NAME}-${cluster}"
+    def branches = [:]
+    for (int i = 1; i <= testsPerCluster; i++) {
+        def slot = "${cluster}-slot${i}".toString()
+        branches[slot] = {
+            while (currentBuild.nextBuild == null) {
+                def testId = claimNextTest(cluster)
+                if (testId == null) {
+                    break
+                }
+                if (testId < 0) {
+                    // Tests are left, but an ownCluster test or a lock keeps this slot waiting.
+                    sleep(time: 30, unit: 'SECONDS')
+                    continue
+                }
+                try {
+                    runSlotTest(testId, slot)
+                } finally {
+                    markTestFinished(testId)
+                }
+            }
+        }
+    }
+    parallel branches
+}
+
+// One test in a slot. It gets its own kubeconfig and helm home, and must not delete what the
+// tests next to it use:
+// - DELETE_CRD_ON_START=0: the CRD stays.
+// - CLEAN_NAMESPACE=0: with 1, a starting test deletes every namespace on the cluster.
+// - SKIP_DELETE=1: the teardown would also remove cert-manager and the RBAC. cleanupSlotTest
+//   deletes only this test's namespaces instead.
+// - E2E_NAMESPACE_OWNER: the test helpers label every namespace they create with it, so
+//   cleanupSlotTest finds them whatever their names.
+// - Cluster-wide: a test that shares the cluster gets its own operator namespace
+//   <test>-<hex>-op, and SHARED_CLUSTER=1 makes that operator use its own ClusterRole and
+//   ClusterRoleBinding and watch only the test namespace.
+// A test that fails next to other tests is retried once, alone on a cluster, so a failure caused
+// by sharing does not fail the build, and "passed alone" shows which tests need ownCluster.
+void runSlotTest(Integer testId, String slot) {
+    def test = tests[testId]
+    def testName = test.name
+    def clusterKubeconfig = "/tmp/${CLUSTER_NAME}-${test.cluster}"
+    def slotDir = "/tmp/${CLUSTER_NAME}-${slot}"
+    def suffix = sh(script: "head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \\n'", returnStdout: true).trim()
+    def namespaceOwner = "${testName}-${suffix}"
+    def operatorNs = test.ownCluster ? 'psmdb-operator' : "${testName}-${suffix}-op"
+    // One folder per attempt: finishSlotAllureResults labels its results with the cluster and slot.
+    def allureDir = "e2e-tests/allure-results-slots/${testName}-${new Date().getTime()}"
+
+    sh """
+        rm -rf '${slotDir}'
+        mkdir -p '${slotDir}'
+        cp '${clusterKubeconfig}' '${slotDir}/kubeconfig'
+    """
+    if (test.ownCluster) {
+        // Nothing else runs on the cluster, so every namespace that is new after the test is its own.
+        sh """
+            KUBECONFIG='${clusterKubeconfig}' kubectl get namespaces --request-timeout=10s --no-headers \
+                -o custom-columns=NAME:.metadata.name > '${slotDir}/namespaces-before' || true
+        """
+    }
+    def slotExports = """
+        export KUBECONFIG='${slotDir}/kubeconfig'
+        export HELM_CONFIG_HOME='${slotDir}/helm'
+        export HELM_CACHE_HOME='${slotDir}/helm-cache'
+        export DELETE_CRD_ON_START=0
+        export CLEAN_NAMESPACE=0
+        export SKIP_DELETE=1
+        export OPERATOR_NS='${operatorNs}'
+        export ALLURE_RESULTS_DIR='${allureDir}'
+        export E2E_NAMESPACE_OWNER='${namespaceOwner}'
+        ${test.ownCluster ? '' : 'export SHARED_CLUSTER=1'}
+    """
+
+    runTest(testId, slotExports, operatorNs, false)
+
+    def failed = test.result != 'passed'
+    if (failed && !test.ownCluster && currentBuild.nextBuild == null) {
+        echo "The $testName test failed next to other tests, it will be retried alone on a cluster"
+        // Keep the log of this attempt: the retry writes the test's log again.
+        sh """
+            cp e2e-tests/logs/${testName}.log e2e-tests/logs/${testName}-shared.log 2>/dev/null || true
+            cp e2e-tests/logs/${testName}-debug.log e2e-tests/logs/${testName}-shared-debug.log 2>/dev/null || true
+        """
+        pushLogFile("${testName}-shared")
+        pushLogFile("${testName}-shared-debug")
+        test.sharedTime = test.time
+        test.requeueAlone = true
+    } else {
+        if (test.retriedAlone) {
+            test.time = (test.time as Double) + (test.sharedTime as Double)
+            if (!failed) {
+                echo "The $testName test passed alone after it failed next to other tests. If this repeats, tag it ownCluster or with a lock in e2e-tests/tests.yaml"
+            }
+        }
+        if (failed) {
+            markTestFailed(testName)
+            currentBuild.result = 'FAILURE'
+        }
+    }
+
+    try {
+        cleanupSlotTest(clusterKubeconfig, testName, test.ownCluster, namespaceOwner, slotDir, (test.locks ?: []).contains('vault'))
+    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
+        throw exc
+    } catch (cleanupErr) {
+        echo "Warning: failed to clean up after ${testName}: ${cleanupErr}"
+    }
+    finishSlotAllureResults(allureDir, test.cluster, slot, "${slotDir}/cleanup.log")
+}
+
+// Frees the cluster for the next tests. Runs after every test, also a failed one, whose own
+// teardown may not have run.
+// - The test's namespaces: those labeled with its E2E_NAMESPACE_OWNER, those named
+//   <test>-<hex>..., and after a test that ran alone every namespace that is new since it started.
+//   Only the operator's own resources get their finalizers removed: they keep a namespace
+//   Terminating.
+// - In cluster-wide runs, its ClusterRole and ClusterRoleBinding.
+// - After a test with the vault lock, the cluster-scoped parts of the Vault chart.
+// - After a test that ran alone, what it may have installed for the whole cluster: its operator,
+//   which watches every namespace; cert-manager (other tests expect the operator to issue its own
+//   certificates, which it does only without cert-manager); the VPA CRDs and recommender (the
+//   operator watches VerticalPodAutoscalers in every namespace once the CRD exists); chaos-mesh;
+//   the PMM server RBAC.
+void cleanupSlotTest(String kubeconfig, String testName, Boolean ownCluster, String namespaceOwner, String slotDir, Boolean vaultLock) {
+    withEnv(["KUBECONFIG=${kubeconfig}", "TEST_NAME=${testName}", "OWN_CLUSTER=${ownCluster ? 1 : 0}",
+             "NAMESPACE_OWNER=${namespaceOwner}", "SLOT_DIR=${slotDir}", "VAULT_LOCK=${vaultLock ? 1 : 0}"]) {
+        sh '''
+            set +e
+            # The log, with the commands, is also attached to the test in the Allure report.
+            cleanup() {
+                if ! kubectl get --raw='/healthz' --request-timeout=5s >/dev/null 2>&1; then
+                    echo "Skipping the cleanup after $TEST_NAME: the cluster is not reachable"
+                    return 0
+                fi
+
+                list_namespaces() {
+                    kubectl get namespaces --request-timeout=10s --no-headers -o custom-columns=NAME:.metadata.name "$@"
+                }
+                resources=$(kubectl api-resources --api-group=psmdb.percona.com --namespaced -o name --request-timeout=10s | paste -sd, -)
+                {
+                    list_namespaces -l "e2e.percona.com/owner=$NAMESPACE_OWNER"
+                    list_namespaces | grep -E "^${TEST_NAME}-[0-9a-f]+(-.*)?\\$"
+                    if [ "$OWN_CLUSTER" = 1 ] && [ -s "$SLOT_DIR/namespaces-before" ]; then
+                        # psmdb-operator and cert-manager are removed below, in order.
+                        list_namespaces | grep -vxF -f "$SLOT_DIR/namespaces-before" \
+                            | grep -vE '^(kube-.*|gke-.*|gmp-.*|default|psmdb-operator|cert-manager)$'
+                    fi
+                } | sort -u | while read -r namespace; do
+                        echo "Deleting namespace: $namespace"
+                        if [ -n "$resources" ]; then
+                            kubectl get "$resources" -n "$namespace" -o name --request-timeout=10s 2>/dev/null \
+                                | while read -r object; do
+                                    kubectl patch "$object" -n "$namespace" --type=merge -p '{"metadata":{"finalizers":[]}}' --request-timeout=10s
+                                done
+                        fi
+                        kubectl delete namespace "$namespace" --wait=false --request-timeout=10s
+                    done
+                kubectl get clusterrole,clusterrolebinding --request-timeout=10s -o name \
+                    | grep -E -- "-${TEST_NAME}-[0-9a-f]+-op\\$" \
+                    | xargs -r kubectl delete --ignore-not-found --wait=false --request-timeout=10s
+
+                if [ "$VAULT_LOCK" = 1 ]; then
+                    kubectl delete clusterrole,clusterrolebinding,mutatingwebhookconfiguration \
+                        -l 'app.kubernetes.io/instance in (vault-service,users-vault-service)' \
+                        --ignore-not-found --request-timeout=30s
+                fi
+
+                if [ "$OWN_CLUSTER" != 1 ]; then
+                    return 0
+                fi
+                kubectl delete namespace psmdb-operator --ignore-not-found --timeout=120s
+                kubectl delete clusterrolebinding service-account-percona-server-mongodb-operator --ignore-not-found --request-timeout=30s
+                kubectl delete clusterrole percona-server-mongodb-operator --ignore-not-found --request-timeout=30s
+
+                selector=app.kubernetes.io/instance=cert-manager
+                if kubectl get namespace cert-manager --request-timeout=10s >/dev/null 2>&1 \
+                    || [ -n "$(kubectl get crd -l "$selector" -o name --request-timeout=10s 2>/dev/null)" ]; then
+                    echo "Removing cert-manager left by $TEST_NAME"
+                    kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration -l "$selector" --ignore-not-found --request-timeout=30s
+                    kubectl delete clusterrole,clusterrolebinding -l "$selector" --ignore-not-found --request-timeout=30s
+                    kubectl delete role,rolebinding -n kube-system -l "$selector" --ignore-not-found --request-timeout=30s
+                    # Wait: the operator decides how to issue certificates by whether these CRDs exist.
+                    kubectl delete crd -l "$selector" --ignore-not-found --timeout=180s
+                    kubectl delete namespace cert-manager --ignore-not-found --timeout=180s
+                fi
+
+                kubectl delete crd verticalpodautoscalers.autoscaling.k8s.io verticalpodautoscalercheckpoints.autoscaling.k8s.io \
+                    --ignore-not-found --timeout=120s
+                kubectl delete deployment vpa-recommender -n kube-system --ignore-not-found --request-timeout=30s
+
+                kubectl get mutatingwebhookconfiguration,validatingwebhookconfiguration,clusterrole,clusterrolebinding \
+                    -o name --request-timeout=10s | grep -E 'chaos-mesh|/validate-auth$' \
+                    | xargs -r kubectl delete --ignore-not-found --request-timeout=30s
+                for crd in $(kubectl get crd -o name --request-timeout=10s | grep -E '\\.chaos-mesh\\.org$'); do
+                    kubectl get "${crd#*/}" --all-namespaces --no-headers --request-timeout=10s \
+                        -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name 2>/dev/null \
+                        | while read -r namespace name; do
+                            kubectl patch "${crd#*/}" "$name" -n "$namespace" --type=merge -p '{"metadata":{"finalizers":[]}}' --request-timeout=10s
+                        done
+                    kubectl delete "$crd" --ignore-not-found --timeout=60s
+                done
+
+                kubectl delete clusterrole,clusterrolebinding monitoring --ignore-not-found --request-timeout=30s
+                kubectl delete clusterrolebinding pmm-psmdb-operator-cluster-wide --ignore-not-found --request-timeout=30s
+            }
+            cleanup > "$SLOT_DIR/cleanup.log" 2>&1
+            cat "$SLOT_DIR/cleanup.log"
+            exit 0
+        '''
+    }
+}
+
+// Returns the next test a slot on this cluster may start, -1 when tests are left but none may
+// start here yet, or null when no test is left.
+// - ownCluster tests are taken first, then tests with locks, then the rest, so the tests that need
+//   a cluster alone start while the clusters are empty.
+// - An ownCluster test starts only on a cluster with nothing running, and nothing starts next to
+//   it. While one is waiting, busy clusters start nothing new, so it is not starved.
+// - A test with locks does not start while a test with one of those locks runs on the cluster.
+@NonCPS
+Integer claimNextTest(String cluster) {
+    synchronized (tests) {
+        def running = []
+        def held = []
+        def pending = false
+        for (test in tests) {
+            if (test.result == 'skipped') {
+                pending = true
+            } else if (test.running && test.cluster == cluster) {
+                running << test
+                for (lock in (test.locks ?: [])) {
+                    held << lock
+                }
+            }
+        }
+        if (!pending) {
+            return null
+        }
+        for (test in running) {
+            if (test.ownCluster) {
+                return -1
+            }
+        }
+
+        for (int group = 0; group < 3; group++) {
+            for (int i = 0; i < tests.size(); i++) {
+                def test = tests[i]
+                def testGroup = test.ownCluster ? 0 : (test.locks ? 1 : 2)
+                if (test.result != 'skipped' || testGroup != group) {
+                    continue
+                }
+                if (test.ownCluster) {
+                    if (running) {
+                        return -1
+                    }
+                } else if ((test.locks ?: []).any { held.contains(it) }) {
+                    continue
+                }
+                test.result = 'failure'
+                test.cluster = cluster
+                test.running = true
+                return i
+            }
+        }
+        return -1
+    }
+}
+
+// Clears running under the lock. A test marked for a retry alone goes back to the queue as an
+// ownCluster test here, after running is cleared, so no slot claims the retry while this slot
+// still counts the test as running.
+@NonCPS
+void markTestFinished(Integer testId) {
+    synchronized (tests) {
+        def test = tests[testId]
+        test.running = false
+        if (test.requeueAlone) {
+            test.requeueAlone = false
+            test.retriedAlone = true
+            test.ownCluster = true
+            test.result = 'skipped'
+        }
+    }
+}
+
+@NonCPS
+Integer countSkippedTests() {
+    synchronized (tests) {
+        return tests.count { it.result == 'skipped' } as Integer
+    }
+}
+
+// operatorNs: the namespace of the test's operator, or '' to find it.
+void collectDebugLogs(String testName, String clusterSuffix, String operatorNs) {
     try {
         sh """
             export KUBECONFIG=/tmp/${CLUSTER_NAME}-${clusterSuffix}
@@ -444,6 +1333,9 @@ void collectDebugLogs(String testName, String clusterSuffix) {
                 NAMESPACE=""
                 if [ -f "\$PYTEST_NAMESPACE_FILE" ]; then
                     NAMESPACE=\$(cat "\$PYTEST_NAMESPACE_FILE" | tail -1)
+                fi
+                if [ -z "\$NAMESPACE" ]; then
+                    NAMESPACE=\$(kubectl get namespaces --no-headers 2>/dev/null | awk '{print \$1}' | grep -E '^${testName}-[0-9a-f]+\$' | head -1)
                 fi
                 if [ -z "\$NAMESPACE" ]; then
                     NAMESPACE=\$(kubectl get namespaces --no-headers 2>/dev/null | awk '{print \$1}' | grep -vE '^kube-|^default\$|^gke-|^gmp-' | head -1)
@@ -480,7 +1372,10 @@ void collectDebugLogs(String testName, String clusterSuffix) {
 
                     echo ""
                     echo "=== Operator Logs (last 100 lines) ==="
-                    OPERATOR_NS=\$(kubectl get deployments --all-namespaces 2>/dev/null | grep percona-server-mongodb-operator | awk '{print \$1}' | head -1)
+                    OPERATOR_NS='${operatorNs}'
+                    if [ -z "\$OPERATOR_NS" ]; then
+                        OPERATOR_NS=\$(kubectl get deployments --all-namespaces 2>/dev/null | grep percona-server-mongodb-operator | awk '{print \$1}' | head -1)
+                    fi
                     if [ -n "\$OPERATOR_NS" ]; then
                         OPERATOR_POD=\$(kubectl get pods -n "\$OPERATOR_NS" -l name=percona-server-mongodb-operator -o name 2>/dev/null | head -1)
                         if [ -n "\$OPERATOR_POD" ]; then
@@ -502,6 +1397,12 @@ void collectDebugLogs(String testName, String clusterSuffix) {
 }
 
 void runTest(Integer TEST_ID) {
+    runTest(TEST_ID, '', '', true)
+}
+
+// slotExports: shell exports for a test that shares the cluster (runSlotTest).
+// failBuild: false when the caller decides the build result, after a possible retry.
+void runTest(Integer TEST_ID, String slotExports, String operatorNs, Boolean failBuild) {
     def testName = tests[TEST_ID]["name"]
     def clusterSuffix = tests[TEST_ID]["cluster"]
     def timeStart = new Date().getTime()
@@ -520,6 +1421,7 @@ void runTest(Integer TEST_ID) {
                 export GCP_PROJECT=\$GCP_PROJECT
                 export GCS_WI_SERVICE_ACCOUNT=percona-psmdb-operator-wi@\$GCP_PROJECT.iam.gserviceaccount.com
                 export PATH="\$HOME/.local/bin:\$PATH"
+                ${slotExports}
                 mkdir -p e2e-tests/logs
                 bash -o pipefail <<BASH
                 {
@@ -529,6 +1431,7 @@ BASH
             """
         }
         pushArtifactFile("${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}-$testName")
+        clearTestFailed(testName)
         tests[TEST_ID]["result"] = "passed"
     }
     catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
@@ -540,9 +1443,12 @@ BASH
         if (timedOut) {
             long elapsedMin = ((long)(new Date().getTime() - timeStart)).intdiv(60000)
             echo "Test $testName timed out after ${elapsedMin} minutes!"
-            collectDebugLogs(testName, clusterSuffix)
+            collectDebugLogs(testName, clusterSuffix, operatorNs)
             tests[TEST_ID]["result"] = "error"
-            currentBuild.result = 'FAILURE'
+            if (failBuild) {
+                markTestFailed(testName)
+                currentBuild.result = 'FAILURE'
+            }
         } else {
             echo "Test $testName was interrupted (build aborted/superseded)!"
             throw exc
@@ -556,14 +1462,17 @@ BASH
         long elapsedMin = ((long)(new Date().getTime() - timeStart)).intdiv(60000)
         if (exc.message?.contains('exit code 143')) {
             echo "Test $testName was terminated (exit 143) after ${elapsedMin} minutes - treating as timeout/error!"
-            collectDebugLogs(testName, clusterSuffix)
+            collectDebugLogs(testName, clusterSuffix, operatorNs)
             tests[TEST_ID]["result"] = "error"
         } else {
             echo "Test $testName has failed after ${elapsedMin} minutes!"
-            collectDebugLogs(testName, clusterSuffix)
+            collectDebugLogs(testName, clusterSuffix, operatorNs)
             tests[TEST_ID]["result"] = "failure"
         }
-        currentBuild.result = 'FAILURE'
+        if (failBuild) {
+            markTestFailed(testName)
+            currentBuild.result = 'FAILURE'
+        }
     }
     finally {
         def timeStop = new Date().getTime()
@@ -642,21 +1551,21 @@ boolean isManualBuild() {
 }
 
 def skipRequested() {
-    try {
-        if (pullRequest.labels.contains('skip-e2e-tests')) {
-            echo "PR has the 'skip-e2e-tests' label. Skipping e2e tests."
-            return true
-        }
-    } catch (Exception e) {
-        echo "Could not read PR labels: ${e.message}"
+    if (hasLabel('skip-e2e-tests')) {
+        echo "PR has the 'skip-e2e-tests' label. Skipping e2e tests."
+        return true
+    }
+    if (hasLabel(targetedTestsLabel)) {
+        echo "PR has the '${targetedTestsLabel}' label. Push builds skip e2e tests; comment '/run <test> ...' to run tests or '/retest' to run the ones that did not pass."
+        return true
     }
     return false
 }
 
 @Field def needToRunTests = true
 void checkE2EIgnoreFiles() {
-    if (isManualBuild()) {
-        echo "This is a manual rebuild. Forcing pipeline execution."
+    if (isManualBuild() || isCommentBuild()) {
+        echo "This is a manual rebuild or a /run or /retest comment. Forcing pipeline execution."
         return
     }
 
@@ -708,7 +1617,16 @@ void checkE2EIgnoreFiles() {
     needToRunTests = !changedFiles.every{changed -> excludedFilesRegex.any{regex -> changed ==~ regex}}
 
     if (skipRequested()) {
+        def ignoredOnly = !needToRunTests
         needToRunTests = false
+        if (!hasLabel('skip-e2e-tests')) {
+            if (ignoredOnly && currentBuild.previousBuild?.result == 'SUCCESS') {
+                echo "All changed files are e2eignore files, and the previous build passed. Keeping the PR check green."
+            } else {
+                requireTargetedRun()
+            }
+        }
+        recordProcessedCommit(lastProcessedCommitFile)
         return
     }
     if (needToRunTests) {
@@ -723,6 +1641,10 @@ void checkE2EIgnoreFiles() {
         }
     }
 
+    recordProcessedCommit(lastProcessedCommitFile)
+}
+
+void recordProcessedCommit(String lastProcessedCommitFile) {
     sh """
         echo \$(git rev-parse HEAD) > $lastProcessedCommitFile
     """
@@ -751,6 +1673,10 @@ pipeline {
         disableConcurrentBuilds(abortPrevious: true)
         copyArtifactPermission("$JOB_NAME/PR-*")
     }
+    triggers {
+        // Only well-formed commands start a build (and stop the running one); see parseRunComment.
+        issueCommentTrigger('(?s)^\\s*(/retest|/run([ \\t]+((tests?|groups?)=)?[a-z0-9][a-z0-9-]*(,[a-z0-9][a-z0-9-]*)*,?)*)[ \\t]*(\\r?\\n.*)?$')
+    }
     stages {
         stage('Check Ignore Files') {
             when {
@@ -759,6 +1685,7 @@ pipeline {
                 }
             }
             steps {
+                readRunComment()
                 checkE2EIgnoreFiles()
             }
         }
@@ -891,11 +1818,21 @@ pipeline {
             steps {
                 script {
                     def branches = [:]
+                    def clusters = neededClusterCount()
+                    echo "Creating ${clusters} of up to ${clusterCount} clusters for ${countSkippedTests()} tests"
+                    // Every cluster stage is declared in every build, so the stage view keeps the same
+                    // columns; the clusters that are not needed show as skipped.
                     for (int i = 1; i <= clusterCount; i++) {
                         def cluster = "cluster${i}".toString()
+                        def needed = i <= clusters
                         branches[cluster] = {
                             stage(cluster) {
-                                clusterRunner(cluster)
+                                if (needed) {
+                                    clusterRunner(cluster)
+                                } else {
+                                    echo "Skipping ${cluster}: the tests left to run need ${clusters} clusters"
+                                    org.jenkinsci.plugins.pipeline.modeldefinition.Utils.markStageSkippedForConditional(cluster)
+                                }
                             }
                         }
                     }
@@ -909,7 +1846,18 @@ pipeline {
             script {
                 echo "CLUSTER ASSIGNMENTS\n" + tests.toString().replace("], ","]\n").replace("]]","]").replaceFirst("\\[","")
 
-                if (currentBuild.result != null && currentBuild.result != 'SUCCESS' && currentBuild.nextBuild == null) {
+                if (needToRunTests && (currentBuild.result == null || currentBuild.result == 'SUCCESS')) {
+                    failedEarlierOnPR = failedTestsOnPR()
+                    if (failedEarlierOnPR) {
+                        currentBuild.result = 'UNSTABLE'
+                        currentBuild.description = "Failed earlier on this PR: ${failedEarlierOnPR.join(', ')}"
+                        echo "Tests that failed earlier on this PR and have not passed since: ${failedEarlierOnPR.join(', ')}. The PR check stays failed until they pass."
+                    } else if (tests && tests.every { it.result == 'passed' }) {
+                        pushArtifactFile(e2ePassedMarker())
+                    }
+                }
+
+                if (currentBuild.result != null && currentBuild.result != 'SUCCESS' && currentBuild.nextBuild == null && !waitingForTargetedRun) {
                     try {
                         slackSend channel: "@${AUTHOR_NAME}", color: '#FF0000', message: "[${JOB_NAME}]: build ${currentBuild.result}, ${BUILD_URL} owner: @${AUTHOR_NAME}"
                     }
@@ -939,9 +1887,17 @@ pipeline {
                         """
                         junit testResults: reportXml, healthScaleFactor: 1.0
                         archiveArtifacts "${reportXml}"
+                        writeClusterLoadEnvironment()
+                        def allurePublished = publishAllureReport()
 
                         unstash 'IMAGE'
                         def IMAGE = sh(returnStdout: true, script: "cat results/docker/TAG").trim()
+                        if (failedEarlierOnPR) {
+                            TestsReport = "Failed earlier on this PR and not passed since: ${failedEarlierOnPR.join(', ')}. The PR check stays failed until they pass. To rerun them, comment:\r\n\r\n```\r\n/run ${failedEarlierOnPR.join(' ')}\r\n```\r\n\r\n" + TestsReport
+                        }
+                        if (isTargetedRun()) {
+                            TestsReport = "Selected tests only, started by `/run` from @${env.GITHUB_COMMENT_AUTHOR}. Other tests did not run in this build.\r\n\r\n" + TestsReport
+                        }
                         TestsReport = TestsReport + "\r\n\r\nCommit: ${env.CHANGE_URL}/commits/${env.GIT_COMMIT}\r\nImage: `${IMAGE}`\r\n"
 
                         if (hasHtmlReports) {
@@ -958,6 +1914,9 @@ pipeline {
                             TestsReport = TestsReport + "Test report: [report](${reportUrl})\r\n"
                         } else {
                             echo "No pytest-html reports in e2e-tests/reports, skipping the HTML report merge"
+                        }
+                        if (allurePublished) {
+                            TestsReport = TestsReport + "Allure report: [allure](${env.BUILD_URL}allure/) (tests that ran and finished in this build only; see the table above for timeouts)\r\n"
                         }
                         pullRequest.comment(TestsReport)
                     }

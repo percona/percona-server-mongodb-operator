@@ -15,6 +15,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/auth"
+	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -32,12 +34,24 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 )
 
-func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
+func (r *ReconcilePerconaServerMongoDB) reconcilePBM(
+	ctx context.Context,
+	cr *psmdbv1.PerconaServerMongoDB,
+	currentState psmdbv1.AppState,
+) error {
 	log := logf.FromContext(ctx).WithName("PBM")
 	ctx = logf.IntoContext(ctx, log)
 
 	if err := r.reconcileBackupVersion(ctx, cr); err != nil {
 		return errors.Wrap(err, "reconcile backup version")
+	}
+
+	// clusterStatus is what reconcileCluster found by connecting to mongod in this reconcile.
+	// cr.Status.State is ready only once PBM is configured, so it can't gate this, and
+	// cr.Status.Replsets[].Status only counts ready pods, which can be ready with no primary.
+	if currentState != psmdbv1.AppStateReady {
+		log.V(1).Info("waiting for cluster to be ready", "status", currentState)
+		return nil
 	}
 
 	if cr.CompareVersion("1.20.0") >= 0 {
@@ -58,9 +72,15 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBM(ctx context.Context, cr *ps
 }
 
 func isPBMUnreachable(err error) bool {
+	// The driver wraps authentication failures in a ConnectionError too.
+	if errors.As(err, new(*auth.Error)) {
+		return false
+	}
+
 	return errors.Is(err, backup.ErrNoReplsetAddrs) ||
 		mongo.IsTimeout(err) ||
-		mongo.IsNetworkError(err)
+		mongo.IsNetworkError(err) ||
+		errors.As(err, &topology.ConnectionError{})
 }
 
 func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) error {
@@ -91,14 +111,6 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePBMConfig(ctx context.Context, 
 	for rs, status := range cr.Status.Replsets {
 		if !status.Initialized {
 			log.V(1).Info("waiting for replset to be initialized", "replset", rs)
-			return nil
-		}
-
-		// A restore is marked as ready as soon as PBM finishes, but mongod is
-		// still starting up at that point. Configuring PBM before the replset is
-		// ready fails the whole reconcile and puts the cluster into error state.
-		if status.Status != psmdbv1.AppStateReady {
-			log.V(1).Info("waiting for replset to be ready", "replset", rs, "status", status.Status)
 			return nil
 		}
 
@@ -638,13 +650,16 @@ func (r *ReconcilePerconaServerMongoDB) resyncPBMIfNeeded(ctx context.Context, c
 
 	log.Info("resync is needed for all storages")
 
-	err := k8s.AnnotateObject(ctx, r.client, cr, map[string]string{psmdbv1.AnnotationResyncInProgress: "true"})
-	if err != nil {
-		return errors.Wrapf(err, "annotate %s", psmdbv1.AnnotationResyncInProgress)
+	orig := cr.DeepCopy()
+	if cr.Annotations == nil {
+		cr.Annotations = make(map[string]string)
 	}
-
-	if err := k8s.DeannotateObject(ctx, r.client, cr, psmdbv1.AnnotationResyncPBM); err != nil {
-		return errors.Wrapf(err, "delete annotation %s", psmdbv1.AnnotationResyncPBM)
+	cr.Annotations[psmdbv1.AnnotationResyncInProgress] = "true"
+	delete(cr.Annotations, psmdbv1.AnnotationResyncPBM)
+	if err := r.patchCR(ctx, cr, orig); err != nil {
+		cr.Annotations = orig.Annotations
+		l.resyncMutex.Unlock()
+		return errors.Wrap(err, "patch resync annotations")
 	}
 
 	// running in separate goroutine to not block reconciliation
