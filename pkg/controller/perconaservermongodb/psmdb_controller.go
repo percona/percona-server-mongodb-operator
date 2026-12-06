@@ -352,7 +352,9 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 	}
 
 	if err := r.secretProviderHandler.Update(ctx, r.client, cr); err != nil {
-		if pkgSecret.IsCriticalErr(err) {
+		// Provider resources (service account, secrets) may already be gone
+		// in a terminating namespace; that must not block the finalizers.
+		if pkgSecret.IsCriticalErr(err) && cr.DeletionTimestamp == nil {
 			return reconcile.Result{}, errors.Wrap(err, "update secret providers")
 		}
 		log.Error(err, "failed update secret providers")
