@@ -9,14 +9,20 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
 func TestCollectStorageCABundles(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name     string
 		cr       *api.PerconaServerMongoDB
@@ -62,10 +68,8 @@ func TestCollectStorageCABundles(t *testing.T) {
 								Type: api.BackupStorageMinio,
 								Minio: api.BackupStorageMinioSpec{
 									CABundle: &corev1.SecretKeySelector{
-										LocalObjectReference: corev1.LocalObjectReference{
-											Name: "minio-ca",
-										},
-										Key: "ca.crt",
+										Name: "minio-ca",
+										Key:  "ca.crt",
 									},
 								},
 							},
@@ -91,9 +95,7 @@ func TestCollectStorageCABundles(t *testing.T) {
 								Type: api.BackupStorageMinio,
 								Minio: api.BackupStorageMinioSpec{
 									CABundle: &corev1.SecretKeySelector{
-										LocalObjectReference: corev1.LocalObjectReference{
-											Name: "minio-ca",
-										},
+										Name: "minio-ca",
 										// Key not specified
 									},
 								},
@@ -120,10 +122,8 @@ func TestCollectStorageCABundles(t *testing.T) {
 								Type: api.BackupStorageMinio,
 								Minio: api.BackupStorageMinioSpec{
 									CABundle: &corev1.SecretKeySelector{
-										LocalObjectReference: corev1.LocalObjectReference{
-											Name: "shared-ca",
-										},
-										Key: "ca.crt",
+										Name: "shared-ca",
+										Key:  "ca.crt",
 									},
 								},
 							},
@@ -131,10 +131,8 @@ func TestCollectStorageCABundles(t *testing.T) {
 								Type: api.BackupStorageMinio,
 								Minio: api.BackupStorageMinioSpec{
 									CABundle: &corev1.SecretKeySelector{
-										LocalObjectReference: corev1.LocalObjectReference{
-											Name: "shared-ca",
-										},
-										Key: "ca.crt",
+										Name: "shared-ca",
+										Key:  "ca.crt",
 									},
 								},
 							},
@@ -160,10 +158,8 @@ func TestCollectStorageCABundles(t *testing.T) {
 								Type: api.BackupStorageMinio,
 								Minio: api.BackupStorageMinioSpec{
 									CABundle: &corev1.SecretKeySelector{
-										LocalObjectReference: corev1.LocalObjectReference{
-											Name: "multi-ca",
-										},
-										Key: "ca1.crt",
+										Name: "multi-ca",
+										Key:  "ca1.crt",
 									},
 								},
 							},
@@ -171,10 +167,8 @@ func TestCollectStorageCABundles(t *testing.T) {
 								Type: api.BackupStorageMinio,
 								Minio: api.BackupStorageMinioSpec{
 									CABundle: &corev1.SecretKeySelector{
-										LocalObjectReference: corev1.LocalObjectReference{
-											Name: "multi-ca",
-										},
-										Key: "ca2.crt",
+										Name: "multi-ca",
+										Key:  "ca2.crt",
 									},
 								},
 							},
@@ -214,7 +208,27 @@ func TestCollectStorageCABundles(t *testing.T) {
 	}
 }
 
+func TestPersistentVolumeClaimDoesNotSetMutableMetadata(t *testing.T) {
+	spec := &api.VolumeSpec{
+		PersistentVolumeClaim: api.PVCSpec{
+			Labels: map[string]string{
+				"example.com/storage": "fast",
+			},
+			Annotations: map[string]string{
+				"example.com/retention": "retain",
+			},
+		},
+	}
+
+	pvc := PersistentVolumeClaim("mongod-data-cluster-rs0-0", "mongodb", spec)
+
+	assert.Empty(t, pvc.Labels)
+	assert.Empty(t, pvc.Annotations)
+}
+
 func TestGetCAVolumeMounts(t *testing.T) {
+	t.Parallel()
+
 	mounts := GetCAVolumeMounts()
 
 	tests := []struct {
@@ -253,6 +267,8 @@ func TestGetCAVolumeMounts(t *testing.T) {
 }
 
 func TestGetCAVolumes(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name string
 		cas  []api.SecretKeySelector
@@ -304,6 +320,8 @@ func TestGetCAVolumes(t *testing.T) {
 }
 
 func TestShouldSetAWSSDKChecksumEnvVars(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name string
 		cr   *api.PerconaServerMongoDB
@@ -397,6 +415,8 @@ func TestShouldSetAWSSDKChecksumEnvVars(t *testing.T) {
 }
 
 func TestBackupAgentContainerAWSSDKChecksumEnvVars(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name string
 		cr   *api.PerconaServerMongoDB
@@ -479,19 +499,17 @@ func backupChecksumTestCR(pbmVersion string, storages ...api.BackupStorageSpec) 
 }
 
 func TestBackupAgentContainerProbes(t *testing.T) {
+	t.Parallel()
+
 	liveness := &corev1.Probe{
 		InitialDelaySeconds: 15,
 		PeriodSeconds:       7,
-		ProbeHandler: corev1.ProbeHandler{
-			Exec: &corev1.ExecAction{Command: []string{"/bin/true"}},
-		},
+		Exec:                &corev1.ExecAction{Command: []string{"/bin/true"}},
 	}
 	readiness := &corev1.Probe{
 		InitialDelaySeconds: 5,
 		PeriodSeconds:       3,
-		ProbeHandler: corev1.ProbeHandler{
-			TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt(27017)},
-		},
+		TCPSocket:           &corev1.TCPSocketAction{Port: intstr.FromInt(27017)},
 	}
 
 	newCR := func() *api.PerconaServerMongoDB {
@@ -558,6 +576,8 @@ func rorfsSecurityContext(enabled bool) *corev1.SecurityContext {
 }
 
 func TestReadOnlyRootFilesystemEnabled(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name string
 		sc   *corev1.SecurityContext
@@ -577,6 +597,8 @@ func TestReadOnlyRootFilesystemEnabled(t *testing.T) {
 }
 
 func TestNeedsTmpVolume(t *testing.T) {
+	t.Parallel()
+
 	newCR := func(setup func(cr *api.PerconaServerMongoDB)) *api.PerconaServerMongoDB {
 		cr := &api.PerconaServerMongoDB{
 			Spec: api.PerconaServerMongoDBSpec{
@@ -641,6 +663,8 @@ func TestNeedsTmpVolume(t *testing.T) {
 }
 
 func TestContainerReadOnlyRootFilesystemTmpMount(t *testing.T) {
+	t.Parallel()
+
 	allowInvalidCerts := true
 	tmpMount := corev1.VolumeMount{Name: tmpVolumeName, MountPath: tmpMountPath}
 
@@ -695,7 +719,59 @@ func TestContainerReadOnlyRootFilesystemTmpMount(t *testing.T) {
 	}
 }
 
+func TestContainerStartupProbe(t *testing.T) {
+	t.Parallel()
+
+	partialProbe := &corev1.Probe{
+		FailureThreshold: 8640,
+		PeriodSeconds:    10,
+		TimeoutSeconds:   10,
+	}
+
+	allowInvalidCerts := true
+
+	tests := []struct {
+		name      string
+		crVersion string
+		want      *corev1.Probe
+	}{
+		{name: "set on current version", crVersion: version.Version(), want: partialProbe},
+		{name: "ignored on <1.24.0", crVersion: "1.23.0", want: nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cr := &api.PerconaServerMongoDB{
+				Spec: api.PerconaServerMongoDBSpec{
+					CRVersion: tt.crVersion,
+					Secrets:   &api.SecretsSpec{Users: "some-users"},
+					TLS: &api.TLSSpec{
+						Mode:                     api.TLSModePrefer,
+						AllowInvalidCertificates: &allowInvalidCerts,
+					},
+				},
+			}
+			params := containerFnParams{
+				replset: &api.ReplsetSpec{
+					Name:    "rs0",
+					Storage: &api.MongodSpecStorage{},
+				},
+				name:          naming.ContainerMongod,
+				livenessProbe: &api.LivenessProbeExtended{},
+				startupProbe:  partialProbe,
+			}
+
+			c, err := container(t.Context(), cr, params)
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.want, c.StartupProbe)
+		})
+	}
+}
+
 func TestBackupAgentContainerReadOnlyRootFilesystemTmpMount(t *testing.T) {
+	t.Parallel()
+
 	tmpMount := corev1.VolumeMount{Name: tmpVolumeName, MountPath: tmpMountPath}
 
 	newCR := func() *api.PerconaServerMongoDB {
@@ -756,6 +832,361 @@ func TestBackupAgentContainerReadOnlyRootFilesystemTmpMount(t *testing.T) {
 				assert.Contains(t, c.VolumeMounts, tmpMount)
 			} else {
 				assert.NotContains(t, c.VolumeMounts, tmpMount)
+			}
+		})
+	}
+}
+
+func TestAddPMMTmpVolume(t *testing.T) {
+	t.Parallel()
+
+	tmpMount := corev1.VolumeMount{Name: tmpVolumeName, MountPath: tmpMountPath}
+	tmpVolume := corev1.Volume{
+		Name:     tmpVolumeName,
+		EmptyDir: &corev1.EmptyDirVolumeSource{},
+	}
+
+	newCR := func(crVersion string, sc *corev1.SecurityContext) *api.PerconaServerMongoDB {
+		return &api.PerconaServerMongoDB{
+			Spec: api.PerconaServerMongoDBSpec{
+				CRVersion: crVersion,
+				PMM: api.PMMSpec{
+					Enabled:                  true,
+					ContainerSecurityContext: sc,
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name string
+		cr   *api.PerconaServerMongoDB
+		pmmC *corev1.Container
+		want bool
+	}{
+		{
+			name: "readOnlyRootFilesystem true injects tmp",
+			cr:   newCR(version.Version(), rorfsSecurityContext(true)),
+			pmmC: &corev1.Container{Name: "pmm-client"},
+			want: true,
+		},
+		{
+			name: "readOnlyRootFilesystem false does nothing",
+			cr:   newCR(version.Version(), rorfsSecurityContext(false)),
+			pmmC: &corev1.Container{Name: "pmm-client"},
+			want: false,
+		},
+		{
+			name: "no security context does nothing",
+			cr:   newCR(version.Version(), nil),
+			pmmC: &corev1.Container{Name: "pmm-client"},
+			want: false,
+		},
+		{
+			name: "ignored before 1.24.0",
+			cr:   newCR("1.23.0", rorfsSecurityContext(true)),
+			pmmC: &corev1.Container{Name: "pmm-client"},
+			want: false,
+		},
+		{
+			name: "nil pmm container does nothing",
+			cr:   newCR(version.Version(), rorfsSecurityContext(true)),
+			pmmC: nil,
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			volumes := AddPMMTmpVolume(tt.cr, tt.pmmC, nil)
+			if tt.want {
+				require.NotNil(t, tt.pmmC)
+				assert.Contains(t, tt.pmmC.VolumeMounts, tmpMount)
+				assert.Contains(t, volumes, tmpVolume)
+			} else {
+				if tt.pmmC != nil {
+					assert.NotContains(t, tt.pmmC.VolumeMounts, tmpMount)
+				}
+				assert.NotContains(t, volumes, tmpVolume)
+			}
+		})
+	}
+
+	t.Run("does not duplicate an existing tmp volume", func(t *testing.T) {
+		cr := newCR(version.Version(), rorfsSecurityContext(true))
+		pmmC := &corev1.Container{Name: "pmm-client"}
+		volumes := AddPMMTmpVolume(cr, pmmC, []corev1.Volume{tmpVolume})
+		assert.Equal(t, 1, len(volumes))
+	})
+}
+
+func TestBuildMongoDBURI(t *testing.T) {
+	const baseURI = "mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)"
+	const tlsOpts = "/?tls=true&tlsCertificateKeyFile=/tmp/pbm-tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt"
+
+	tests := map[string]struct {
+		crVersion    string
+		tlsEnabled   bool
+		allowInvalid bool
+		expectedURI  string
+	}{
+		"tls disabled": {
+			tlsEnabled:  false,
+			expectedURI: baseURI,
+		},
+		"tls enabled": {
+			tlsEnabled:   true,
+			allowInvalid: false,
+			expectedURI:  baseURI + tlsOpts,
+		},
+		"allow invalid certificates": {
+			tlsEnabled:   true,
+			allowInvalid: true,
+			expectedURI:  baseURI + tlsOpts + "&tlsInsecure=true",
+		},
+		"crVersion before dedicated pbm certificate": {
+			crVersion:   "1.23.0",
+			tlsEnabled:  true,
+			expectedURI: baseURI + "/?tls=true&tlsCertificateKeyFile=/tmp/tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			crVersion := tt.crVersion
+			if crVersion == "" {
+				crVersion = version.Version()
+			}
+			cr := &api.PerconaServerMongoDB{
+				Name:      "cluster",
+				Namespace: "ns",
+				Spec: api.PerconaServerMongoDBSpec{
+					CRVersion: crVersion,
+					Replsets:  []*api.ReplsetSpec{{Name: "rs0"}},
+					TLS:       &api.TLSSpec{AllowInvalidCertificates: &tt.allowInvalid},
+				},
+			}
+
+			sslSecret := new(corev1.Secret)
+			sans := tls.GetCertificateSans(cr)
+			caCert, tlsCert, tlsKey, err := tls.Issue(sans)
+			require.NoError(t, err)
+			sslSecret.Data = map[string][]byte{
+				"ca.crt":  caCert,
+				"tls.crt": tlsCert,
+				"tls.key": tlsKey,
+			}
+
+			assert.Equal(t, tt.expectedURI, BuildMongoDBURI(t.Context(), cr, tt.tlsEnabled, sslSecret))
+		})
+	}
+}
+
+func logStorageSpec(size string) *api.StorageSpec {
+	return &api.StorageSpec{
+		PersistentVolumeClaim: &api.PVCSpec{
+			Labels:      map[string]string{"custom-label": "custom"},
+			Annotations: map[string]string{"custom-annotation": "custom"},
+			PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{
+						corev1.ResourceStorage: resource.MustParse(size),
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestLogStorageVersionGate(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		crVersion string
+		storage   *api.StorageSpec
+		disabled  bool
+		want      bool
+	}{
+		"not configured":    {crVersion: version.Version(), storage: nil, want: false},
+		"configured":        {crVersion: version.Version(), storage: logStorageSpec("2Gi"), want: true},
+		"collector off":     {crVersion: version.Version(), storage: logStorageSpec("2Gi"), disabled: true, want: false},
+		"ignored on 1.23.1": {crVersion: "1.23.1", storage: logStorageSpec("2Gi"), want: false},
+		"ignored on 1.21.0": {crVersion: "1.21.0", storage: logStorageSpec("2Gi"), want: false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := &api.PerconaServerMongoDB{
+				Spec: api.PerconaServerMongoDBSpec{
+					CRVersion: tt.crVersion,
+					LogCollector: &api.LogCollectorSpec{
+						Enabled: !tt.disabled,
+					},
+				},
+			}
+
+			assert.Equal(t, tt.want, (&api.ReplsetSpec{LogStorage: tt.storage}).LogPVC(cr, naming.ComponentMongod) != nil)
+		})
+	}
+}
+
+func TestExtraPVC(t *testing.T) {
+	t.Parallel()
+
+	cr := &api.PerconaServerMongoDB{
+		Name:      "test-cr",
+		Namespace: "test-ns",
+		Spec: api.PerconaServerMongoDBSpec{
+			CRVersion: version.Version(),
+			LogCollector: &api.LogCollectorSpec{
+				Enabled: true,
+			},
+		},
+	}
+
+	pvc := extraPVC(cr, config.MongodLogVolClaimName, (&api.ReplsetSpec{LogStorage: logStorageSpec("2Gi")}).LogPVC(cr, naming.ComponentMongod))
+
+	assert.Equal(t, config.MongodLogVolClaimName, pvc.Name)
+	assert.Equal(t, "test-ns", pvc.Namespace)
+	assert.Empty(t, pvc.Labels, "labels go to the PVCs through fixVolumeLabels, a template change would be rejected")
+	assert.Empty(t, pvc.Annotations)
+	assert.Equal(t, resource.MustParse("2Gi"), pvc.Spec.Resources.Requests[corev1.ResourceStorage])
+}
+
+func TestContainerLogVolumeMount(t *testing.T) {
+	t.Parallel()
+
+	logMount := corev1.VolumeMount{
+		Name:      config.MongodLogVolClaimName,
+		MountPath: config.MongodContainerDataLogsDir,
+	}
+	dataMount := corev1.VolumeMount{
+		Name:      config.MongodDataVolClaimName,
+		MountPath: config.MongodContainerDataDir,
+	}
+
+	pvcLogVol := config.MongodPVCLogVolume()
+
+	tests := map[string]struct {
+		logVolume *config.LogVolume
+		wantMount bool
+	}{
+		"logs stay on the data volume": {
+			logVolume: nil,
+			wantMount: false,
+		},
+		"logs get a dedicated volume": {
+			logVolume: &pvcLogVol,
+			wantMount: true,
+		},
+	}
+
+	allowInvalidCerts := true
+	cr := &api.PerconaServerMongoDB{
+		Spec: api.PerconaServerMongoDBSpec{
+			CRVersion: version.Version(),
+			Secrets:   &api.SecretsSpec{Users: "some-users"},
+			TLS: &api.TLSSpec{
+				Mode:                     api.TLSModePrefer,
+				AllowInvalidCertificates: &allowInvalidCerts,
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			c, err := container(t.Context(), cr, containerFnParams{
+				replset: &api.ReplsetSpec{
+					Name:    "rs0",
+					Storage: &api.MongodSpecStorage{},
+				},
+				name:          naming.ContainerMongod,
+				livenessProbe: &api.LivenessProbeExtended{},
+				logVolume:     tt.logVolume,
+			})
+			require.NoError(t, err)
+
+			if tt.wantMount {
+				assert.Contains(t, c.VolumeMounts, logMount)
+			} else {
+				assert.NotContains(t, c.VolumeMounts, logMount)
+			}
+
+			assert.Contains(t, c.VolumeMounts, dataMount)
+		})
+	}
+}
+
+func TestStatefulSpecLogStoragePerComponent(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		setStorage func(rs *api.ReplsetSpec)
+		want       map[string]string
+	}{
+		"replset only": {
+			setStorage: func(rs *api.ReplsetSpec) { rs.LogStorage = logStorageSpec("2Gi") },
+			want:       map[string]string{naming.ComponentMongod: "2Gi"},
+		},
+		"hidden only": {
+			setStorage: func(rs *api.ReplsetSpec) { rs.Hidden.LogStorage = logStorageSpec("1Gi") },
+			want:       map[string]string{naming.ComponentHidden: "1Gi"},
+		},
+		"different size per component": {
+			setStorage: func(rs *api.ReplsetSpec) {
+				rs.LogStorage = logStorageSpec("2Gi")
+				rs.NonVoting.LogStorage = logStorageSpec("3Gi")
+				rs.Hidden.LogStorage = logStorageSpec("4Gi")
+			},
+			want: map[string]string{
+				naming.ComponentMongod:    "2Gi",
+				naming.ComponentNonVoting: "3Gi",
+				naming.ComponentHidden:    "4Gi",
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr, err := readDefaultCR("test-cr", "test-ns")
+			require.NoError(t, err)
+			cr.Spec.LogCollector.Enabled = true
+			cr.Spec.Unsafe.ReplsetSize = true
+			cr.Spec.Backup.Enabled = false
+
+			rs := cr.Spec.Replsets[0]
+			rs.NonVoting.Enabled = true
+			rs.Hidden.Enabled = true
+			rs.Arbiter.Enabled = true
+			rs.Arbiter.Size = 1
+			tt.setStorage(rs)
+			require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+
+			for _, group := range set.GetAll() {
+				component := group.Component
+				spec, err := StatefulSpec(t.Context(), cr, rs, group, cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
+				require.NoError(t, err, component)
+
+				idx := slices.IndexFunc(spec.VolumeClaimTemplates, func(pvc corev1.PersistentVolumeClaim) bool {
+					return pvc.Name == config.MongodLogVolClaimName
+				})
+
+				want, ok := tt.want[component]
+				if !ok {
+					assert.Equal(t, -1, idx, "%s must not get a log claim", component)
+					continue
+				}
+				require.NotEqual(t, -1, idx, "%s must get a log claim", component)
+				got := spec.VolumeClaimTemplates[idx].Spec.Resources.Requests[corev1.ResourceStorage]
+				assert.Equal(t, want, got.String(), component)
 			}
 		})
 	}

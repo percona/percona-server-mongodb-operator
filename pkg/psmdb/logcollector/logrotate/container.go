@@ -46,10 +46,8 @@ func Container(cr *api.PerconaServerMongoDB, mongoPort int32, logVol config.LogV
 			Name: "MONGODB_USER",
 			ValueFrom: &corev1.EnvVarSource{
 				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: "MONGODB_CLUSTER_ADMIN_USER_ESCAPED",
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: usersSecretName,
-					},
+					Key:      "MONGODB_CLUSTER_ADMIN_USER_ESCAPED",
+					Name:     usersSecretName,
 					Optional: new(false),
 				},
 			},
@@ -58,10 +56,8 @@ func Container(cr *api.PerconaServerMongoDB, mongoPort int32, logVol config.LogV
 			Name: "MONGODB_PASSWORD",
 			ValueFrom: &corev1.EnvVarSource{
 				SecretKeyRef: &corev1.SecretKeySelector{
-					Key: "MONGODB_CLUSTER_ADMIN_PASSWORD_ESCAPED",
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: usersSecretName,
-					},
+					Key:      "MONGODB_CLUSTER_ADMIN_PASSWORD_ESCAPED",
+					Name:     usersSecretName,
 					Optional: new(false),
 				},
 			},
@@ -89,6 +85,30 @@ func Container(cr *api.PerconaServerMongoDB, mongoPort int32, logVol config.LogV
 				MountPath: config.BinMountPath,
 			},
 		},
+	}
+	if cr.CompareVersion("1.24.0") >= 0 {
+		container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+			Name:      "users-secret-file",
+			MountPath: "/etc/users-secret",
+			ReadOnly:  true,
+		})
+		container.Env = append(container.Env, corev1.EnvVar{
+			Name:  "MONGODB_TLS_ENABLED",
+			Value: strconv.FormatBool(cr.TLSEnabled()),
+		})
+		if cr.TLSEnabled() {
+			if cr.Spec.TLS != nil && cr.Spec.TLS.AllowInvalidCertificates != nil && *cr.Spec.TLS.AllowInvalidCertificates {
+				container.Env = append(container.Env, corev1.EnvVar{
+					Name:  "MONGODB_TLS_INSECURE",
+					Value: "true",
+				})
+			}
+			container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+				Name:      "ssl",
+				MountPath: config.SSLDir,
+				ReadOnly:  true,
+			})
+		}
 	}
 
 	if cr.Spec.LogCollector.LogRotate != nil {

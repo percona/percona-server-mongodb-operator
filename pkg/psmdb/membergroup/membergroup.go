@@ -59,6 +59,7 @@ type Group struct {
 	Configuration            api.MongoConfiguration
 	LivenessProbe            *api.LivenessProbeExtended
 	ReadinessProbe           *corev1.Probe
+	StartupProbe             *corev1.Probe
 	PodSecurityContext       *corev1.PodSecurityContext
 	ContainerSecurityContext *corev1.SecurityContext
 	Env                      []corev1.EnvVar

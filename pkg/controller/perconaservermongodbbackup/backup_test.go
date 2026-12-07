@@ -21,6 +21,8 @@ import (
 )
 
 func TestBackupStartOSSStorageDestination(t *testing.T) {
+	t.Parallel()
+
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -28,10 +30,8 @@ func TestBackupStartOSSStorageDestination(t *testing.T) {
 	mockPBM.EXPECT().SendCmd(gomock.Any(), gomock.Any()).Return(nil)
 
 	cluster := &api.PerconaServerMongoDB{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "some-cluster",
-			Namespace: "some-namespace",
-		},
+		Name:      "some-cluster",
+		Namespace: "some-namespace",
 		Spec: api.PerconaServerMongoDBSpec{
 			CRVersion: "1.20.0",
 			Backup: api.BackupSpec{
@@ -58,10 +58,8 @@ func TestBackupStartOSSStorageDestination(t *testing.T) {
 	}
 
 	status, err := backup.Start(t.Context(), nil, cluster, &api.PerconaServerMongoDBBackup{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "some-backup",
-			Namespace: "some-namespace",
-		},
+		Name:      "some-backup",
+		Namespace: "some-namespace",
 		Spec: api.PerconaServerMongoDBBackupSpec{
 			ClusterName: "some-cluster",
 			StorageName: "oss",
@@ -77,6 +75,8 @@ func TestBackupStartOSSStorageDestination(t *testing.T) {
 }
 
 func TestBackup_Status(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	tests := map[string]struct {
@@ -85,6 +85,30 @@ func TestBackup_Status(t *testing.T) {
 		expectedStatus api.PerconaServerMongoDBBackupStatus
 		cluster        *api.PerconaServerMongoDB
 	}{
+		"backup canceled": {
+			setupMock: func(mockPBM *MockPBM) {
+				mockPBM.EXPECT().GetBackupMeta(gomock.Any(), "test-backup").Return(&pbmBackup.BackupMeta{
+					Name: "test-backup", Status: defs.StatusCancelled, LastTransitionTS: 1234567900,
+				}, nil)
+				mockPBM.EXPECT().Node(gomock.Any()).Return("test-node", nil)
+				mockPBM.EXPECT().GetBackupMeta(gomock.Any(), "test-backup").Return(&pbmBackup.BackupMeta{
+					Name: "test-backup", Replsets: []pbmBackup.BackupReplset{{Name: "rs0", Node: "node1"}},
+				}, nil)
+			},
+			inputCR: &api.PerconaServerMongoDBBackup{
+				Name: "test-backup",
+				Spec: api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
+				Status: api.PerconaServerMongoDBBackupStatus{
+					PBMname: "test-backup", State: api.BackupStateRunning, Error: "previous error",
+				},
+			},
+			expectedStatus: api.PerconaServerMongoDBBackupStatus{
+				State:          api.BackupStateCanceled,
+				Type:           defs.LogicalBackup,
+				LastTransition: &metav1.Time{Time: time.Unix(1234567900, 0)},
+				PBMPods:        map[string]string{"rs0": "node1"},
+			},
+		},
 		"backup metadata not found": {
 			setupMock: func(mockPBM *MockPBM) {
 				mockPBM.EXPECT().
@@ -92,7 +116,7 @@ func TestBackup_Status(t *testing.T) {
 					Return(nil, pbmErrors.ErrNotFound)
 			},
 			inputCR: &api.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-backup"},
+				Name: "test-backup",
 				Status: api.PerconaServerMongoDBBackupStatus{
 					PBMname: "test-backup",
 				},
@@ -123,8 +147,8 @@ func TestBackup_Status(t *testing.T) {
 					}, nil)
 			},
 			inputCR: &api.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-backup"},
-				Spec:       api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
+				Name: "test-backup",
+				Spec: api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
 				Status: api.PerconaServerMongoDBBackupStatus{
 					PBMname: "test-backup",
 				},
@@ -162,8 +186,8 @@ func TestBackup_Status(t *testing.T) {
 					}, nil)
 			},
 			inputCR: &api.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-backup"},
-				Spec:       api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
+				Name: "test-backup",
+				Spec: api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
 				Status: api.PerconaServerMongoDBBackupStatus{
 					PBMname: "test-backup",
 				},
@@ -203,8 +227,8 @@ func TestBackup_Status(t *testing.T) {
 					}, nil)
 			},
 			inputCR: &api.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-backup"},
-				Spec:       api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
+				Name: "test-backup",
+				Spec: api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
 				Status: api.PerconaServerMongoDBBackupStatus{
 					PBMname: "test-backup",
 				},
@@ -239,8 +263,8 @@ func TestBackup_Status(t *testing.T) {
 					}, nil)
 			},
 			inputCR: &api.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-backup"},
-				Spec:       api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
+				Name: "test-backup",
+				Spec: api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
 				Status: api.PerconaServerMongoDBBackupStatus{
 					PBMname: "test-backup",
 				},
@@ -276,8 +300,8 @@ func TestBackup_Status(t *testing.T) {
 					}, nil)
 			},
 			inputCR: &api.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-backup"},
-				Spec:       api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
+				Name: "test-backup",
+				Spec: api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
 				Status: api.PerconaServerMongoDBBackupStatus{
 					PBMname: "test-backup",
 				},
@@ -318,8 +342,8 @@ func TestBackup_Status(t *testing.T) {
 					}, nil)
 			},
 			inputCR: &api.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-backup"},
-				Spec:       api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
+				Name: "test-backup",
+				Spec: api.PerconaServerMongoDBBackupSpec{Type: defs.LogicalBackup},
 				Status: api.PerconaServerMongoDBBackupStatus{
 					PBMname: "test-backup",
 				},
@@ -355,8 +379,8 @@ func TestBackup_Status(t *testing.T) {
 					}, nil)
 			},
 			inputCR: &api.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-backup"},
-				Spec:       api.PerconaServerMongoDBBackupSpec{Type: defs.IncrementalBackup},
+				Name: "test-backup",
+				Spec: api.PerconaServerMongoDBBackupSpec{Type: defs.IncrementalBackup},
 				Status: api.PerconaServerMongoDBBackupStatus{
 					PBMname: "test-backup",
 				},
@@ -408,6 +432,8 @@ func TestBackup_Status(t *testing.T) {
 			if tt.expectedStatus.CompletedAt != nil {
 				assert.NotNil(t, status.CompletedAt)
 				assert.Equal(t, tt.expectedStatus.CompletedAt.Time, status.CompletedAt.Time)
+			} else {
+				assert.Nil(t, status.CompletedAt)
 			}
 			if tt.expectedStatus.LastWriteAt != nil {
 				assert.NotNil(t, status.LastWriteAt)

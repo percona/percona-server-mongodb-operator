@@ -8,7 +8,6 @@ import (
 	"io"
 	"maps"
 	"os"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,11 +23,14 @@ import (
 	eventsv1 "k8s.io/api/events/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -56,9 +58,13 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/secret/vault"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
+	"github.com/percona/percona-server-mongodb-operator/pkg/versionservice"
 )
 
-const eventRegardingNameIndex = "regarding.name"
+const (
+	controllerName          = "psmdb-controller"
+	eventRegardingNameIndex = "regarding.name"
+)
 
 func eventRegardingNameIndexer(o client.Object) []string {
 	evt, ok := o.(*eventsv1.Event)
@@ -73,15 +79,15 @@ func eventRegardingNameIndexer(o client.Object) []string {
 
 // Add creates a new PerconaServerMongoDB Controller and adds it to the Manager. The Manager will set fields on the Controller
 // and Start it when the Manager is Started.
-func Add(mgr manager.Manager) error {
-	r, err := newReconciler(mgr)
+func Add(ctx context.Context, mgr manager.Manager) error {
+	r, err := newReconciler(ctx, mgr)
 	if err != nil {
 		return err
 	}
 
 	// the volume resize logic lists PVC events through the cached client,
 	// which requires the field to be indexed
-	err = mgr.GetFieldIndexer().IndexField(context.TODO(), &eventsv1.Event{}, eventRegardingNameIndex, eventRegardingNameIndexer)
+	err = mgr.GetFieldIndexer().IndexField(ctx, &eventsv1.Event{}, eventRegardingNameIndex, eventRegardingNameIndexer)
 	if err != nil {
 		return errors.Wrapf(err, "index events by %s", eventRegardingNameIndex)
 	}
@@ -90,20 +96,20 @@ func Add(mgr manager.Manager) error {
 }
 
 // newReconciler returns a new reconcile.Reconciler
-func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
+func newReconciler(ctx context.Context, mgr manager.Manager) (reconcile.Reconciler, error) {
 	cli, err := clientcmd.NewClient(mgr.GetConfig())
 	if err != nil {
 		return nil, errors.Wrap(err, "create clientcmd")
 	}
 
-	sv, err := version.Server(cli)
+	sv, err := version.Server(ctx, cli)
 	if err != nil {
 		return nil, errors.Wrap(err, "get server version")
 	}
 
-	mgr.GetLogger().Info("server version", "platform", sv.Platform, "version", sv.Info)
+	mgr.GetLogger().Info("server version", "platform", sv.String(), "version", sv.Info)
 
-	initImage, err := getOperatorPodImage(context.TODO())
+	initImage, err := getOperatorPodImage(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get operator pod image")
 	}
@@ -114,13 +120,15 @@ func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
 
 	return &ReconcilePerconaServerMongoDB{
 		client:                 mgr.GetClient(),
+		apiReader:              mgr.GetAPIReader(),
 		scheme:                 mgr.GetScheme(),
 		serverVersion:          sv,
-		reconcileIn:            getReconcileInterval(),
+		reconcileIn:            util.ReconcileInterval(logf.Log.WithName(controllerName), "RECONCILE_INTERVAL"),
 		crons:                  NewCronRegistry(),
 		lockers:                newLockStore(),
 		newPBM:                 backup.NewPBM,
 		restConfig:             mgr.GetConfig(),
+		recorder:               mgr.GetEventRecorder(controllerName),
 		newCertManagerCtrlFunc: tls.NewCertManagerController,
 		secretProviderHandler:  pkgSecret.NewProviderHandler(secretProviders...),
 
@@ -157,37 +165,11 @@ func getOperatorPodImage(ctx context.Context) (string, error) {
 	return pod.Spec.Containers[0].Image, nil
 }
 
-// getReconcileInterval returns the reconciliation interval from the RECONCILE_INTERVAL
-// environment variable, or the default of 5 seconds if not set or invalid.
-func getReconcileInterval() time.Duration {
-	defaultInterval := 5 * time.Second
-
-	interval := os.Getenv("RECONCILE_INTERVAL")
-	if interval == "" {
-		return defaultInterval
-	}
-
-	d, err := time.ParseDuration(interval)
-	if err != nil {
-		log := logf.Log.WithName("psmdb-controller")
-		log.Info("Invalid RECONCILE_INTERVAL value, using default (5s)", "value", interval, "error", err, "default", defaultInterval)
-		return defaultInterval
-	}
-
-	if d < defaultInterval {
-		log := logf.Log.WithName("psmdb-controller")
-		log.Info("RECONCILE_INTERVAL must be at least 5s, using 5s", "value", interval, "default", defaultInterval)
-		return defaultInterval
-	}
-
-	return d
-}
-
 // add adds a new Controller to mgr with r as the reconcile.Reconciler
 func add(mgr manager.Manager, r reconcile.Reconciler) error {
 	return builder.ControllerManagedBy(mgr).
 		For(&api.PerconaServerMongoDB{}).
-		Named("psmdb-controller").
+		Named(controllerName).
 		Complete(r)
 }
 
@@ -232,8 +214,10 @@ type ReconcilePerconaServerMongoDB struct {
 	// This client, initialized using mgr.Client() above, is a split client
 	// that reads objects from the cache and writes to the apiserver
 	client     client.Client
+	apiReader  client.Reader
 	scheme     *runtime.Scheme
 	restConfig *rest.Config
+	recorder   events.EventRecorder
 
 	crons                 CronRegistry
 	clientcmd             ClientCmd
@@ -249,6 +233,12 @@ type ReconcilePerconaServerMongoDB struct {
 	initImage string
 
 	lockers lockStore
+
+	// dnsResolver resolves hostnames when checking imported multi-cluster
+	// services. Defaults to net.DefaultResolver; overridable in tests.
+	dnsResolver     dnsResolver
+	pvcUsageBackoff wait.Backoff
+	podRestartPoll  time.Duration
 }
 
 type lockStore struct {
@@ -363,7 +353,9 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 	}
 
 	if err := r.secretProviderHandler.Update(ctx, r.client, cr); err != nil {
-		if pkgSecret.IsCriticalErr(err) {
+		// Provider resources (service account, secrets) may already be gone
+		// in a terminating namespace; that must not block the finalizers.
+		if pkgSecret.IsCriticalErr(err) && cr.DeletionTimestamp == nil {
 			return reconcile.Result{}, errors.Wrap(err, "update secret providers")
 		}
 		log.Error(err, "failed update secret providers")
@@ -373,6 +365,9 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 		rec, err := r.checkFinalizers(ctx, cr)
 		if rec || err != nil {
 			return rr, err
+		}
+		if len(cr.GetFinalizers()) == 0 {
+			return reconcile.Result{}, nil
 		}
 	}
 
@@ -399,6 +394,8 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 	if cr.Spec.Sharding.Enabled && cr.Spec.Sharding.ConfigsvrReplSet != nil {
 		repls = append([]*api.ReplsetSpec{cr.Spec.Sharding.ConfigsvrReplSet}, repls...)
 	}
+
+	clearStalePVCShrinkStates(ctx, cr, repls)
 
 	err = r.reconcileMongodConfigMaps(ctx, cr, repls)
 	if err != nil {
@@ -432,7 +429,7 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 	}
 
 	if cr.Status.MongoVersion == "" || strings.HasSuffix(cr.Status.MongoVersion, "intermediate") {
-		err := r.ensureVersion(ctx, cr, VersionServiceClient{})
+		err := r.ensureVersion(ctx, cr, versionservice.Client{})
 		if err != nil {
 			log.Info("failed to ensure version, running with default", "error", err)
 		}
@@ -463,6 +460,11 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 	err = r.reconcileBackups(ctx, cr)
 	if err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "reconcile backup tasks")
+	}
+
+	err = r.reconcileVPARecommendations(ctx, cr)
+	if err != nil {
+		return reconcile.Result{}, errors.Wrap(err, "reconcile VPA recommendations")
 	}
 
 	clusterStatus, err = r.reconcileReplsets(ctx, cr, repls)
@@ -497,17 +499,17 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 		return reconcile.Result{}, errors.Wrap(err, "export services")
 	}
 
-	err = r.scheduleEnsureVersion(ctx, cr, VersionServiceClient{})
+	err = r.scheduleEnsureVersion(ctx, cr, versionservice.Client{})
 	if err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "schedule ensure version job")
 	}
 
-	err = r.scheduleTelemetryRequests(ctx, cr, VersionServiceClient{})
+	err = r.scheduleTelemetryRequests(ctx, cr, versionservice.Client{})
 	if err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "schedule telemetry job")
 	}
 
-	err = r.reconcilePBM(ctx, cr)
+	err = r.reconcilePBM(ctx, cr, clusterStatus)
 	if err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "reconcile PBM")
 	}
@@ -635,6 +637,8 @@ func (r *ReconcilePerconaServerMongoDB) reconcileReplsets(ctx context.Context, c
 	return clusterStatus, stderrors.Join(errs...)
 }
 
+var errShardingConditionNotInCache = errors.New("sharding condition is not in the cache yet")
+
 func (r *ReconcilePerconaServerMongoDB) handleShardingToggle(ctx context.Context, cr *api.PerconaServerMongoDB) error {
 	if cr.Spec.Pause || !cr.Spec.Backup.Enabled {
 		return nil
@@ -701,7 +705,24 @@ func (r *ReconcilePerconaServerMongoDB) handleShardingToggle(ctx context.Context
 	condition.Status = getShardingStatus(cr)
 	condition.LastTransitionTime = metav1.NewTime(time.Now())
 
-	return nil
+	if err := r.writeStatus(ctx, cr); err != nil {
+		return errors.Wrap(err, "write status")
+	}
+
+	// Pods must not be created before the cache has the new condition.
+	// Otherwise the next reconcile sees the old one and pauses the cluster again.
+	return retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return errors.Is(err, errShardingConditionNotInCache)
+	}, func() error {
+		c := &api.PerconaServerMongoDB{}
+		if err := r.client.Get(ctx, client.ObjectKeyFromObject(cr), c); err != nil {
+			return errors.Wrap(err, "get cluster")
+		}
+		if cond := c.Status.FindCondition(api.AppStateSharding); cond == nil || cond.Status != condition.Status {
+			return errShardingConditionNotInCache
+		}
+		return nil
+	})
 }
 
 func (r *ReconcilePerconaServerMongoDB) reconcilePause(ctx context.Context, cr *api.PerconaServerMongoDB) error {
@@ -734,7 +755,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePause(ctx context.Context, cr *
 	}
 
 	if err := r.deletePSMDBPods(ctx, cr); err != nil {
-		if err == errWaitingTermination {
+		if errors.Is(err, errWaitingTermination) {
 			return nil
 		}
 		return errors.Wrap(err, "delete psmdb pods")
@@ -996,8 +1017,7 @@ func (r *ReconcilePerconaServerMongoDB) checkIfUserDataExistInRS(ctx context.Con
 
 	list, err := mc.ListDBs(ctx)
 	if err != nil {
-		log.Error(err, "failed to list databases", "rs", rsName)
-		return errors.Wrapf(err, "failed to list databases for rs %s", rsName)
+		return errors.Wrapf(err, "list databases for rs %s", rsName)
 	}
 
 	for _, db := range list.DBs {
@@ -1037,14 +1057,10 @@ func (r *ReconcilePerconaServerMongoDB) ensureSecurityKeys(ctx context.Context, 
 
 func (r *ReconcilePerconaServerMongoDB) ensureSecurityKey(ctx context.Context, cr *api.PerconaServerMongoDB, secretName, keyName string, keyLen int, setOwner bool) (created bool, err error) {
 	key := &corev1.Secret{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "v1",
-			Kind:       "Secret",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      secretName,
-			Namespace: cr.Namespace,
-		},
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Name:       secretName,
+		Namespace:  cr.Namespace,
 	}
 
 	err = r.client.Get(ctx, types.NamespacedName{Name: key.Name, Namespace: key.Namespace}, key)
@@ -1096,7 +1112,12 @@ func (r *ReconcilePerconaServerMongoDB) deleteOrphanPVCs(ctx context.Context, cr
 				memberPodsMap[pod.Name] = true
 			}
 			for _, pvc := range memberPVCs.Items {
-				if after, ok := strings.CutPrefix(pvc.Name, psmdbconfig.MongodDataVolClaimName+"-"); ok {
+				for _, claimName := range []string{psmdbconfig.MongodDataVolClaimName, psmdbconfig.MongodLogVolClaimName, psmdbconfig.MongodJournalVolClaimName} {
+					after, ok := strings.CutPrefix(pvc.Name, claimName+"-")
+					if !ok {
+						continue
+					}
+
 					podName := after
 					if _, ok := memberPodsMap[podName]; !ok {
 						// remove the orphan pvc
@@ -1106,6 +1127,7 @@ func (r *ReconcilePerconaServerMongoDB) deleteOrphanPVCs(ctx context.Context, cr
 							return errors.Wrapf(err, "failed to delete PVC %s", pvc.Name)
 						}
 					}
+					break
 				}
 			}
 		}
@@ -1134,10 +1156,8 @@ func (r *ReconcilePerconaServerMongoDB) deleteCfgIfNeeded(ctx context.Context, c
 	}
 
 	svc := corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      cr.Name + "-" + api.ConfigReplSetName,
-			Namespace: cr.Namespace,
-		},
+		Name:      cr.Name + "-" + api.ConfigReplSetName,
+		Namespace: cr.Namespace,
 	}
 	if err := k8sutils.DeleteIfExists(ctx, r.client, &svc); err != nil {
 		return errors.Wrapf(err, "failed to delete config service: %s", svc.Name)
@@ -1170,7 +1190,7 @@ func (r *ReconcilePerconaServerMongoDB) upgradeFCVIfNeeded(ctx context.Context, 
 		return errors.Wrap(err, "failed to get FCV")
 	}
 
-	if !canUpgradeVersion(fcv, MajorMinor(fcvsv)) {
+	if !versionservice.CanUpgradeVersion(fcv, versionservice.MajorMinor(fcvsv)) {
 		return nil
 	}
 
@@ -1223,11 +1243,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongodConfigMaps(ctx context.Co
 			return nil
 		}
 		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: cr.Namespace,
-				Labels:    naming.RSLabels(cr, rs),
-			},
+			Name:      name,
+			Namespace: cr.Namespace,
+			Labels:    naming.RSLabels(cr, rs),
 			Data: map[string]string{
 				"mongod.conf": string(configuration),
 			},
@@ -1247,11 +1265,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongodConfigMaps(ctx context.Co
 			return nil
 		}
 		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: cr.Namespace,
-				Labels:    naming.RSLabels(cr, rs),
-			},
+			Name:      name,
+			Namespace: cr.Namespace,
+			Labels:    naming.RSLabels(cr, rs),
 			Data: map[string]string{
 				"hook.sh": hookscript.Script,
 			},
@@ -1310,11 +1326,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongosConfigMaps(ctx context.Co
 			return nil
 		}
 		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: cr.Namespace,
-				Labels:    naming.MongosLabels(cr),
-			},
+			Name:      name,
+			Namespace: cr.Namespace,
+			Labels:    naming.MongosLabels(cr),
 			Data: map[string]string{
 				"mongos.conf": configuration,
 			},
@@ -1335,11 +1349,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongosConfigMaps(ctx context.Co
 			return nil
 		}
 		cm := &corev1.ConfigMap{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: cr.Namespace,
-				Labels:    naming.MongosLabels(cr),
-			},
+			Name:      name,
+			Namespace: cr.Namespace,
+			Labels:    naming.MongosLabels(cr),
 			Data: map[string]string{
 				"hook.sh": cr.Spec.Sharding.Mongos.HookScript.Script,
 			},
@@ -1377,15 +1389,11 @@ func (r *ReconcilePerconaServerMongoDB) reconcileLogCollectorConfigMaps(ctx cont
 	}
 
 	cm := &corev1.ConfigMap{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "v1",
-			Kind:       "ConfigMap",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      logcollector.ConfigMapName(cr.Name),
-			Namespace: cr.Namespace,
-			Labels:    naming.ClusterLabels(cr),
-		},
+		APIVersion: "v1",
+		Kind:       "ConfigMap",
+		Name:       logcollector.ConfigMapName(cr.Name),
+		Namespace:  cr.Namespace,
+		Labels:     naming.ClusterLabels(cr),
 		Data: map[string]string{
 			logcollector.FluentBitCustomConfigurationFile: cr.Spec.LogCollector.Configuration,
 		},
@@ -1415,11 +1423,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcileLogRotateConfigMaps(ctx context
 	}
 
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      logrotate.ConfigMapName(cr.Name),
-			Namespace: cr.GetNamespace(),
-			Labels:    naming.ClusterLabels(cr),
-		},
+		Name:      logrotate.ConfigMapName(cr.Name),
+		Namespace: cr.GetNamespace(),
+		Labels:    naming.ClusterLabels(cr),
 		Data: map[string]string{
 			logrotate.MongodbConfig: cr.Spec.LogCollector.LogRotate.Configuration,
 		},
@@ -1452,7 +1458,7 @@ func deleteConfigMapIfExists(ctx context.Context, cl client.Client, cr *api.Perc
 		return nil
 	}
 
-	return cl.Delete(ctx, configMap)
+	return client.IgnoreNotFound(cl.Delete(ctx, configMap))
 }
 
 func (r *ReconcilePerconaServerMongoDB) createOrUpdateConfigMap(ctx context.Context, cr *api.PerconaServerMongoDB, configMap *corev1.ConfigMap) error {
@@ -1509,25 +1515,20 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongos(ctx context.Context, cr 
 	return nil
 }
 
-func (r *ReconcilePerconaServerMongoDB) resizeMongosPVCs(ctx context.Context, cr *api.PerconaServerMongoDB) error {
-	if !cr.Spec.Sharding.Enabled {
-		return nil
-	}
+// mongosLogStorageResizable reports whether mongos log volumes are resized and shrunk.
+func mongosLogStorageResizable(cr *api.PerconaServerMongoDB) bool {
+	return cr.Spec.Sharding.Enabled && cr.CompareVersion("1.24.0") >= 0 && cr.Spec.Sharding.Mongos.LogStorage() != nil
+}
 
-	pvcSpec := cr.Spec.Sharding.Mongos.LogStorage()
-	if pvcSpec == nil {
+func (r *ReconcilePerconaServerMongoDB) resizeMongosPVCs(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	if !mongosLogStorageResizable(cr) {
 		return nil
 	}
+	pvcSpec := cr.Spec.Sharding.Mongos.LogStorage()
 
 	if rstRunning, err := r.isRestoreRunning(ctx, cr); err != nil {
 		return errors.Wrap(err, "failed to check running restores")
 	} else if rstRunning {
-		return nil
-	}
-
-	if uptodate, err := r.isAllSfsUpToDate(ctx, cr); err != nil {
-		return errors.Wrap(err, "failed to check if all sfs are up to date")
-	} else if !uptodate {
 		return nil
 	}
 
@@ -1538,11 +1539,31 @@ func (r *ReconcilePerconaServerMongoDB) resizeMongosPVCs(ctx context.Context, cr
 	} else if err != nil {
 		return errors.Wrapf(err, "get statefulset %s", msSts.Name)
 	}
-	if msSts.Status.UpdatedReplicas < msSts.Status.Replicas {
-		return nil
+
+	// When a PVC shrink is in progress the STS was deleted (cascade=orphan) and
+	// recreated with a new revision. Orphaned pods keep the old revision, so
+	// UpdatedReplicas stays at 0 until the shrink state machine deletes each pod.
+	// Skip the staleness gates so the state machine can advance.
+	if _, shrinking := cr.GetPVCShrinkState(msSts.Name); !shrinking {
+		if uptodate, err := r.isAllSfsUpToDate(ctx, cr); err != nil {
+			return errors.Wrap(err, "failed to check if all sfs are up to date")
+		} else if !uptodate {
+			return nil
+		}
+		if msSts.Status.UpdatedReplicas < msSts.Status.Replicas {
+			return nil
+		}
 	}
 
-	if err := r.resizeVolumesIfNeeded(ctx, cr, msSts, naming.MongosLabels(cr), psmdbconfig.MongosLogVolClaimName, *pvcSpec); err != nil {
+	ls := naming.MongosLabels(cr)
+
+	// autoscaling grows the request in the spec, which the resize below applies
+	pvcSpec, err = r.reconcileStorageAutoscaling(ctx, cr, msSts, psmdbconfig.MongosLogVolClaimName, pvcSpec, ls)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "failed to reconcile storage autoscaling", "statefulset", msSts.Name)
+	}
+
+	if _, err := r.resizeVolumesIfNeeded(ctx, cr, msSts, ls, psmdbconfig.MongosLogVolClaimName, *pvcSpec); err != nil {
 		return errors.Wrap(err, "resize mongos volumes")
 	}
 	return nil
@@ -1588,22 +1609,22 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongosStatefulset(ctx context.C
 	if err != nil && !k8serrors.IsNotFound(err) {
 		return errors.Wrapf(err, "get statefulset %s", sts.Name)
 	}
-	if err == nil && cr.CompareVersion("1.24.0") >= 0 {
+	if err == nil && cr.CompareVersion("1.23.1") >= 0 {
 		currentVCT = sts.Spec.VolumeClaimTemplates
-		hasLogVCT := slices.ContainsFunc(sts.Spec.VolumeClaimTemplates, func(vct corev1.PersistentVolumeClaim) bool {
-			return vct.Name == psmdbconfig.MongosLogVolClaimName
+		recreated, err := r.recreateStsForClaims(ctx, cr, sts, map[string]bool{
+			psmdbconfig.MongosLogVolClaimName: cr.Spec.Sharding.Mongos.LogStorage() != nil,
 		})
-		wantLogVCT := cr.Spec.Sharding.Mongos.LogStorage() != nil
-		if hasLogVCT != wantLogVCT {
-			log.Info("Recreating mongos statefulset to change log storage")
-			if err := r.client.Delete(ctx, sts, client.PropagationPolicy(metav1.DeletePropagationOrphan)); client.IgnoreNotFound(err) != nil {
-				return errors.Wrapf(err, "delete statefulset/%s", sts.Name)
-			}
-			return nil
+		if err != nil || recreated {
+			return err
 		}
 
 		if _, ok := sts.Annotations[api.AnnotationPVCResizeInProgress]; ok {
 			log.V(1).Info("PVC resize in progress, skipping reconciliation of statefulset", "name", sts.Name)
+			return nil
+		}
+
+		if _, ok := cr.GetPVCShrinkState(sts.Name); ok {
+			log.V(1).Info("PVC shrink in progress, skipping reconciliation of mongos statefulset", "name", sts.Name)
 			return nil
 		}
 	}
@@ -1643,7 +1664,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongosStatefulset(ctx context.C
 		return errors.Wrap(err, "check if mongos custom configuration exists")
 	}
 
-	if cr.CompareVersion("1.24.0") >= 0 {
+	if cr.CompareVersion("1.23.1") >= 0 {
 		if cr.IsLogCollectorEnabled() {
 			configs.LogCollectionConf, err = r.getCustomConfig(ctx, cr.Namespace, logcollector.ConfigMapName(cr.Name))
 			if err != nil {
@@ -1689,6 +1710,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongosStatefulset(ctx context.C
 	}
 	pmmC := pmm.Container(ctx, cr, secret, cfgRs.GetPort(), cr.Spec.PMM.MongosParams)
 	if pmmC != nil {
+		templateSpec.Spec.Volumes = psmdb.AddPMMTmpVolume(cr, pmmC, templateSpec.Spec.Volumes)
 		templateSpec.Spec.Containers = append(
 			templateSpec.Spec.Containers,
 			*pmmC,
@@ -1705,6 +1727,14 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongosStatefulset(ctx context.C
 	if len(currentVCT) > 0 {
 		// Pin the volumeClaimTemplates, they should never change here.
 		sts.Spec.VolumeClaimTemplates = currentVCT
+	}
+	// The statefulset was deleted for the shrink, recreate it with the shrink target.
+	if state, ok := cr.GetPVCShrinkState(sts.Name); ok {
+		target, err := resource.ParseQuantity(state.TargetSize)
+		if err != nil {
+			return errors.Wrapf(err, "parse shrink target size of %s", sts.Name)
+		}
+		pinShrinkTarget(sts, psmdbconfig.MongosLogVolClaimName, target)
 	}
 
 	err = r.createOrUpdate(ctx, sts)
@@ -1786,6 +1816,9 @@ func (r *ReconcilePerconaServerMongoDB) currentSSLAnnotation(ctx context.Context
 		if v, ok := sts.Spec.Template.Annotations[naming.AnnotationSSLInternalHash]; ok {
 			annotation[naming.AnnotationSSLInternalHash] = v
 		}
+		if v, ok := sts.Spec.Template.Annotations[naming.AnnotationPBMTLSHash]; ok {
+			annotation[naming.AnnotationPBMTLSHash] = v
+		}
 	}
 
 	return annotation, nil
@@ -1796,14 +1829,6 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 
 	annotation[naming.AnnotationSSLHash] = ""
 	annotation[naming.AnnotationSSLInternalHash] = ""
-
-	getHash := func(secret *corev1.Secret) string {
-		if secret == nil {
-			return ""
-		}
-		secretString := fmt.Sprintln(secret.Data)
-		return fmt.Sprintf("%x", md5.Sum([]byte(secretString)))
-	}
 
 	getSecret := func(name string) (*corev1.Secret, error) {
 		secretObj := corev1.Secret{}
@@ -1843,7 +1868,28 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 		}
 		return nil, errors.Wrapf(err, "get secret/%s", api.SSLSecretName(cr))
 	}
-	annotation[naming.AnnotationSSLHash] = getHash(sslSecret)
+	annotation[naming.AnnotationSSLHash] = secretHash(sslSecret)
+	if cr.CompareVersion("1.24.0") >= 0 && cr.TLSEnabled() && cr.Spec.Backup.Enabled {
+		name := tls.CertificatePBMClient(cr).SecretName()
+		secret, err := getSecret(name)
+		if k8serrors.IsNotFound(err) {
+			if isUserProvidedOnly {
+				logf.FromContext(ctx).Error(nil, "TLS secret not found, skipping annotation update since certManagementPolicy is userProvidedOnly", "secret", name)
+				cr.Status.AddCondition(api.ClusterCondition{
+					Status:  api.ConditionFalse,
+					Type:    api.ConditionTypeTLSSecretsReady,
+					Reason:  "TLSSecretNotFound",
+					Message: fmt.Sprintf("TLS secret %s is missing, certManagementPolicy is userProvidedOnly", name),
+				})
+				return r.currentSSLAnnotation(ctx, cr)
+			}
+			return nil, errTLSNotReady
+		}
+		if err != nil {
+			return nil, errors.Wrapf(err, "get secret/%s", name)
+		}
+		annotation[naming.AnnotationPBMTLSHash] = secretHash(secret)
+	}
 
 	sslInternalSecret, err := getSecret(api.SSLInternalSecretName(cr))
 	if err != nil {
@@ -1869,7 +1915,7 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 		}
 		return nil, errors.Wrapf(err, "get secret/%s", api.SSLInternalSecretName(cr))
 	}
-	annotation[naming.AnnotationSSLInternalHash] = getHash(sslInternalSecret)
+	annotation[naming.AnnotationSSLInternalHash] = secretHash(sslInternalSecret)
 
 	cr.Status.AddCondition(api.ClusterCondition{
 		Status: api.ConditionTrue,
@@ -1877,6 +1923,14 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 	})
 
 	return annotation, nil
+}
+
+func secretHash(secret *corev1.Secret) string {
+	if secret == nil {
+		return ""
+	}
+	secretString := fmt.Sprintln(secret.Data)
+	return fmt.Sprintf("%x", md5.Sum([]byte(secretString)))
 }
 
 func (r *ReconcilePerconaServerMongoDB) reconcilePDB(ctx context.Context, cr *api.PerconaServerMongoDB, spec *api.PodDisruptionBudgetSpec, labels map[string]string, namespace string, owner client.Object) error {

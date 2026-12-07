@@ -31,7 +31,16 @@ if [[ $originalArgOne == mongo* ]]; then
 	fi
 fi
 
-MONGODB_VERSION=$(mongod --version | head -1 | awk '{print $3}' | awk -F'.' '{print $1"."$2}')
+# Read the version separately. With set -e and pipefail, a failing
+# `mongod --version` would otherwise end the script here without output,
+# hiding why mongod cannot start.
+mongod_version_output=$(mongod --version) || {
+	rc=$?
+	echo "mongod --version failed with exit code $rc:" >&2
+	echo "$mongod_version_output" >&2
+	exit "$rc"
+}
+MONGODB_VERSION=$(echo "$mongod_version_output" | head -1 | awk '{print $3}' | awk -F'.' '{print $1"."$2}')
 
 mongo_shell="env HOME=${TMPDIR:-/tmp} mongosh"
 if [ "$MONGODB_VERSION" == 'v4.4' ] || [ "$MONGODB_VERSION" == 'v5.0' ]; then
@@ -527,6 +536,15 @@ rm -f "$jsonConfigFile" "$tempConfigFile"
 
 # shellcheck disable=SC1091
 test -e /opt/percona/hookscript/hook.sh && source /opt/percona/hookscript/hook.sh
+
+# Set instead of --wiredTigerCacheSizeGB when VPA in-place resize is enabled, so
+# the cache follows the container's current memory limit. Same formula as
+# getWiredTigerCacheSizeGB in pkg/psmdb/container.go.
+if [ -n "${MONGOD_MEMORY_LIMIT:-}" ] && [ -n "${WT_CACHE_SIZE_RATIO:-}" ]; then
+	wtCacheSizeGB=$(awk -v limit="$MONGOD_MEMORY_LIMIT" -v ratio="$WT_CACHE_SIZE_RATIO" \
+		'BEGIN { gb = 1073741824; size = int(ratio * (limit - gb)) / gb; if (size < 0.25) size = 0.25; printf "%.2f", size }')
+	set -- "$@" --wiredTigerCacheSizeGB="$wtCacheSizeGB"
+fi
 
 set -o xtrace
 exec "$@"

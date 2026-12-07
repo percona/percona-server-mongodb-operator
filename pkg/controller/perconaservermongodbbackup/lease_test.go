@@ -8,11 +8,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	coordv1 "k8s.io/api/coordination/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
@@ -27,15 +30,15 @@ func backupScheme(t *testing.T) *runtime.Scheme {
 }
 
 func TestCheckClusterSyncLease(t *testing.T) {
+	t.Parallel()
+
 	const (
 		ns          = "ns"
 		clusterName = "tgt"
 	)
 	activeLease := &coordv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.ClusterSyncLeaseName(clusterName),
-			Namespace: ns,
-		},
+		Name:      naming.ClusterSyncLeaseName(clusterName),
+		Namespace: ns,
 		Spec: coordv1.LeaseSpec{
 			AcquireTime:    &metav1.MicroTime{Time: time.Now()},
 			HolderIdentity: new("sync-uid"),
@@ -43,10 +46,11 @@ func TestCheckClusterSyncLease(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		state       psmdbv1.BackupState
-		seedLease   bool
-		wantBlocked bool
-		wantEvent   bool
+		state         psmdbv1.BackupState
+		waitingReason psmdbv1.BackupWaitingReason
+		seedLease     bool
+		wantBlocked   bool
+		wantEvent     bool
 	}{
 		"New + clustersync lease active: blocked, event emitted": {
 			state:       psmdbv1.BackupStateNew,
@@ -54,11 +58,18 @@ func TestCheckClusterSyncLease(t *testing.T) {
 			wantBlocked: true,
 			wantEvent:   true,
 		},
-		"Waiting + clustersync lease active: blocked, event emitted": {
-			state:       psmdbv1.BackupStateWaiting,
-			seedLease:   true,
-			wantBlocked: true,
-			wantEvent:   true,
+		"Waiting + clustersync lease active: blocked, no repeated event": {
+			state:         psmdbv1.BackupStateWaiting,
+			waitingReason: psmdbv1.BackupWaitingReasonClusterSync,
+			seedLease:     true,
+			wantBlocked:   true,
+		},
+		"Waiting for another reason + clustersync lease active: blocked, event emitted": {
+			state:         psmdbv1.BackupStateWaiting,
+			waitingReason: psmdbv1.BackupWaitingReasonConcurrentJob,
+			seedLease:     true,
+			wantBlocked:   true,
+			wantEvent:     true,
 		},
 		"Running + clustersync lease active: NOT blocked (in-flight backups keep going)": {
 			state:       psmdbv1.BackupStateRunning,
@@ -83,11 +94,11 @@ func TestCheckClusterSyncLease(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr := &psmdbv1.PerconaServerMongoDBBackup{
-				ObjectMeta: metav1.ObjectMeta{Name: "bcp", Namespace: ns},
-				Status:     psmdbv1.PerconaServerMongoDBBackupStatus{State: tc.state},
+				Name: "bcp", Namespace: ns,
+				Status: psmdbv1.PerconaServerMongoDBBackupStatus{State: tc.state, WaitingReason: tc.waitingReason},
 			}
 			cluster := &psmdbv1.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: ns},
+				Name: clusterName, Namespace: ns,
 			}
 
 			objs := []runtime.Object{}
@@ -122,21 +133,21 @@ func TestCheckClusterSyncLease(t *testing.T) {
 }
 
 func TestTryAcquireLease(t *testing.T) {
+	t.Parallel()
+
 	const (
 		ns          = "ns"
 		clusterName = "tgt"
 	)
 
 	cluster := &psmdbv1.PerconaServerMongoDB{
-		ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: ns},
+		Name: clusterName, Namespace: ns,
 	}
 	newBackup := &psmdbv1.PerconaServerMongoDBBackup{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "backup-new",
-			Namespace: ns,
-			UID:       types.UID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
-		},
-		Spec: psmdbv1.PerconaServerMongoDBBackupSpec{ClusterName: clusterName},
+		Name:      "backup-new",
+		Namespace: ns,
+		UID:       types.UID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+		Spec:      psmdbv1.PerconaServerMongoDBBackupSpec{ClusterName: clusterName},
 	}
 
 	tests := map[string]struct {
@@ -160,6 +171,17 @@ func TestTryAcquireLease(t *testing.T) {
 			wantAcquired: true,
 			wantHolder:   naming.BackupHolderId(newBackup),
 		},
+		"lease held by canceling backup: waits": {
+			holderBackup: backupWithState("backup-old", ns, "old-uid", clusterName, psmdbv1.BackupStateCanceling),
+			seedLease:    true,
+			wantAcquired: false,
+		},
+		"lease held by canceled backup: takes stale lease": {
+			holderBackup: backupWithState("backup-old", ns, "old-uid", clusterName, psmdbv1.BackupStateCanceled),
+			seedLease:    true,
+			wantAcquired: true,
+			wantHolder:   naming.BackupHolderId(newBackup),
+		},
 		"lease held by missing backup: takes stale lease": {
 			seedLease:    true,
 			wantAcquired: true,
@@ -177,10 +199,8 @@ func TestTryAcquireLease(t *testing.T) {
 			}
 			if tc.seedLease {
 				objs = append(objs, &coordv1.Lease{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      naming.BackupLeaseName(clusterName),
-						Namespace: ns,
-					},
+					Name:      naming.BackupLeaseName(clusterName),
+					Namespace: ns,
 					Spec: coordv1.LeaseSpec{
 						AcquireTime:    &metav1.MicroTime{Time: time.Now()},
 						HolderIdentity: new(holder),
@@ -210,14 +230,59 @@ func TestTryAcquireLease(t *testing.T) {
 	}
 }
 
+// A backup that already holds the lease and sent its backup command must not
+// lose the lease because the cache hasn't seen the lease yet. Otherwise the
+// reconcile moves it back to waiting and sends a second backup command to PBM.
+func TestTryAcquireLeaseStaleCache(t *testing.T) {
+	const (
+		ns          = "ns"
+		clusterName = "tgt"
+	)
+
+	cluster := &psmdbv1.PerconaServerMongoDB{
+		Name: clusterName, Namespace: ns,
+	}
+	cr := &psmdbv1.PerconaServerMongoDBBackup{
+		Name:      "backup-new",
+		Namespace: ns,
+		UID:       types.UID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"),
+		Spec:      psmdbv1.PerconaServerMongoDBBackupSpec{ClusterName: clusterName},
+		Status:    psmdbv1.PerconaServerMongoDBBackupStatus{State: psmdbv1.BackupStateRequested},
+	}
+	lease := &coordv1.Lease{
+		Name:      naming.BackupLeaseName(clusterName),
+		Namespace: ns,
+		Spec: coordv1.LeaseSpec{
+			AcquireTime:    &metav1.MicroTime{Time: time.Now()},
+			HolderIdentity: new(naming.BackupHolderId(cr)),
+		},
+	}
+
+	cl := fake.NewClientBuilder().
+		WithScheme(backupScheme(t)).
+		WithRuntimeObjects(cr.DeepCopy(), lease).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*coordv1.Lease); ok {
+					return k8serrors.NewNotFound(coordv1.Resource("leases"), key.Name)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	r := &ReconcilePerconaServerMongoDBBackup{client: cl}
+
+	acquired, err := r.tryAcquireLease(t.Context(), cr, cluster)
+	require.NoError(t, err)
+	assert.True(t, acquired, "backup holding the lease must not be moved back to waiting")
+}
+
 func backupWithState(name, namespace, uid, clusterName string, state psmdbv1.BackupState) *psmdbv1.PerconaServerMongoDBBackup {
 	return &psmdbv1.PerconaServerMongoDBBackup{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			UID:       types.UID(uid),
-		},
-		Spec:   psmdbv1.PerconaServerMongoDBBackupSpec{ClusterName: clusterName},
-		Status: psmdbv1.PerconaServerMongoDBBackupStatus{State: state},
+		Name:      name,
+		Namespace: namespace,
+		UID:       types.UID(uid),
+		Spec:      psmdbv1.PerconaServerMongoDBBackupSpec{ClusterName: clusterName},
+		Status:    psmdbv1.PerconaServerMongoDBBackupStatus{State: state},
 	}
 }

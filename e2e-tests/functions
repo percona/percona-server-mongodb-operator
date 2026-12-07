@@ -2,13 +2,33 @@
 
 source "$(dirname "${BASH_SOURCE[0]}")/vars"
 
+# keep in sync with TRANSIENT_ERRORS in lib/kubectl.py
+KUBECTL_TRANSIENT_ERRORS='ENHANCE_YOUR_CALM|ResourceExhausted|TooManyRequests|TLS handshake timeout|etcdserver: request timed out|the server is currently unable to handle the request|Unable to connect to the server|connection reset by peer'
+
 kubectl_bin() {
 	local LAST_OUT="$(mktemp)"
 	local LAST_ERR="$(mktemp)"
 	local exit_status=0
 	local timeout=4
+	local i
 	local args=("$@")
 	local transformed_files=()
+	local stdin_manifest
+
+	# stdin can be read only once, save it to a file so retries can send it again
+	for i in "${!args[@]}"; do
+		if [[ ${args[$i]} == "-" && $i -gt 0 && ${args[$((i - 1))]} =~ ^(-f|--filename)$ ]]; then
+			stdin_manifest="$(mktemp)"
+			cat >"${stdin_manifest}"
+			transformed_files+=("${stdin_manifest}")
+			args[$i]="${stdin_manifest}"
+		elif [[ ${args[$i]} =~ ^(-f|--filename)=-$ ]]; then
+			stdin_manifest="$(mktemp)"
+			cat >"${stdin_manifest}"
+			transformed_files+=("${stdin_manifest}")
+			args[$i]="${args[$i]%%=*}=${stdin_manifest}"
+		fi
+	done
 
 	if arch_scheduling_enabled && [[ ${args[0]} == "run" ]]; then
 		local has_overrides=0
@@ -85,18 +105,29 @@ kubectl_bin() {
 		args=("${apply_args[@]}")
 	fi
 
-	for i in $(seq 0 2); do
+	local attempt
+	local delay
+	for attempt in $(seq 0 9); do
 		set +e
 		kubectl "${args[@]}" 1>"$LAST_OUT" 2>"$LAST_ERR"
 		exit_status=$?
 		set -e
-		if [ ${exit_status} != 0 -a -n "${DEBUG_TESTS}" ]; then
-			cat "$LAST_OUT"
-			cat "$LAST_ERR" >&2
-			sleep "$((timeout * i))"
+		if [[ ${exit_status} == 0 || ${attempt} == 9 ]] || grep -q 'Error from server (NotFound)' "$LAST_ERR"; then
+			break
+		fi
+
+		# API server overload can last for minutes, keep retrying it longer than other errors
+		if grep -qE "${KUBECTL_TRANSIENT_ERRORS}" "$LAST_ERR"; then
+			delay=$((5 * (attempt + 1) > 30 ? 30 : 5 * (attempt + 1)))
+		elif [[ -n ${DEBUG_TESTS} && ${attempt} -lt 2 ]]; then
+			delay=$((timeout * attempt))
 		else
 			break
 		fi
+
+		# output of a failed attempt must not end up in the caller's captured stdout
+		cat "$LAST_OUT" "$LAST_ERR" >&2
+		sleep "${delay}"
 	done
 
 	cat "$LAST_OUT"
@@ -211,20 +242,6 @@ add_arch_to_psmdb() {
 	' "$@"
 }
 
-add_arch_to_clustersync() {
-	if ! arch_scheduling_enabled; then
-		cat "$@"
-		return
-	fi
-
-	ARCH="${ARCH}" yq eval '
-		(select(.kind == "PerconaServerMongoDBClusterSync")) |= (
-			.spec.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
-			.spec.tolerations = ((.spec.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
-		)
-	' "$@"
-}
-
 arch_run_overrides() {
 	printf '{"spec":{"nodeSelector":{"kubernetes.io/arch":"%s"},"tolerations":[{"key":"kubernetes.io/arch","operator":"Equal","value":"%s","effect":"NoSchedule"}]}}' "${ARCH}" "${ARCH}"
 }
@@ -278,11 +295,11 @@ apply_s3_storage_secrets() {
 	desc 'create secrets for cloud storages'
 	if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
 		kubectl_bin apply \
-			-f $conf_dir/minio-secret.yml \
+			-f $conf_dir/s3-secret.yml \
 			-f $conf_dir/cloud-secret.yml
 	else
 		kubectl_bin apply \
-			-f $conf_dir/minio-secret.yml
+			-f $conf_dir/s3-secret.yml
 	fi
 }
 
@@ -331,6 +348,15 @@ create_namespace() {
 		kubectl_bin create namespace "$namespace"
 		set_kube_ctx ${namespace}
 	fi
+	label_test_namespace "$namespace"
+}
+
+# E2E_NAMESPACE_OWNER is set by the CI runner when tests share a cluster. The label lets the
+# runner delete every namespace the test created, whatever its name.
+label_test_namespace() {
+	if [[ -n ${E2E_NAMESPACE_OWNER} ]]; then
+		kubectl_bin label namespace "$1" "e2e.percona.com/owner=${E2E_NAMESPACE_OWNER}" --overwrite >/dev/null
+	fi
 }
 
 get_operator_pod() {
@@ -370,6 +396,9 @@ wait_pod() {
 		sleep 1
 		echo -n .
 		let retry+=1
+		if [ $((retry % 10)) -eq 0 ]; then
+			recreate_failed_certificates
+		fi
 		if [ $retry -ge 360 ]; then
 			kubectl_bin describe pod/$pod
 			kubectl_bin logs $pod
@@ -385,6 +414,25 @@ wait_pod() {
 	done
 	echo ".OK"
 	set_debug
+}
+
+# cert-manager can generate two private keys for one Certificate ("CSR not signed by referenced
+# private key") and then back off for up to an hour. Delete such Certificates so the operator
+# recreates them. Tests of certificate issuance set CERT_RACE_WORKAROUND=0 so an operator bug fails
+# them. Keep in sync with recreate_failed_certificates in e2e-tests/lib/kubectl.py.
+recreate_failed_certificates() {
+	local cert
+	if [[ ${CERT_RACE_WORKAROUND:-1} == "0" ]]; then
+		return
+	fi
+	for cert in $(kubectl get certificate -o json 2>/dev/null \
+		| jq -r '.items[]
+			| select(any(.metadata.ownerReferences[]?; .kind == "PerconaServerMongoDB" and (.apiVersion // "" | startswith("psmdb.percona.com/"))))
+			| select(any(.status.conditions[]?; .type == "Issuing" and ((.message // "") | contains("CSR not signed by referenced private key"))))
+			| .metadata.name'); do
+		echo "Certificate ${cert} failed to issue, recreating it"
+		kubectl_bin delete certificate "${cert}" --ignore-not-found
+	done
 }
 
 wait_cron() {
@@ -467,13 +515,23 @@ wait_backup() {
 
 wait_for_pbm_operations() {
 	local cluster=$1
+	local max_retries=${2:-540}
 
 	set +o xtrace
 	echo -n "waiting for PBM operation to finish"
-	retry=0
-	until [[ $(kubectl_bin exec ${cluster}-rs0-0 -c backup-agent -- pbm status -o json -s running | jq -r .running.opID) == null ]]; do
-		if [ $retry -ge 540 ]; then
-			echo max retry count $retry reached. something went wrong with PBM operations
+	local retry=0
+	local pbm_out
+	while true; do
+		if pbm_out=$(kubectl_bin exec "${cluster}-rs0-0" -c backup-agent -- pbm status -o json -s running 2>/dev/null); then
+			if [[ $(echo "$pbm_out" | jq -r '.running.opID' 2>/dev/null) == "null" ]]; then
+				break
+			fi
+		fi
+
+		retry=$((retry + 1))
+		if [[ $retry -ge $max_retries ]]; then
+			echo
+			echo "max retry count $retry reached. something went wrong with PBM operations"
 			exit 1
 		fi
 		echo -n .
@@ -648,12 +706,32 @@ wait_restore() {
 	fi
 }
 
+# SHARED_CLUSTER=1 means other tests run on the same cluster at the same time. A cluster-wide
+# operator then gets a ClusterRole and ClusterRoleBinding named after OPERATOR_NS and watches
+# only the test namespace, so each test has its own operator.
+shared_cluster_rbac() {
+	if [[ ${SHARED_CLUSTER} != 1 || -z ${OPERATOR_NS} ]]; then
+		cat
+		return
+	fi
+	yq eval '
+		(select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding") | .metadata.name) |= . + "-'"${OPERATOR_NS}"'" |
+		(select(.kind == "ClusterRoleBinding") | .roleRef.name) |= . + "-'"${OPERATOR_NS}"'"' -
+}
+
+operator_watch_namespace() {
+	if [[ ${SHARED_CLUSTER} == 1 ]]; then
+		echo "${namespace}"
+	fi
+}
+
 apply_rbac() {
 	local operator_namespace=${OPERATOR_NS:-'psmdb-operator'}
 	local rbac=${1:-'rbac'}
 
 	cat ${src_dir}/deploy/${rbac}.yaml \
 		| sed -e "s^namespace: .*^namespace: $operator_namespace^" \
+		| shared_cluster_rbac \
 		| kubectl_bin apply ${OPERATOR_NS:+-n $OPERATOR_NS} -f -
 }
 
@@ -673,7 +751,8 @@ deploy_operator() {
 		yq eval '
 			(.spec.template.spec.containers[].image = "'${IMAGE}'") |
 			((.. | select(.[] == "DISABLE_TELEMETRY")) |= .value="true") |
-			((.. | select(.[] == "LOG_LEVEL")) |= .value="DEBUG")' ${src_dir}/deploy/cw-operator.yaml \
+			((.. | select(.[] == "LOG_LEVEL")) |= .value="DEBUG") |
+			((.. | select(.[] == "WATCH_NAMESPACE")) |= .value="'"$(operator_watch_namespace)"'")' ${src_dir}/deploy/cw-operator.yaml \
 			| add_arch_to_podspecs - \
 			| kubectl_bin apply ${OPERATOR_NS:+-n $OPERATOR_NS} -f -
 	else
@@ -744,82 +823,70 @@ deploy_operator_gh_release() {
 	kubectl_bin logs ${OPERATOR_NS:+-n $OPERATOR_NS} $(get_operator_pod) | grep 'Manager starting up'
 }
 
-deploy_minio() {
+deploy_s3_storage() {
   local cert_secret="$1"
-  local service_name="${2:-minio-service}"
+  local fullname="${2:-s3-storage}"
 
-  desc "install MinIO: ${service_name}"
+  desc "install SeaweedFS: ${fullname}"
 
   # Cleanup old installation
-  helm uninstall "${service_name}" 2>/dev/null || :
-  helm repo remove minio 2>/dev/null || :
-  helm repo add minio https://charts.min.io/
+  helm uninstall "${fullname}" 2>/dev/null || :
+  helm repo remove seaweedfs 2>/dev/null || :
+  helm repo add seaweedfs https://seaweedfs.github.io/seaweedfs/helm
 
-  local endpoint="http://${service_name}:9000"
-  local minio_args=(
-    --version $MINIO_VER
-    --set replicas=1
-    --set mode=standalone
-    --set resources.requests.memory=256Mi
-    --set rootUser=rootuser
-    --set rootPassword=rootpass123
-    --set "users[0].accessKey=some-access-key"
-    --set "users[0].secretKey=some-secret-key"
-    --set "users[0].policy=consoleAdmin"
-    --set service.type=ClusterIP
-    --set configPathmc=/tmp/
-    --set securityContext.enabled=false
-    --set persistence.size=2G
-    --set fullnameOverride="${service_name}"
-    --set serviceAccount.create=true
-    --set serviceAccount.name="${service_name}-sa"
+  local endpoint="http://${fullname}-all-in-one:8333"
+  local seaweedfs_args=(
+    --version "$SEAWEEDFS_VER"
+    -f "${conf_dir}/seaweedfs-values.yaml"
+    --set allInOne.data.type=persistentVolumeClaim
+    --set allInOne.data.size=2G
+    --set fullnameOverride="${fullname}"
+    --set-string s3.credentials.admin.accessKey=some-access-key
+    --set-string s3.credentials.admin.secretKey=some-secret-key
+    --set-string global.seaweedfs.serviceAccountName="${fullname}-sa"
   )
 
   if arch_scheduling_enabled; then
-    minio_args+=(
-      --set "nodeSelector.kubernetes\.io/arch=${ARCH}"
-      --set "tolerations[0].key=kubernetes.io/arch"
-      --set "tolerations[0].operator=Equal"
-      --set "tolerations[0].value=${ARCH}"
-      --set "tolerations[0].effect=NoSchedule"
-      --set "postJob.nodeSelector.kubernetes\.io/arch=${ARCH}"
-      --set "postJob.tolerations[0].key=kubernetes.io/arch"
-      --set "postJob.tolerations[0].operator=Equal"
-      --set "postJob.tolerations[0].value=${ARCH}"
-      --set "postJob.tolerations[0].effect=NoSchedule"
+    seaweedfs_args+=(
+      --set-string "allInOne.nodeSelector=kubernetes.io/arch: ${ARCH}"
+      --set-string "allInOne.tolerations=- key: kubernetes.io/arch
+  operator: Equal
+  value: ${ARCH}
+  effect: NoSchedule"
     )
   fi
 
   if [[ -n $cert_secret ]]; then
-    endpoint="https://${service_name}:9000"
-    minio_args+=(
-      --set tls.enabled=true
-      --set tls.certSecret="$cert_secret"
+    endpoint="https://${fullname}-all-in-one:8443"
+    seaweedfs_args+=(
+      -f "${conf_dir}/seaweedfs-tls-values.yaml"
+      --set-string "allInOne.extraVolumes=- name: s3-tls
+  secret:
+    secretName: ${cert_secret}"
     )
   fi
 
-  retry 10 60 helm install "${service_name}" "${minio_args[@]}" minio/minio
-
-  local MINIO_POD=$(kubectl_bin get pods --selector=release="${service_name}" -o 'jsonpath={.items[].metadata.name}')
-  wait_pod $MINIO_POD
+  retry 10 60 helm install "${fullname}" "${seaweedfs_args[@]}" seaweedfs/seaweedfs
+  kubectl_bin rollout status "deployment/${fullname}-all-in-one" --timeout=300s
 
   if [ -n "$OPERATOR_NS" ]; then
-    kubectl_bin create svc -n ${OPERATOR_NS} externalname "${service_name}" \
-      --external-name="${service_name}.${namespace}.svc.cluster.local" \
-      --tcp="9000" 2>/dev/null || :
+    kubectl_bin create svc -n ${OPERATOR_NS} externalname "${fullname}-all-in-one" \
+      --external-name="${fullname}-all-in-one.${namespace}.svc.cluster.local" \
+      --tcp="8333" --tcp="8443" 2>/dev/null || :
   fi
 
-  create_minio_bucket operator-testing $endpoint
+  create_s3_bucket operator-testing $endpoint
 }
 
-create_minio_bucket() {
+create_s3_bucket() {
 	local bucket=$1
 	local endpoint=$2
 
-	aws_cli_minio "${endpoint}" s3 mb "s3://${bucket}"
+	# The S3 gateway starts after the pod is Ready; retry until it accepts connections.
+	retry 12 10 aws_cli_s3 "${endpoint}" s3 mb "s3://${bucket}"
 }
 
-aws_cli_minio() {
+aws_cli_s3() {
 	local endpoint=$1
 	shift
 
@@ -1139,6 +1206,7 @@ compare_kubectl() {
 			del(.. | select(has("percona.com/configuration-hash"))."percona.com/configuration-hash") |
 			del(.. | select(has("percona.com/ssl-hash"))."percona.com/ssl-hash") |
 			del(.. | select(has("percona.com/ssl-internal-hash"))."percona.com/ssl-internal-hash") |
+			del(.. | select(has("percona.com/pbm-tls-hash"))."percona.com/pbm-tls-hash") |
 			del(.spec.volumeClaimTemplates[].spec.volumeMode | select(. == "Filesystem")) |
 			del(.. | select(has("healthCheckNodePort")).healthCheckNodePort) |
 			del(.. | select(has("nodePort")).nodePort) |
@@ -1182,6 +1250,31 @@ compare_kubectl() {
 	log "compare_kubectl: ${resource} OK"
 }
 
+# Prints what keeps a cluster from becoming ready, before a wait gives up.
+print_cluster_diagnostics() {
+	local cluster=$1
+
+	desc "psmdb/${cluster} status"
+	kubectl_bin get psmdb "${cluster}" -o yaml | yq '.status' || true
+	desc "pods"
+	kubectl_bin get pods -o wide || true
+	for pod in $(kubectl_bin get pods -l app.kubernetes.io/instance="${cluster}" --no-headers \
+		| awk '{split($2, c, "/"); if (c[1] != c[2] || $3 != "Running") print $1}'); do
+		desc "describe pod ${pod}"
+		kubectl_bin describe pod "${pod}" || true
+		for container in $(kubectl_bin get pod "${pod}" \
+			-o jsonpath='{range .status.containerStatuses[?(@.restartCount>0)]}{.name}{"\n"}{end}'); do
+			desc "previous logs of ${pod}/${container}"
+			kubectl_bin logs "${pod}" -c "${container}" --previous --tail=100 || true
+		done
+	done
+	desc "events"
+	kubectl_bin get events --sort-by=.lastTimestamp | tail -n 50 || true
+	desc "operator logs"
+	print_operator_logs | tail -n 200 || true
+	collect_physical_restore_logs "${cluster}" || true
+}
+
 run_recovery_check() {
 	local backup_name=$1
 	local compare_suffix=${2:-"_restore"}
@@ -1204,7 +1297,48 @@ run_recovery_check() {
 	fi
 	echo
 
-	wait_cluster_consistency ${cluster}
+	# After physical restore the operator recreates StatefulSets, which may
+	# cause pods to land on different nodes. Volume reattachment and crash
+	# recovery (especially on sharded clusters) can keep the cluster in
+	# "error" state for several minutes on resource-constrained GKE nodes.
+	local max_wait=120
+	local error_grace=600
+	local error_time=0
+	local retry=0
+
+	sleep 7
+	echo -n "waiting for cluster ${cluster} to be ready after physical restore"
+	while true; do
+		local state
+		state=$(kubectl_bin get psmdb "${cluster}" -o jsonpath='{.status.state}')
+		if [[ "${state}" == "ready" ]]; then
+			break
+		fi
+
+		if [[ "${state}" == "error" ]]; then
+			error_time=$((error_time + 10))
+			if [[ ${error_time} -ge ${error_grace} ]]; then
+				echo
+				echo "cluster ${cluster} has been in error state for ${error_time}s after physical restore"
+				print_cluster_diagnostics "${cluster}"
+				exit 1
+			fi
+		else
+			error_time=0
+		fi
+
+		retry=$((retry + 1))
+		if [[ ${retry} -ge ${max_wait} ]]; then
+			echo
+			echo "max retry count ${retry} reached (state: ${state})"
+			print_cluster_diagnostics "${cluster}"
+			exit 1
+		fi
+		echo -n .
+		sleep 10
+	done
+	echo '.OK'
+
 	wait_for_pbm_operations ${cluster}
 
 	log "Operator triggered PBM resync: OK"
@@ -1422,7 +1556,7 @@ get_service_ip() {
 		kubectl_bin get service/$service -o 'jsonpath={.spec.clusterIP}'
 		return
 	fi
-	until kubectl_bin get service/$service -o 'jsonpath={.status.loadBalancer.ingress[]}' 2>&1 | grep -E -q "hostname|ip"; do
+	until [[ -n "$(kubectl_bin get service/$service -o 'jsonpath={.status.loadBalancer.ingress[].ip}{.status.loadBalancer.ingress[].hostname}')" ]]; do
 		sleep 1
 	done
 	kubectl_bin get service/$service -o 'jsonpath={.status.loadBalancer.ingress[].ip}'
@@ -1615,14 +1749,14 @@ compare_mongo_user() {
 	if [[ $IMAGE_MONGOD =~ 5\.0 ]] && [ -f ${test_dir}/compare/$user-50.json ]; then
 		expected_result=${test_dir}/compare/$user-50.json
 	fi
-	if [[ $IMAGE_MONGOD =~ 6\.0 ]] && [ -f ${test_dir}/compare/$user-60.json ]; then
-		expected_result=${test_dir}/compare/$user-60.json
-	fi
 	if [[ $IMAGE_MONGOD =~ 7\.0 ]] && [ -f ${test_dir}/compare/$user-70.json ]; then
 		expected_result=${test_dir}/compare/$user-70.json
 	fi
 	if [[ $IMAGE_MONGOD =~ 8\.0 ]] && [ -f ${test_dir}/compare/$user-80.json ]; then
 		expected_result=${test_dir}/compare/$user-80.json
+	fi
+	if [[ $IMAGE_MONGOD =~ 8\.3 ]] && [ -f ${test_dir}/compare/$user-83.json ]; then
+		expected_result=${test_dir}/compare/$user-83.json
 	fi
 
 	run_mongo 'db.runCommand({connectionStatus:1,showPrivileges:true})' "$uri" \
@@ -1641,7 +1775,7 @@ compare_mongo_user() {
 }
 
 start_gke() {
-	gcloud container clusters create operator-testing-$RANDOM --zone europe-west3-c --project cloud-dev-112233 --preemptible --cluster-version 1.11
+	gcloud container clusters create operator-testing-$RANDOM --zone europe-west3-c --project cloud-dev-112233 --cluster-version 1.11
 }
 
 get_pumba() {
@@ -1687,7 +1821,9 @@ delete_crd() {
 			| grep -v 'NAMESPACE' \
 			| xargs -L 1 sh -xc 'kubectl patch '${crd_name}' -n $0 $1 --type=merge -p "{\"metadata\":{\"finalizers\":[]}}"' \
 			|| :
-		kubectl_bin patch crd "${crd_name}" --type=merge -p '{"metadata":{"finalizers":[]}}' --ignore-not-found || :
+		if kubectl get crd "${crd_name}" >/dev/null 2>&1; then
+			kubectl_bin patch crd "${crd_name}" --type=merge -p '{"metadata":{"finalizers":[]}}' || :
+		fi
 	done
 
 	local rbac_yaml='rbac.yaml'
@@ -1739,7 +1875,8 @@ destroy() {
 
 	delete_crd
 
-	destroy_cert_manager || true
+	local cert_manager_status=0
+	destroy_cert_manager || cert_manager_status=$?
 	if [[ -n "$OPENSHIFT" ]]; then
 		oc delete --grace-period=0 --force=true project "$namespace" &
 		if [ -n "$OPERATOR_NS" ]; then
@@ -1752,6 +1889,7 @@ destroy() {
 		fi
 	fi
 	rm -rf ${tmp_dir}
+	return "$cert_manager_status"
 }
 
 destroy_cert_manager() {
@@ -1760,7 +1898,27 @@ destroy_cert_manager() {
 		return
 	fi
 
-	kubectl_bin delete -f "https://github.com/cert-manager/cert-manager/releases/download/v${CERT_MANAGER_VER}/cert-manager.yaml"
+	kubectl_bin delete mutatingwebhookconfiguration cert-manager-webhook --ignore-not-found || return
+	kubectl_bin delete validatingwebhookconfiguration cert-manager-webhook --ignore-not-found || return
+	kubectl_bin delete -f "https://github.com/cert-manager/cert-manager/releases/download/v${CERT_MANAGER_VER}/cert-manager.yaml" --ignore-not-found --wait=false 2>/dev/null || :
+	local crds=(certificates.cert-manager.io certificaterequests.cert-manager.io issuers.cert-manager.io clusterissuers.cert-manager.io orders.acme.cert-manager.io challenges.acme.cert-manager.io)
+	kubectl_bin delete crd "${crds[@]}" --ignore-not-found --wait=false || return
+	kubectl_bin delete namespace cert-manager --ignore-not-found --wait=false || return
+
+	local remaining
+	local attempt
+	for attempt in $(seq 1 60); do
+		remaining="$(kubectl_bin get mutatingwebhookconfiguration cert-manager-webhook --ignore-not-found -o name)" || return
+		remaining+="$(kubectl_bin get validatingwebhookconfiguration cert-manager-webhook --ignore-not-found -o name)" || return
+		remaining+="$(kubectl_bin get crd "${crds[@]}" --ignore-not-found -o name)" || return
+		remaining+="$(kubectl_bin get namespace cert-manager --ignore-not-found -o name)" || return
+		if [[ -z "$remaining" ]]; then
+			return 0
+		fi
+		sleep 2
+	done
+	echo "cert-manager resources still present: $remaining" >&2
+	return 1
 }
 
 get_backup_dest() {
@@ -1962,10 +2120,7 @@ apply_cluster() {
 			| kubectl_bin apply -f -
 	else
 		cat_config "$1" \
-			| yq eval '
-				del(.spec.backup.tasks.[1]) |
-				del(.spec.backup.tasks.[1]) |
-				del(.spec.backup.tasks.[1])' - \
+			| yq eval 'del(.spec.backup.tasks[] | select(key > 0))' - \
 			| kubectl_bin apply -f -
 	fi
 }
@@ -2424,6 +2579,7 @@ create_infra() {
 
 	# PYTEST_NAMESPACE_FILE isolates parallel Jenkins/local jobs sharing /tmp.
 	echo "$ns" >"${PYTEST_NAMESPACE_FILE:-/tmp/pytest_current_namespace}"
+	destroy_cert_manager
 
 	if [[ ${DELETE_CRD_ON_START} == 1 ]]; then
 		delete_crd
@@ -2444,6 +2600,7 @@ create_infra_gh_release() {
 	local git_tag="$2"
 
 	echo "$ns" >"${PYTEST_NAMESPACE_FILE:-/tmp/pytest_current_namespace}"
+	destroy_cert_manager
 
 	check_crd_for_deletion "${git_tag}"
 	if [ -n "${OPERATOR_NS}" ]; then
@@ -2461,6 +2618,7 @@ create_infra_gh() {
 	local git_tag="$2"
 
 	echo "$ns" >"${PYTEST_NAMESPACE_FILE:-/tmp/pytest_current_namespace}"
+	destroy_cert_manager
 
 	check_crd_for_deletion "${git_tag}"
 	if [ -n "${OPERATOR_NS}" ]; then
@@ -2612,40 +2770,6 @@ insert_data_mongos() {
 		"$flags" "$port"
 }
 
-deploy_pmm_server() {
-	helm uninstall monitoring || :
-	helm repo remove stable || :
-	helm repo add stable https://charts.helm.sh/stable
-	if [[ -n "$OPENSHIFT" ]]; then
-		oc create sa pmm-server
-		oc adm policy add-scc-to-user privileged -z pmm-server
-		if [[ $OPERATOR_NS ]]; then
-			timeout 30 oc delete clusterrolebinding $(kubectl get clusterrolebinding | grep 'pmm-psmdb-operator-' | awk '{print $1}') || :
-			oc create clusterrolebinding pmm-psmdb-operator-cluster-wide --clusterrole=percona-server-mongodb-operator --serviceaccount=$namespace:pmm-server
-			oc patch clusterrole/percona-server-mongodb-operator --type json -p='[{"op":"add","path": "/rules/-","value":{"apiGroups":["security.openshift.io"],"resources":["securitycontextconstraints"],"verbs":["use"],"resourceNames":["privileged"]}}]' -n $OPERATOR_NS
-		else
-			oc create rolebinding pmm-psmdb-operator-namespace-only --role percona-server-mongodb-operator --serviceaccount=$namespace:pmm-server
-			oc patch role/percona-server-mongodb-operator --type json -p='[{"op":"add","path": "/rules/-","value":{"apiGroups":["security.openshift.io"],"resources":["securitycontextconstraints"],"verbs":["use"],"resourceNames":["privileged"]}}]'
-		fi
-		local additional_params="--set platform=openshift --set sa=pmm-server --set supresshttp2=false"
-	fi
-
-	local pmm_args=(
-		--set imageTag=${IMAGE_PMM_SERVER#*:}
-		--set imageRepo=${IMAGE_PMM_SERVER%:*}
-	)
-	if arch_scheduling_enabled; then
-		pmm_args+=(
-			--set "nodeSelector.kubernetes\.io/arch=${ARCH}"
-			--set "tolerations[0].key=kubernetes.io/arch"
-			--set "tolerations[0].operator=Equal"
-			--set "tolerations[0].value=${ARCH}"
-			--set "tolerations[0].effect=NoSchedule"
-		)
-	fi
-	retry 10 60 helm install monitoring "${pmm_args[@]}" $additional_params https://percona-charts.storage.googleapis.com/pmm-server-$PMM_SERVER_VER.tgz
-}
-
 wait_certificate() {
 	certificate="$1"
 
@@ -2653,6 +2777,35 @@ wait_certificate() {
 		kubectl wait --for=condition=Ready "certificate/$certificate" --timeout=60s
 		sleep 1
 	done
+}
+
+verify_cert_san() {
+	local secret_name=$1
+	local expected_san=$2
+
+	local san_list
+	san_list=$(kubectl_bin get secret "${secret_name}" -o jsonpath='{.data.tls\.crt}' \
+		| base64 -d \
+		| openssl x509 -text -noout 2>/dev/null \
+		| grep "DNS:" \
+		| tr ',' '\n' \
+		| sed 's/.*DNS://g' \
+		| xargs)
+
+	if echo "${san_list}" | grep -q "${expected_san}"; then
+		echo "OK: SAN '${expected_san}' found in secret '${secret_name}'"
+	else
+		echo "FAIL: SAN '${expected_san}' NOT found in secret '${secret_name}'"
+		echo "  SANs found: ${san_list}"
+		return 1
+	fi
+}
+
+wait_for_cert_san() {
+	local secret_name=$1
+	local expected_san=$2
+
+	retry 30 10 verify_cert_san "${secret_name}" "${expected_san}"
 }
 
 renew_certificate() {
@@ -2774,14 +2927,24 @@ compare_latest_restorable_time() {
 	local backup_name=$2
 	local latest_restorable_time
 	local backup_time
+	local retry=0
 
-	latest_restorable_time=$(get_latest_restorable_time "$cluster")
-	backup_time=$(get_latest_restorable_time_from_backup_object "$backup_name")
+	# PITR keeps advancing the timeline and the operator refreshes the backup status
+	# only on reconcile, so re-read both values every five seconds until they converge.
+	while [[ $retry -lt 12 ]]; do
+		((retry += 1))
+		latest_restorable_time=$(get_latest_restorable_time "$cluster")
+		backup_time=$(get_latest_restorable_time_from_backup_object "$backup_name")
+		if [[ -n $latest_restorable_time && $latest_restorable_time == "$backup_time" ]]; then
+			return 0
+		fi
+		if [[ $retry -lt 12 ]]; then
+			sleep 5
+		fi
+	done
 
-	if [[ $latest_restorable_time != "$backup_time" ]]; then
-		echo "Error: latestRestorableTime is not equal to the latest timestamp of the backup $backup_name: $latest_restorable_time != $backup_time"
-		exit 1
-	fi
+	echo "Error: latestRestorableTime is not equal to the latest timestamp of the backup $backup_name: $latest_restorable_time != $backup_time"
+	exit 1
 }
 
 pause_cluster() {
@@ -3193,9 +3356,11 @@ check_backup_in_storage() {
 			setup_azure_credentials
 			check_backup_existence_azure "$backup_dest" "/${replset}/${file}"
 			;;
-		minio)
-			endpoint="minio-service"
-			until aws_cli_minio "${protocol}://${endpoint}:9000" s3 ls "s3://${backup_dest}/${replset}/${file}" \
+		local-s3)
+			endpoint="s3-storage-all-in-one"
+			local port=8333
+			[ "$protocol" = "https" ] && port=8443
+			until aws_cli_s3 "${protocol}://${endpoint}:${port}" s3 ls "s3://${backup_dest}/${replset}/${file}" \
 				| grep "${file}"; do
 				sleep 1
 				let retry+=1
@@ -3210,6 +3375,91 @@ check_backup_in_storage() {
 			exit 1
 			;;
 	esac
+}
+
+get_pvc_size() {
+	local pvc=$1
+	kubectl_bin get pvc "${pvc}" -o jsonpath='{.status.capacity.storage}'
+}
+
+check_pvc_size() {
+	local pvc=$1
+	local expected=$2
+	local size
+	size=$(get_pvc_size "${pvc}")
+
+	if [[ ${size} != "${expected}" ]]; then
+		echo "ERROR: PVC ${pvc} size is ${size}, expected ${expected}"
+		exit 1
+	fi
+
+	echo "PVC ${pvc} size is ${size}"
+}
+
+wait_for_auto_resize() {
+	local pvc=$1
+	local expected_size=$2
+	local max_retry=${3:-60}
+	local sleep_time=${4:-10}
+
+	if ! wait_pvc_resize "pvc/${pvc}" "${expected_size}" "${max_retry}" "${sleep_time}"; then
+		kubectl_bin get pvc "${pvc}" -o yaml
+		exit 1
+	fi
+}
+
+check_autoscaling_status() {
+	local cluster=$1
+	local expected_resize_count=$2
+	shift 2
+	local pvc_names=("$@")
+	local max_retry=30
+	local sleep_time=10
+	local pvc_name
+
+	echo "Checking autoscaling status for PVCs: ${pvc_names[*]}"
+	echo "Expected resize count per PVC: ${expected_resize_count}"
+
+	for pvc_name in "${pvc_names[@]}"; do
+		local retry=0
+		until [[ $(kubectl_bin get psmdb "${cluster}" -o jsonpath="{.status.storageAutoscaling.${pvc_name}.resizeCount}") == "${expected_resize_count}" ]]; do
+			if [[ $retry -ge $max_retry ]]; then
+				echo
+				echo "ERROR: PVC ${pvc_name} resize count did not reach ${expected_resize_count}, max retries exceeded"
+				kubectl_bin get psmdb "${cluster}" -o jsonpath='{.status.storageAutoscaling}' | jq .
+				exit 1
+			fi
+			echo -n "."
+			sleep "${sleep_time}"
+			retry=$((retry + 1))
+		done
+		echo
+	done
+}
+
+wait_sts_vct() {
+	local sts=$1
+	local claim=$2
+	local expected=$3
+	local max_retry=${4:-60}
+	local sleep_time=${5:-5}
+	local retry=0
+
+	echo -n "Waiting for statefulset/${sts} claim template ${claim} to be ${expected}"
+	until [[ $(kubectl_bin get sts "${sts}" -o jsonpath="{.spec.volumeClaimTemplates[?(@.metadata.name==\"${claim}\")].spec.resources.requests.storage}" --ignore-not-found) == "${expected}" ]]; do
+		if [[ ${retry} -ge ${max_retry} ]]; then
+			echo
+			echo "statefulset/${sts} claim template ${claim} was not updated to ${expected}, max retries exceeded"
+			kubectl_bin get sts "${sts}" -o yaml --ignore-not-found
+			exit 1
+		fi
+		echo -n "."
+		sleep "${sleep_time}"
+		retry=$((retry + 1))
+	done
+
+	echo
+	echo "statefulset/${sts} claim template ${claim} is ${expected}"
 }
 
 wait_all_pvc_resize() {
@@ -3251,12 +3501,12 @@ wait_pvc_resize() {
 }
 
 setup_rancher_backup_storage() {
-	local minio_service_name="${1:-minio-service}"
+	local s3_fullname="${1:-s3-storage}"
 
 	yq '
-			.metadata.name = "minio-secret-longhorn" |
-			.stringData.AWS_ENDPOINTS = "http://'"${minio_service_name}.${namespace}"'.svc.cluster.local:9000"
-		' "${conf_dir}/minio-secret.yml" \
+			.metadata.name = "s3-secret-longhorn" |
+			.stringData.AWS_ENDPOINTS = "http://'"${s3_fullname}-all-in-one.${namespace}"'.svc.cluster.local:8333"
+		' "${conf_dir}/s3-secret.yml" \
 		| kubectl_bin apply -n longhorn-system -f -
 
 	kubectl_bin -n longhorn-system patch backuptargets.longhorn.io default \
@@ -3264,7 +3514,7 @@ setup_rancher_backup_storage() {
 		-p '{
 			"spec": {
 				"backupTargetURL": "s3://operator-testing@us-east-1/",
-				"credentialSecret": "minio-secret-longhorn"
+				"credentialSecret": "s3-secret-longhorn"
 			}
 		}'
 }
@@ -3299,11 +3549,101 @@ get_volume_snapshot_class() {
 	kubectl_bin get volumesnapshotclass -o jsonpath='{.items[0].metadata.name}' 2>/dev/null
 }
 
+# create_runtime_class creates the cluster-wide RuntimeClass container-rc. Tests that share a
+# cluster may use it at the same time, so an existing one is kept.
 create_runtime_class() {
-	kubectl_bin delete runtimeclass container-rc --ignore-not-found
+	if kubectl get runtimeclass container-rc >/dev/null 2>&1; then
+		return 0
+	fi
 
 	local handler="runc"
 	desc "Create RuntimeClass with handler $handler"
 	yq eval ".handler = \"$handler\"" "$conf_dir/container-rc.yaml" \
 		| kubectl_bin apply -f -
+}
+
+# image_upgrade_message_has_container reports whether the condition message lists container.
+image_upgrade_message_has_container() {
+	local message="$1"
+	local container="$2"
+	local names
+
+	names=$(printf '%s' "${message}" | sed -E 's/^Image upgrade is in progress for container(\(s\)|s)? //')
+	printf ', %s,' "${names}" | grep -q ", ${container},"
+}
+
+wait_for_image_upgrade_condition() {
+	local cluster="$1"
+	shift
+	local timeout=0
+	local status=""
+	local condition_type="ImageUpgradeInProgress"
+
+	set +o xtrace
+	echo -n "Waiting for ${condition_type} on ${cluster}"
+	until [[ ${status} == "True" ]]; do
+		status=$(kubectl_bin get psmdb "${cluster}" -o jsonpath="{.status.conditions[?(@.type==\"${condition_type}\")].status}")
+		if [[ ${status} == "True" ]]; then
+			break
+		fi
+		sleep 1
+		timeout=$((timeout + 1))
+		echo -n '.'
+		if [[ ${timeout} -gt 180 ]]; then
+			echo
+			echo "${condition_type} was not set on ${cluster}. Exiting..."
+			kubectl_bin get psmdb "${cluster}" -o jsonpath='{.status.conditions}'
+			echo
+			exit 1
+		fi
+	done
+	echo
+
+	local reason message container
+	reason=$(kubectl_bin get psmdb "${cluster}" -o jsonpath="{.status.conditions[?(@.type==\"${condition_type}\")].reason}")
+	message=$(kubectl_bin get psmdb "${cluster}" -o jsonpath="{.status.conditions[?(@.type==\"${condition_type}\")].message}")
+	if [[ ${reason} != "ImageUpgrade" ]]; then
+		echo "unexpected ${condition_type} reason: ${reason}"
+		exit 1
+	fi
+	if [[ ${message} != "Image upgrade is in progress for container"* ]]; then
+		echo "unexpected ${condition_type} message: ${message}"
+		exit 1
+	fi
+	for container in "$@"; do
+		if ! image_upgrade_message_has_container "${message}" "${container}"; then
+			echo "${condition_type} message '${message}' does not mention container ${container}"
+			exit 1
+		fi
+	done
+	echo "${condition_type}: ${message}"
+	set_debug
+}
+
+wait_for_no_image_upgrade_condition() {
+	local cluster="$1"
+	local timeout=0
+	local condition_type="placeholder"
+	local expected_type="ImageUpgradeInProgress"
+
+	set +o xtrace
+	echo -n "Waiting for ${expected_type} to clear on ${cluster}"
+	until [[ -z ${condition_type} ]]; do
+		condition_type=$(kubectl_bin get psmdb "${cluster}" -o jsonpath="{.status.conditions[?(@.type==\"${expected_type}\")].type}")
+		if [[ -z ${condition_type} ]]; then
+			break
+		fi
+		sleep 2
+		timeout=$((timeout + 1))
+		echo -n '.'
+		if [[ ${timeout} -gt 300 ]]; then
+			echo
+			echo "${expected_type} is still set on ${cluster}. Exiting..."
+			kubectl_bin get psmdb "${cluster}" -o jsonpath='{.status.conditions}'
+			echo
+			exit 1
+		fi
+	done
+	echo
+	set_debug
 }

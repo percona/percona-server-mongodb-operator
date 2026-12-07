@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
@@ -24,9 +25,12 @@ type containerFnParams struct {
 	useConfigFile            bool
 	livenessProbe            *api.LivenessProbeExtended
 	readinessProbe           *corev1.Probe
+	startupProbe             *corev1.Probe
 	containerSecurityContext *corev1.SecurityContext
 	containerEnv             []corev1.EnvVar
 	containerEnvFrom         []corev1.EnvFromSource
+	logVolume                *config.LogVolume
+	journalMount             *corev1.VolumeMount
 }
 
 func container(ctx context.Context, cr *api.PerconaServerMongoDB, params containerFnParams) (corev1.Container, error) {
@@ -40,6 +44,7 @@ func container(ctx context.Context, cr *api.PerconaServerMongoDB, params contain
 		useConfigFile            = params.useConfigFile
 		livenessProbe            = params.livenessProbe
 		readinessProbe           = params.readinessProbe
+		startupProbe             = params.startupProbe
 		containerSecurityContext = params.containerSecurityContext
 		containerEnv             = params.containerEnv
 		containerEnvFrom         = params.containerEnvFrom
@@ -51,6 +56,17 @@ func container(ctx context.Context, cr *api.PerconaServerMongoDB, params contain
 			Name:      config.MongodDataVolClaimName,
 			MountPath: config.MongodContainerDataDir,
 		},
+	}
+
+	if logVol := params.logVolume; logVol != nil {
+		volumes = append(volumes, corev1.VolumeMount{
+			Name:      logVol.Name,
+			MountPath: logVol.MountPath,
+		})
+	}
+
+	if params.journalMount != nil {
+		volumes = append(volumes, *params.journalMount)
 	}
 
 	if mountKeyFile {
@@ -191,9 +207,7 @@ func container(ctx context.Context, cr *api.PerconaServerMongoDB, params contain
 		EnvFrom: []corev1.EnvFromSource{
 			{
 				SecretRef: &corev1.SecretEnvSource{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: cr.Spec.Secrets.Users,
-					},
+					Name:     cr.Spec.Secrets.Users,
 					Optional: &fvar,
 				},
 			},
@@ -206,12 +220,14 @@ func container(ctx context.Context, cr *api.PerconaServerMongoDB, params contain
 		VolumeMounts:    volumes,
 	}
 
+	if cr.CompareVersion("1.24.0") >= 0 {
+		container.StartupProbe = startupProbe
+	}
+
 	container.EnvFrom = []corev1.EnvFromSource{
 		{
 			SecretRef: &corev1.SecretEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: api.InternalUserSecretName(cr),
-				},
+				Name:     api.InternalUserSecretName(cr),
 				Optional: &fvar,
 			},
 		},
@@ -225,6 +241,25 @@ func container(ctx context.Context, cr *api.PerconaServerMongoDB, params contain
 				Value: "true",
 			})
 		}
+	}
+
+	if cacheSizeFromEnv(cr, replset, resources) {
+		container.Env = append(container.Env,
+			corev1.EnvVar{
+				Name: EnvMongodMemoryLimit,
+				ValueFrom: &corev1.EnvVarSource{
+					ResourceFieldRef: &corev1.ResourceFieldSelector{
+						Resource: "limits.memory",
+						// Set explicitly so the stored template matches what we generate.
+						Divisor: resource.MustParse("1"),
+					},
+				},
+			},
+			corev1.EnvVar{
+				Name:  EnvWTCacheSizeRatio,
+				Value: strconv.FormatFloat(replset.Storage.WiredTiger.EngineConfig.CacheSizeRatio.Float64(), 'f', -1, 64),
+			},
+		)
 	}
 
 	if cr.CompareVersion("1.22.0") >= 0 {
@@ -302,7 +337,7 @@ func containerArgs(ctx context.Context, cr *api.PerconaServerMongoDB, replset *a
 	if replset.Storage != nil {
 		switch replset.Storage.Engine {
 		case api.StorageEngineWiredTiger:
-			if limit, ok := resources.Limits[corev1.ResourceMemory]; ok && !limit.IsZero() {
+			if limit, ok := resources.Limits[corev1.ResourceMemory]; ok && !limit.IsZero() && !cacheSizeFromEnv(cr, replset, resources) {
 				args = append(args, fmt.Sprintf(
 					"--wiredTigerCacheSizeGB=%.2f",
 					getWiredTigerCacheSizeGB(resources.Limits, replset.Storage.WiredTiger.EngineConfig.CacheSizeRatio.Float64(), true),
@@ -362,6 +397,28 @@ func containerArgs(ctx context.Context, cr *api.PerconaServerMongoDB, replset *a
 // explicitly set the WiredTiger cache size to fix this.
 //
 // https://docs.mongodb.com/manual/reference/configuration-options/#storage.wiredTiger.engineConfig.cacheSizeGB
+const (
+	EnvMongodMemoryLimit = "MONGOD_MEMORY_LIMIT"
+	EnvWTCacheSizeRatio  = "WT_CACHE_SIZE_RATIO"
+)
+
+// WiredTigerCacheSizeGB returns the WiredTiger cache size mongod gets for the given limits.
+func WiredTigerCacheSizeGB(limits corev1.ResourceList, ratio float64) float64 {
+	return getWiredTigerCacheSizeGB(limits, ratio, true)
+}
+
+// cacheSizeFromEnv reports whether ps-entry.sh computes the WiredTiger cache size
+// from the container's memory limit instead of the operator passing it as an arg.
+// The env var references the limit rather than holding a value, so the pod
+// template does not change when the limit is resized in place.
+func cacheSizeFromEnv(cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec, resources corev1.ResourceRequirements) bool {
+	if !cr.VPAInPlaceResizeEnabled() || replset.Storage == nil || replset.Storage.Engine != api.StorageEngineWiredTiger {
+		return false
+	}
+	limit, ok := resources.Limits[corev1.ResourceMemory]
+	return ok && !limit.IsZero()
+}
+
 func getWiredTigerCacheSizeGB(resourceList corev1.ResourceList, cacheRatio float64, subtract1GB bool) float64 {
 	maxMemory := resourceList[corev1.ResourceMemory]
 	var size float64

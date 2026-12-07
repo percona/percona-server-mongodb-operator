@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	volumesnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
@@ -22,7 +23,9 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 )
@@ -63,6 +66,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcileSnapshotNew(
 	}
 
 	status.State = psmdbv1.RestoreStateWaiting
+	status.WaitingReason = psmdbv1.RestoreWaitingReasonPreparation
 	return status, nil
 }
 
@@ -74,12 +78,26 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcileSnapshotWaiting(
 	log := logf.FromContext(ctx)
 
 	status := restore.Status
+
+	// A restore can leave New for Waiting without running reconcileSnapshotNew,
+	// for example while it waits for a backup lease.
+	if prepared, err := r.statefulSetsPreparedForRestore(ctx, cluster); err != nil {
+		return status, errors.Wrap(err, "check if statefulsets are prepared for restore")
+	} else if !prepared {
+		if err := r.updatePBMConfigSecret(ctx, cluster); err != nil {
+			return status, errors.Wrap(err, "update PBM config secret")
+		}
+	}
+
 	if err := r.createOrUpdateDBConfigSecret(ctx, cluster); err != nil {
 		return status, errors.Wrap(err, "create db config secret")
 	}
 
-	if err := r.prepareStatefulSetsForPhysicalRestore(ctx, cluster); err != nil {
+	if ready, err := r.prepareStatefulSetsForPhysicalRestore(ctx, cluster); err != nil {
 		return status, errors.Wrap(err, "prepare statefulsets for physical restore")
+	} else if !ready {
+		log.Info("Waiting for statefulsets to be prepared for restore")
+		return status, nil
 	}
 
 	sfsReady, err := r.checkIfStatefulSetsAreReadyForPhysicalRestore(ctx, cluster)
@@ -89,6 +107,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcileSnapshotWaiting(
 
 	if !sfsReady {
 		log.Info("Waiting for statefulsets to be ready before restore", "ready", sfsReady)
+		status.WaitingReason = psmdbv1.RestoreWaitingReasonStatefulSets
 		return status, nil
 	}
 
@@ -164,7 +183,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcileSnapshotRequested(
 	stdoutBuf := &bytes.Buffer{}
 	stderrBuf := &bytes.Buffer{}
 	err := retry.OnError(retry.DefaultBackoff, func(err error) bool {
-		return strings.Contains(err.Error(), "container is not created or running") ||
+		return isContainerUnavailableError(err) ||
 			strings.Contains(err.Error(), "error dialing backend: No agent available") ||
 			strings.Contains(err.Error(), "unable to upgrade connection") ||
 			strings.Contains(err.Error(), "unmarshal PBM describe-restore output")
@@ -268,6 +287,26 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcileSnapshotRunning(
 	return status, nil
 }
 
+// restoreFinishScript runs pbm-agent restore-finish with the container args
+// and keeps the container running after it succeeds.
+//
+// restore-finish is a one-shot command. If it were the container's main
+// process, the container would exit as soon as the restore is done. That kills
+// the operator's `pbm describe-restore` exec in the same container (exit code
+// 137), and the restarted container runs restore-finish again on a datadir
+// that is already restored, which corrupts it. The container must stay up until
+// the operator sees the restore as done and deletes the statefulsets.
+//
+// pbm-agent runs in the background and the shell waits on it so the TERM trap
+// fires immediately: bash is PID 1 and would otherwise ignore SIGTERM, making
+// every pod wait for its full termination grace period. A failed restore-finish
+// still exits non-zero.
+const restoreFinishScript = `trap 'exit 0' TERM
+/opt/percona/pbm-agent "$@" &
+wait $! || exit $?
+sleep infinity &
+wait $!`
+
 func (r *ReconcilePerconaServerMongoDBRestore) scaleDownStatefulSetsForSnapshotRestore(
 	ctx context.Context,
 	cluster *psmdbv1.PerconaServerMongoDB,
@@ -327,7 +366,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) scaleDownStatefulSetsForSnapshotR
 				sfs.Spec.Replicas = new(int32(0))
 
 				// When the pods come up, they should start pbm with the following command:
-				sfs.Spec.Template.Spec.Containers[0].Command = []string{"/opt/percona/pbm-agent"}
+				sfs.Spec.Template.Spec.Containers[0].Command = []string{"bash", "-c", restoreFinishScript, "--"}
 
 				isEncrypted, err := isEncrypted(rs)
 				if err != nil {
@@ -339,16 +378,17 @@ func (r *ReconcilePerconaServerMongoDBRestore) scaleDownStatefulSetsForSnapshotR
 					status.PBMname,
 					"-c", "/etc/pbm/pbm_config.yaml",
 					"--rs", "$(MONGODB_REPLSET)",
-					"--node", "$(POD_NAME).$(SERVICE_NAME)-$(MONGODB_REPLSET).$(NAMESPACE).svc.cluster.local:" + fmt.Sprintf("%d", psmdbv1.DefaultMongoPort),
+
+					// The result of GetAddr contains the literal "$(POD_NAME)" which will resolve to the actual pod name by the shell at runtime.
+					// It works because we already set a POD_NAME env variable in the pod spec during updateStatefulSetForPhysicalRestore.
+					"--node", psmdb.GetAddr(cluster, "$(POD_NAME)", rs.Name, rs.GetPort()),
 				}
 				if isEncrypted {
 					args = append(args, "--db-config", "/etc/pbm-db-config/db_config.yaml")
 					sfs.Spec.Template.Spec.Volumes = append(sfs.Spec.Template.Spec.Volumes, corev1.Volume{
 						Name: "pbm-db-config",
-						VolumeSource: corev1.VolumeSource{
-							Secret: &corev1.SecretVolumeSource{
-								SecretName: r.dbConfigSecretName(cluster, rs),
-							},
+						Secret: &corev1.SecretVolumeSource{
+							SecretName: r.dbConfigSecretName(cluster, rs),
 						},
 					})
 					sfs.Spec.Template.Spec.Containers[0].VolumeMounts = append(
@@ -372,17 +412,35 @@ func (r *ReconcilePerconaServerMongoDBRestore) scaleDownStatefulSetsForSnapshotR
 					}
 					sfs.Spec.Template.Spec.Containers[0].Command = []string{
 						"bash", "-c",
-						fmt.Sprintf("cp %s %s && chmod 0600 %s && exec /opt/percona/pbm-agent \"$@\"", srcPath, dstPath, dstPath),
+						fmt.Sprintf("cp %s %s && chmod 0600 %s || exit 1\n%s", srcPath, dstPath, dstPath, restoreFinishScript),
 						"--",
 					}
 				}
 
 				sfs.Spec.Template.Spec.Containers[0].Args = args
 
+				// restore-finish recovers from the restored journal, so it has to be mounted
+				if k8s.HasVolumeClaimTemplate(&sfs, config.MongodJournalVolClaimName) && !slices.ContainsFunc(sfs.Spec.Template.Spec.Containers[0].VolumeMounts,
+					func(m corev1.VolumeMount) bool { return m.Name == config.MongodJournalVolClaimName }) {
+					sfs.Spec.Template.Spec.Containers[0].VolumeMounts = append(sfs.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+						Name:      config.MongodJournalVolClaimName,
+						MountPath: config.MongodContainerJournalDir,
+					})
+				}
+
 				sfs.Spec.Template.Spec.Containers[0].LivenessProbe = nil
 				sfs.Spec.Template.Spec.Containers[0].ReadinessProbe = nil
+				sfs.Spec.Template.Spec.Containers[0].StartupProbe = nil
 
-				return r.client.Patch(ctx, &sfs, client.MergeFrom(orig))
+				if err := r.client.Patch(ctx, &sfs, client.MergeFrom(orig)); err != nil {
+					return err
+				}
+
+				if _, err := r.terminateStatefulSetPods(ctx, client.ObjectKeyFromObject(&sfs), true); err != nil {
+					return err
+				}
+
+				return nil
 			}); err != nil {
 				return false, errors.Wrapf(err, "prepare statefulset %s for snapshot restore", nn.Name)
 			}
@@ -422,96 +480,145 @@ func (r *ReconcilePerconaServerMongoDBRestore) rolloutRestoredPVCs(
 		labels              map[string]string
 	}
 
-	getVolumeClaimTemplate := func(sfsName string) (corev1.PersistentVolumeClaimSpec, error) {
+	type replsetInfo struct {
+		rsName string
+		pvcs   []pvcInfo
+	}
+
+	type claimTemplates struct {
+		data    corev1.PersistentVolumeClaimSpec
+		journal *corev1.PersistentVolumeClaimSpec
+	}
+
+	getVolumeClaimTemplates := func(sfsName string) (claimTemplates, error) {
 		sfs := appsv1.StatefulSet{}
 		if err := r.client.Get(ctx, types.NamespacedName{Name: sfsName, Namespace: cluster.Namespace}, &sfs); err != nil {
-			return corev1.PersistentVolumeClaimSpec{}, errors.Wrapf(err, "get statefulset %s", sfsName)
+			return claimTemplates{}, errors.Wrapf(err, "get statefulset %s", sfsName)
 		}
 		if len(sfs.Spec.VolumeClaimTemplates) == 0 {
-			return corev1.PersistentVolumeClaimSpec{}, errors.Errorf("no volume claim templates found for statefulset %s", sfsName)
+			return claimTemplates{}, errors.Errorf("no volume claim templates found for statefulset %s", sfsName)
 		}
+		vcts := claimTemplates{}
+		found := false
 		for _, vct := range sfs.Spec.VolumeClaimTemplates {
-			if vct.Name == config.MongodDataVolClaimName {
-				return vct.Spec, nil
+			switch vct.Name {
+			case config.MongodDataVolClaimName:
+				vcts.data = vct.Spec
+				found = true
+			case config.MongodJournalVolClaimName:
+				vcts.journal = &vct.Spec
 			}
 		}
-		return corev1.PersistentVolumeClaimSpec{}, errors.Errorf("volume claim template %s not found", config.MongodDataVolClaimName)
+		if !found {
+			return claimTemplates{}, errors.Errorf("volume claim template %s not found", config.MongodDataVolClaimName)
+		}
+		return vcts, nil
+	}
+
+	podPVCs := func(podName string, vcts claimTemplates, snapshot *psmdbv1.SnapshotInfo, labels map[string]string) ([]pvcInfo, error) {
+		pvcs := []pvcInfo{{
+			pvcName:             config.MongodDataVolClaimName + "-" + podName,
+			volumeClaimTemplate: vcts.data,
+			snapshotName:        snapshot.SnapshotName,
+			labels:              labels,
+		}}
+		switch {
+		case vcts.journal != nil:
+			// recreated even without a journal snapshot, the live journal must not be replayed on restored data
+			pvcs = append(pvcs, pvcInfo{
+				pvcName:             config.MongodJournalVolClaimName + "-" + podName,
+				volumeClaimTemplate: *vcts.journal,
+				snapshotName:        snapshot.JournalSnapshotName,
+				labels:              labels,
+			})
+		case snapshot.JournalSnapshotName != "":
+			return nil, errors.Errorf("backup has a journal snapshot for replset %s but %s has no journalStorage", snapshot.ReplsetName, podName)
+		}
+		return pvcs, nil
 	}
 
 	// Collect all PVCs that need to be reconciled.
-	pvcs := make([]pvcInfo, 0)
+	allInfos := make([]replsetInfo, 0, len(replsets))
 	for _, rs := range replsets {
-		snapshot := backup.Status.Snapshots.GetSnapshotInfo(rs.Name)
+		pvcs := make([]pvcInfo, 0)
+		snapshot := backup.Status.Snapshots.GetSnapshotInfo(rs.MongoReplsetName())
 		if snapshot == nil {
 			return false, fmt.Errorf("no snapshots found for replset %s", rs.Name)
 		}
-		vct, err := getVolumeClaimTemplate(naming.MongodStatefulSetName(cluster, rs))
-		if err != nil {
-			return false, errors.Wrapf(err, "get volume claim template for statefulset %s", naming.MongodStatefulSetName(cluster, rs))
-		}
 
+		type component struct {
+			sts    string
+			size   int32
+			pod    func(int) string
+			labels map[string]string
+		}
 		labels := naming.PVCLabels(naming.ComponentMongod, rs.Name, cluster.Name)
 		if rs.ClusterRole == psmdbv1.ClusterRoleConfigSvr {
 			labels = naming.PVCLabels(psmdbv1.ConfigReplSetName, psmdbv1.ConfigReplSetName, cluster.Name)
 		}
-
-		for podIdx := int32(0); podIdx < rs.GetMongodSize(); podIdx++ {
-			pvcs = append(pvcs, pvcInfo{
-				pvcName:             config.MongodDataVolClaimName + "-" + rs.PodName(cluster, int(podIdx)),
-				volumeClaimTemplate: vct,
-				snapshotName:        snapshot.SnapshotName,
-				labels:              labels,
+		components := []component{{
+			sts:    naming.MongodStatefulSetName(cluster, rs),
+			size:   rs.GetMongodSize(),
+			pod:    func(i int) string { return rs.PodName(cluster, i) },
+			labels: labels,
+		}}
+		if rs.NonVoting.Enabled {
+			components = append(components, component{
+				sts:    naming.NonVotingStatefulSetName(cluster, rs),
+				size:   rs.NonVoting.Size,
+				pod:    func(i int) string { return naming.NonVotingPodName(cluster, rs, i) },
+				labels: naming.PVCLabels(naming.ComponentNonVoting, rs.Name, cluster.Name),
+			})
+		}
+		if rs.Hidden.Enabled {
+			components = append(components, component{
+				sts:    naming.HiddenStatefulSetName(cluster, rs),
+				size:   rs.Hidden.Size,
+				pod:    func(i int) string { return naming.HiddenPodName(cluster, rs, i) },
+				labels: naming.PVCLabels(naming.ComponentHidden, rs.Name, cluster.Name),
 			})
 		}
 
-		if rs.NonVoting.Enabled {
-			vct, err := getVolumeClaimTemplate(naming.NonVotingStatefulSetName(cluster, rs))
+		for _, c := range components {
+			vcts, err := getVolumeClaimTemplates(c.sts)
 			if err != nil {
-				return false, errors.Wrapf(err, "get volume claim template for statefulset %s", naming.NonVotingStatefulSetName(cluster, rs))
+				return false, errors.Wrapf(err, "get volume claim template for statefulset %s", c.sts)
 			}
-			for podIdx := int32(0); podIdx < rs.NonVoting.Size; podIdx++ {
-				pvcs = append(pvcs, pvcInfo{
-					pvcName:             config.MongodDataVolClaimName + "-" + naming.NonVotingPodName(cluster, rs, int(podIdx)),
-					volumeClaimTemplate: vct,
-					snapshotName:        snapshot.SnapshotName,
-					labels:              naming.PVCLabels(naming.ComponentNonVoting, rs.Name, cluster.Name),
-				})
+			for podIdx := range int(c.size) {
+				claims, err := podPVCs(c.pod(podIdx), vcts, snapshot, c.labels)
+				if err != nil {
+					return false, err
+				}
+				pvcs = append(pvcs, claims...)
 			}
 		}
-		if rs.Hidden.Enabled {
-			vct, err := getVolumeClaimTemplate(naming.HiddenStatefulSetName(cluster, rs))
-			if err != nil {
-				return false, errors.Wrapf(err, "get volume claim template for statefulset %s", naming.HiddenStatefulSetName(cluster, rs))
-			}
-			for podIdx := int32(0); podIdx < rs.Hidden.Size; podIdx++ {
-				pvcs = append(pvcs, pvcInfo{
-					pvcName:             config.MongodDataVolClaimName + "-" + naming.HiddenPodName(cluster, rs, int(podIdx)),
-					volumeClaimTemplate: vct,
-					snapshotName:        snapshot.SnapshotName,
-					labels:              naming.PVCLabels(naming.ComponentHidden, rs.Name, cluster.Name),
-				})
+		allInfos = append(allInfos, replsetInfo{rsName: rs.Name, pvcs: pvcs})
+	}
+
+	// Each replset is restored in parallel, but the PVCs within a replset are restored sequentially.
+	done := true
+	for _, rsPVCs := range allInfos {
+		for _, info := range rsPVCs.pvcs {
+			if ready, err := r.restorePVC(ctx, info.pvcName, info.labels, info.snapshotName,
+				info.volumeClaimTemplate, restore); err != nil {
+				return false, errors.Wrapf(err, "reconcile pvc %s for snapshot restore", info.pvcName)
+			} else if !ready {
+				log.Info("Waiting for PVC to be restored", "pvc", info.pvcName, "replset", rsPVCs.rsName)
+				done = false
+				break
 			}
 		}
 	}
 
-	// Rollout PVCs one-by-one.
-	for _, info := range pvcs {
-		if ready, err := r.restorePVC(ctx, info.pvcName, info.labels, info.snapshotName,
-			info.volumeClaimTemplate, restore); err != nil {
-			return false, errors.Wrapf(err, "reconcile pvc %s for snapshot restore", info.pvcName)
-		} else if !ready {
-			log.Info("Waiting for PVC to be restored", "pvc", info.pvcName)
-			return false, nil
-		}
+	if done {
+		meta.SetStatusCondition(&status.Conditions, metav1.Condition{
+			Type:    psmdbv1.ConditionReplsetPVCsRestoredFromSnapshot,
+			Status:  metav1.ConditionTrue,
+			Reason:  "AllPVCsRestoredFromSnapshot",
+			Message: "All pvcs have been restored from snapshot",
+		})
 	}
-
-	meta.SetStatusCondition(&status.Conditions, metav1.Condition{
-		Type:    psmdbv1.ConditionReplsetPVCsRestoredFromSnapshot,
-		Status:  metav1.ConditionTrue,
-		Reason:  "AllPVCsRestoredFromSnapshot",
-		Message: "All pvcs have been restored from snapshot",
-	})
-	return true, nil
+	return done, nil
 }
 
 func generatePVCFromSnapshot(
@@ -523,10 +630,12 @@ func generatePVCFromSnapshot(
 ) {
 	pvc.SetLabels(labels)
 	pvc.Spec = spec
-	pvc.Spec.DataSource = &corev1.TypedLocalObjectReference{
-		APIGroup: new(volumesnapshotv1.SchemeGroupVersion.Group),
-		Kind:     "VolumeSnapshot",
-		Name:     snapshotName,
+	if snapshotName != "" {
+		pvc.Spec.DataSource = &corev1.TypedLocalObjectReference{
+			APIGroup: new(volumesnapshotv1.SchemeGroupVersion.Group),
+			Kind:     "VolumeSnapshot",
+			Name:     snapshotName,
+		}
 	}
 	pvc.SetAnnotations(map[string]string{
 		naming.AnnotationRestoreName: restoreName,
@@ -542,10 +651,8 @@ func (r *ReconcilePerconaServerMongoDBRestore) restorePVC(
 	restore *psmdbv1.PerconaServerMongoDBRestore,
 ) (bool, error) {
 	observedPVC := &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      pvcName,
-			Namespace: restore.GetNamespace(),
-		},
+		Name:      pvcName,
+		Namespace: restore.GetNamespace(),
 	}
 
 	log := logf.FromContext(ctx)
@@ -713,10 +820,9 @@ func (r *ReconcilePerconaServerMongoDBRestore) awaitPBMRestoreFinish(
 	stdoutBuf := &bytes.Buffer{}
 	stderrBuf := &bytes.Buffer{}
 	err := retry.OnError(anotherOpBackoff, func(err error) bool {
-		return strings.Contains(err.Error(), "container is not created or running") ||
+		return isContainerUnavailableError(err) ||
 			strings.Contains(err.Error(), "error dialing backend: No agent available") ||
 			strings.Contains(err.Error(), "unable to upgrade connection") ||
-			strings.Contains(err.Error(), "container not found") ||
 			strings.Contains(err.Error(), "unmarshal PBM describe-restore output")
 	}, func() error {
 		stdoutBuf.Reset()
@@ -797,13 +903,14 @@ func (r *ReconcilePerconaServerMongoDBRestore) deleteStatefulSetsForSnapshotRest
 		}
 	}
 
+	// Foreground deletion keeps each statefulset, with its restore-in-progress annotation,
+	// until its pods are gone. Otherwise the cluster controller can recreate some statefulsets
+	// while old pods are still terminating and block on connecting to them.
 	for _, nn := range toDelete {
 		if err := r.client.Delete(ctx, &appsv1.StatefulSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      nn.Name,
-				Namespace: nn.Namespace,
-			},
-		}); client.IgnoreNotFound(err) != nil {
+			Name:      nn.Name,
+			Namespace: nn.Namespace,
+		}, client.PropagationPolicy(metav1.DeletePropagationForeground)); client.IgnoreNotFound(err) != nil {
 			return errors.Wrapf(err, "delete statefulset %s", nn.Name)
 		}
 	}
@@ -911,11 +1018,9 @@ func (r *ReconcilePerconaServerMongoDBRestore) createOrUpdateDBConfigSecret(
 		}
 
 		secret := corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      r.dbConfigSecretName(cluster, rs),
-				Namespace: cluster.Namespace,
-				Labels:    naming.ClusterLabels(cluster),
-			},
+			Name:      r.dbConfigSecretName(cluster, rs),
+			Namespace: cluster.Namespace,
+			Labels:    naming.ClusterLabels(cluster),
 			Data: map[string][]byte{
 				"db_config.yaml": dataBytes,
 			},

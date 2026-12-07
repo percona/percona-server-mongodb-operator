@@ -1,4 +1,8 @@
 * @hors @egegunes @pooknull @nmarukovich @gkech @mayankshah1607 @oksana-grishchenko
-/e2e-tests/ @jvpasinatto @eleo007 @valmiranogueira
-Jenkinsfile @jvpasinatto @eleo007 @valmiranogueira
+/e2e-tests/ @jvpasinatto @eleo007 @valmiranogueira @DhruthiKV
+Jenkinsfile @jvpasinatto @eleo007 @valmiranogueira @DhruthiKV
 
+AGENTS.md @hors @egegunes @pooknull @nmarukovich @gkech @mayankshah1607 @oksana-grishchenko @jvpasinatto @eleo007 @valmiranogueira @DhruthiKV @roman-lekh
+/.agents/ @hors @egegunes @pooknull @nmarukovich @gkech @mayankshah1607 @oksana-grishchenko @jvpasinatto @eleo007 @valmiranogueira @DhruthiKV @roman-lekh
+/.claude/ @hors @egegunes @pooknull @nmarukovich @gkech @mayankshah1607 @oksana-grishchenko @jvpasinatto @eleo007 @valmiranogueira @DhruthiKV @roman-lekh
+/docs/guidelines/ @hors @egegunes @pooknull @nmarukovich @gkech @mayankshah1607 @oksana-grishchenko @jvpasinatto @eleo007 @valmiranogueira @DhruthiKV @roman-lekh

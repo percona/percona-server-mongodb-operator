@@ -49,18 +49,12 @@ func StatefulSet(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, initImage, c
 		annotations[naming.AnnotationSSLInternalHash] = hash
 	}
 
-	volumes, claimTemplates := podVolumes(cr, rs, spec)
-
 	return &appsv1.StatefulSet{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "apps/v1",
-			Kind:       "StatefulSet",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      naming.SearchStatefulSetName(cr, rs),
-			Namespace: cr.Namespace,
-			Labels:    objectLabels,
-		},
+		APIVersion: "apps/v1",
+		Kind:       "StatefulSet",
+		Name:       naming.SearchStatefulSetName(cr, rs),
+		Namespace:  cr.Namespace,
+		Labels:     objectLabels,
 		Spec: appsv1.StatefulSetSpec{
 			ServiceName:          naming.SearchServiceName(cr, rs),
 			RevisionHistoryLimit: cr.Spec.RevisionHistoryLimit,
@@ -81,11 +75,11 @@ func StatefulSet(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, initImage, c
 					ImagePullSecrets: cr.Spec.ImagePullSecrets,
 					InitContainers:   psmdbInit.Containers(cr, initImage),
 					Containers:       []corev1.Container{mongotContainer(cr, spec)},
-					Volumes:          volumes,
+					Volumes:          podVolumes(cr, rs, spec),
 					SchedulerName:    cr.Spec.SchedulerName,
 				},
 			},
-			VolumeClaimTemplates: claimTemplates,
+			VolumeClaimTemplates: VolumeClaimTemplates(cr, rs),
 			UpdateStrategy: appsv1.StatefulSetUpdateStrategy{
 				Type: appsv1.RollingUpdateStatefulSetStrategyType,
 			},
@@ -101,6 +95,8 @@ func getSearchSpec(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) *api.Searc
 	// Deep-copy before applying overrides so per-replset values don't leak
 	// into cr.Spec.Search and get picked up by other replsets.
 	spec := cr.Spec.Search.DeepCopy()
+	// Keep storage requests shared with the CR, as in mongod claim templates.
+	spec.Storage = rs.SearchStorage(cr)
 
 	if rs == nil || rs.Search == nil {
 		return spec
@@ -109,9 +105,6 @@ func getSearchSpec(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) *api.Searc
 	overrides := rs.Search
 	if overrides.Size != nil {
 		spec.Size = *overrides.Size
-	}
-	if overrides.Storage != nil {
-		spec.Storage = overrides.Storage
 	}
 	if overrides.Resources != nil {
 		spec.Resources = *overrides.Resources
@@ -186,7 +179,7 @@ func mongotContainer(cr *api.PerconaServerMongoDB, search *api.SearchSpec) corev
 			MountPath: config.BinMountPath,
 		},
 		{
-			Name:      dataVolumeName,
+			Name:      DataVolumeName,
 			MountPath: dataMountPath,
 		},
 		{
@@ -246,11 +239,9 @@ func mongotContainer(cr *api.PerconaServerMongoDB, search *api.SearchSpec) corev
 // the override specifies no handler of its own.
 func mongotProbe(override *corev1.Probe) *corev1.Probe {
 	probe := &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{
-			HTTPGet: &corev1.HTTPGetAction{
-				Path: "/health",
-				Port: intstr.FromInt32(healthCheckPort),
-			},
+		HTTPGet: &corev1.HTTPGetAction{
+			Path: "/health",
+			Port: intstr.FromInt32(healthCheckPort),
 		},
 	}
 
@@ -266,36 +257,37 @@ func mongotProbe(override *corev1.Probe) *corev1.Probe {
 	return out
 }
 
-// podVolumes returns the pod-level Volumes and the StatefulSet's
-// VolumeClaimTemplates. The mongot data PVC is templated when the
-// effective storage spec points at a PersistentVolumeClaim; otherwise
-// it falls back to the inline EmptyDir / HostPath source, matching how
-// pkg/psmdb handles mongod's data volume.
-func podVolumes(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, search *api.SearchSpec) ([]corev1.Volume, []corev1.PersistentVolumeClaim) {
+// VolumeClaimTemplates builds the mongot data claim from the effective search storage,
+// including any per-replset override. Inline storage does not require a claim template.
+func VolumeClaimTemplates(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) []corev1.PersistentVolumeClaim {
+	storage := rs.SearchStorage(cr)
+	if storage == nil || storage.PersistentVolumeClaim.PersistentVolumeClaimSpec == nil {
+		return nil
+	}
+	return []corev1.PersistentVolumeClaim{
+		persistentVolumeClaim(DataVolumeName, cr.Namespace, storage),
+	}
+}
+
+// podVolumes returns the pod-level volumes. PVC storage is provided by
+// VolumeClaimTemplates; other storage uses an inline EmptyDir or HostPath.
+func podVolumes(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, search *api.SearchSpec) []corev1.Volume {
 	volumes := []corev1.Volume{
 		{
-			Name: config.BinVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{},
-			},
+			Name:     config.BinVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		},
 		{
 			Name: configVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: naming.SearchConfigMapName(cr, rs),
-					},
-				},
+			ConfigMap: &corev1.ConfigMapVolumeSource{
+				Name: naming.SearchConfigMapName(cr, rs),
 			},
 		},
 		{
 			Name: usersSecretVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName:  api.InternalUserSecretName(cr),
-					DefaultMode: new(secretFileMode),
-				},
+			Secret: &corev1.SecretVolumeSource{
+				SecretName:  api.InternalUserSecretName(cr),
+				DefaultMode: new(secretFileMode),
 			},
 		},
 	}
@@ -303,52 +295,39 @@ func podVolumes(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, search *api.S
 	if cr.TLSEnabled() {
 		volumes = append(volumes, corev1.Volume{
 			Name: "ssl",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName:  api.SSLInternalSecretName(cr),
-					DefaultMode: new(secretFileMode),
-					Optional:    &cr.Spec.Unsafe.TLS,
-				},
+			Secret: &corev1.SecretVolumeSource{
+				SecretName:  api.SSLInternalSecretName(cr),
+				DefaultMode: new(secretFileMode),
+				Optional:    &cr.Spec.Unsafe.TLS,
 			},
 		})
 	}
 
-	var claims []corev1.PersistentVolumeClaim
 	switch {
 	case search.Storage != nil && search.Storage.PersistentVolumeClaim.PersistentVolumeClaimSpec != nil:
-		claims = []corev1.PersistentVolumeClaim{
-			persistentVolumeClaim(dataVolumeName, cr.Namespace, search.Storage),
-		}
+		return volumes
 	case search.Storage != nil && (search.Storage.HostPath != nil || search.Storage.EmptyDir != nil):
 		volumes = append(volumes, corev1.Volume{
-			Name: dataVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				HostPath: search.Storage.HostPath,
-				EmptyDir: search.Storage.EmptyDir,
-			},
+			Name:     DataVolumeName,
+			HostPath: search.Storage.HostPath,
+			EmptyDir: search.Storage.EmptyDir,
 		})
 	default:
 		volumes = append(volumes, corev1.Volume{
-			Name: dataVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{},
-			},
+			Name:     DataVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		})
 	}
 
-	return volumes, claims
+	return volumes
 }
 
 func persistentVolumeClaim(name, namespace string, spec *api.VolumeSpec) corev1.PersistentVolumeClaim {
 	pvc := corev1.PersistentVolumeClaim{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       "PersistentVolumeClaim",
-			APIVersion: "v1",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
+		Kind:       "PersistentVolumeClaim",
+		APIVersion: "v1",
+		Name:       name,
+		Namespace:  namespace,
 	}
 
 	if spec.PersistentVolumeClaim.PersistentVolumeClaimSpec != nil {

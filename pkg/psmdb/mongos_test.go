@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/yaml"
 
@@ -20,6 +19,8 @@ import (
 )
 
 func TestMongosService(t *testing.T) {
+	t.Parallel()
+
 	tests := map[string]struct {
 		expose       api.Expose
 		podName      string
@@ -128,10 +129,8 @@ func TestMongosService(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr := &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cr",
-					Namespace: "test-ns",
-				},
+				Name:      "test-cr",
+				Namespace: "test-ns",
 				Spec: api.PerconaServerMongoDBSpec{
 					CRVersion: version.Version(),
 					Sharding: api.Sharding{
@@ -150,6 +149,8 @@ func TestMongosService(t *testing.T) {
 }
 
 func TestMongosContainer(t *testing.T) {
+	t.Parallel()
+
 	cr, err := readDefaultCR("test-cr", "test-ns")
 	assert.NoError(t, err)
 
@@ -170,17 +171,13 @@ func TestMongosContainer(t *testing.T) {
 	cr.Spec.Sharding.Mongos.EnvFrom = []corev1.EnvFromSource{
 		{
 			ConfigMapRef: &corev1.ConfigMapEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: "test-configmap",
-				},
+				Name:     "test-configmap",
 				Optional: new(false),
 			},
 		},
 		{
 			SecretRef: &corev1.SecretEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: "test-secret",
-				},
+				Name:     "test-secret",
 				Optional: new(true),
 			},
 		},
@@ -191,7 +188,7 @@ func TestMongosContainer(t *testing.T) {
 
 	// Basic container fields
 	assert.Equal(t, "mongos", container.Name)
-	assert.Equal(t, "perconalab/percona-server-mongodb-operator:main-mongod8.0", container.Image)
+	assert.Equal(t, "perconalab/percona-server-mongodb-operator:main-mongod8.3", container.Image)
 	assert.Equal(t, corev1.PullAlways, container.ImagePullPolicy)
 	assert.Equal(t, "/data/db", container.WorkingDir)
 
@@ -273,6 +270,8 @@ func readDefaultCR(name, namespace string) (*api.PerconaServerMongoDB, error) {
 }
 
 func TestMongosServiceAnnotations(t *testing.T) {
+	t.Parallel()
+
 	tests := map[string]struct {
 		expose              api.MongosExpose
 		svcName             string
@@ -331,10 +330,8 @@ func TestMongosServiceAnnotations(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr := &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cr",
-					Namespace: "test-ns",
-				},
+				Name:      "test-cr",
+				Namespace: "test-ns",
 				Spec: api.PerconaServerMongoDBSpec{
 					CRVersion: version.Version(),
 					Sharding: api.Sharding{
@@ -351,6 +348,8 @@ func TestMongosServiceAnnotations(t *testing.T) {
 }
 
 func TestMongosLogCollector(t *testing.T) {
+	t.Parallel()
+
 	cr, err := readDefaultCR("test-cr", "test-ns")
 	require.NoError(t, err)
 
@@ -422,6 +421,8 @@ func TestMongosLogCollector(t *testing.T) {
 }
 
 func TestMongosLogPVC(t *testing.T) {
+	t.Parallel()
+
 	mongosLabels := map[string]string{
 		"app.kubernetes.io/component":  "mongos",
 		"app.kubernetes.io/instance":   "test-cr",
@@ -533,10 +534,8 @@ func TestMongosLogPVC(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr := &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cr",
-					Namespace: "test-ns",
-				},
+				Name:      "test-cr",
+				Namespace: "test-ns",
 				Spec: api.PerconaServerMongoDBSpec{
 					CRVersion: version.Version(),
 					Sharding: api.Sharding{

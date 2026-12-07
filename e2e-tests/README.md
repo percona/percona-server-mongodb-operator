@@ -103,9 +103,7 @@ To schedule e2e workloads on nodes with a specific architecture, set `ARCH` when
 
 ```
 ARCH=arm64 ./e2e-tests/run
-ARCH=arm64 ./e2e-tests/init-deploy/run
-export ARCH=arm64
-./e2e-tests/init-deploy/run
+ARCH=arm64 make e2e-test TEST=init-deploy
 ```
 
 For GKE Arm nodes, this adds `kubernetes.io/arch: arm64` node selectors and the matching `kubernetes.io/arch=arm64:NoSchedule` toleration to test workloads. On GKE clusters where all current nodes are `arm64`, the tests enable this automatically.
@@ -118,27 +116,48 @@ Tests can also be run one-by-one. Prefer the make target (handles both Python an
 make e2e-test TEST=init-deploy
 ```
 
-HTML and JUnit reports are written to `e2e-tests/reports/` by default. Override or disable with `REPORT_OPTS`:
+HTML and JUnit reports are written to `e2e-tests/reports/` and Allure results to `e2e-tests/allure-results/` by default (see [Allure report](#allure-report)). Override or disable with `REPORT_OPTS`:
 
 ```
 make e2e-test TEST=init-deploy REPORT_OPTS=
 ```
 
-You can still invoke bash scripts directly (their names should be self-explanatory):
+Test environment variables (images, platform, versions, flags) are defined only in `init_env` in `e2e-tests/conftest.py`, so tests must run through pytest. Invoking a test's `run` script directly (e.g. `./e2e-tests/smart-update/run`) is no longer supported and exits with an error. Override any default by exporting it before running:
 
 ```
-./e2e-tests/init-deploy/run
-./e2e-tests/arbiter/run
-./e2e-tests/limits/run
-./e2e-tests/scaling/run
-./e2e-tests/demand-backup/run
-....
+IMAGE_MONGOD=perconalab/percona-server-mongodb-operator:main-mongod8.3 make e2e-test TEST=init-deploy
 ```
 
 Test execution produces excessive output. It is recommended to redirect the output to the file and analyze it later:
 ```
 ./e2e-tests/run >> /tmp/tests-run.out 2>&1
 ```
+
+## Running e2e tests on a PR from a comment
+
+PR checks run the PR suite of `e2e-tests/tests.yaml` on GKE (cluster-wide mode). A repository collaborator can choose what runs with a PR comment. Jenkins starts a build for the comment within seconds; comments from other users are ignored.
+
+| Comment | What runs |
+| ------- | --------- |
+| `/run arbiter limits` or `/run tests=arbiter,limits` | Only these tests, also when they already passed on this commit |
+| `/run group=backup` or `/run groups=backup,sharding` | The PR suite tests of these groups (`groups:` in `tests.yaml`) |
+| `/run arbiter groups=tls` | Tests and groups together |
+| `/retest` (or plain `/run`) | The tests that did not pass on this commit yet, like Build Now in Jenkins |
+
+Rules:
+
+- Only the first line of the comment counts, and it must start with the command. Text on the next lines is ignored.
+- Some names are both a test and a group (`pitr`, `storage`, `upgrade`, `users`): `/run pitr` runs one test, `/run group=pitr` runs the group.
+- A malformed comment (for example `/run Arbiter` or `/retest arbiter`) starts nothing and gets no reply. An unknown test or group name gets a reply on the PR and starts no tests.
+- A new build stops the build still running on the same PR. Use `/retest` afterwards to run what is left.
+- Editing a command comment starts a new build.
+
+Labels:
+
+- `only-targeted-e2e-tests`: push builds skip e2e tests. The required Jenkins check stays failed until a `/run` or `/retest` build passes on the PR's latest commit, so every new push needs a new run before merge. A push that changes only `.e2eignore` files (docs, README) keeps the previous green result.
+- `skip-e2e-tests`: push builds skip e2e tests, with no merge gate.
+
+A test that failed on a PR keeps the Jenkins check failed until it passes, also after new pushes and when a later `/run` of other tests passes. The test report comment lists these tests with a `/run` command to rerun them. Failures of tests that are no longer in the PR suite (renamed or removed) are ignored. The report also says when a build ran selected tests only.
 
 ## Python development setup
 
@@ -206,6 +225,56 @@ Run tests matching a pattern:
 uv run pytest e2e-tests/ -k "init"
 ```
 
+### Allure report
+
+`make e2e-test` writes Allure results to `e2e-tests/allure-results/`. Results from several runs add up in that folder; delete it to start a clean report.
+
+To view the report, install the [Allure 2 CLI](https://allurereport.org/docs/install/) (needs Java), then run:
+
+```
+make allure-report
+```
+
+It generates `e2e-tests/allure-report/` and opens it in a browser. History and trends are kept between runs of this target.
+
+What the report contains:
+
+* One Allure test per pytest test case, grouped by e2e test (the test directory). A bash test shows as one test without steps.
+* Steps from the shared helpers in `lib/` and `conftest.py` (deploy operator, apply CR, wait for pods, mongosh calls).
+* On failure: operator logs, Kubernetes resources, events, PBM status and mongod logs. For a bash test, also the last 1000 lines of the script output.
+* Secrets are masked in step titles, attachments and kubectl error messages, and in the failure diagnostics of the HTML report:
+  * the exact values of the users and storage Secrets of the test namespace, read when the test fails, wherever they appear (user names and values shorter than 8 characters stay visible);
+  * `user:password@host` and `pwd: ...`;
+  * `KEY=value` anywhere, and `key: value` at the start of a line or a JSON field, when the key names a password, secret, token, credentials or a key (for example `AWS_SECRET_ACCESS_KEY=`, `secretAccessKey:`, `tls.key:`);
+  * `--password ...`, `mongosh -p ...`, `Bearer ...`, `vault operator unseal ...`;
+  * AWS access key IDs, Vault and Grafana tokens, PEM private keys (from the BEGIN line on; a key cut before its BEGIN line is not masked).
+
+  Keys that only name a Secret (`secret`, `secretName`, `credentialsSecret`) stay visible, and so do values that are file paths under `/etc`, `/tmp` and similar roots, `<...>` placeholders and `$VAR` references. Not masked: the failure traceback (it shows the values of function arguments), positional arguments such as `admin:pass` passed to a script function, and multi-line YAML values.
+
+When adding code:
+
+* Mark a new shared helper as a step with `@step` from `lib.allure_support`. The title is formatted with the call arguments:
+
+  ```python
+  from lib.allure_support import step
+
+
+  @step("Wait for backup {backup_name} to be {target_state}")
+  def wait_backup(backup_name: str, target_state: str = "ready", timeout: int = 600) -> None: ...
+  ```
+
+* Link a test to Jira with `issue()` from `lib.allure_support`, not `@allure.issue` (it is untyped and fails `make py-check`):
+
+  ```python
+  from lib.allure_support import issue
+
+
+  @issue("K8SPSMDB-1753")
+  def test_upgrade(self) -> None: ...
+  ```
+
+* Attach text with `attach_text()`, which masks passwords, instead of `allure.attach()`.
+
 ## Using environment variables to customize the testing process
 
 ### Re-declaring default image names
@@ -213,16 +282,14 @@ uv run pytest e2e-tests/ -k "init"
 You can use environment variables to override the default images used for testing:
 
 * `IMAGE` - Percona Server for MongoDB Operator, `perconalab/percona-server-mongodb-operator:${GIT_BRANCH}` by default
-* `IMAGE_MONGOD` - mongod, `perconalab/percona-server-mongodb-operator:main-mongod8.0` by default
-* `IMAGE_MONGOD_CHAIN` - newline-separated mongod images used by upgrade tests; versions 6.0, 7.0, and 8.0 by default
+* `IMAGE_MONGOD` - mongod, `perconalab/percona-server-mongodb-operator:main-mongod8.3` by default
+* `IMAGE_MONGOD_CHAIN` - newline-separated mongod images used by upgrade tests; versions 7.0, 8.0, and 8.3 by default
 * `IMAGE_SEARCH` - Percona Search, `perconalab/percona-server-mongodb-operator:main-mongot` by default
 * `IMAGE_BACKUP` - backup, `perconalab/percona-server-mongodb-operator:main-backup` by default
-* `IMAGE_PMM_CLIENT` - PMM client, `percona/pmm-client:2.44.1-1` by default
-* `IMAGE_PMM_SERVER` - PMM server, `perconalab/pmm-server:dev-latest` by default
-* `IMAGE_PMM3_CLIENT` - PMM 3 client, `perconalab/pmm-client:3-dev-latest` by default
-* `IMAGE_PMM3_SERVER` - PMM 3 server, `perconalab/pmm-server:3-dev-latest` by default
+* `IMAGE_PMM_CLIENT` - PMM client, `perconalab/pmm-client:3-dev-latest` by default
+* `IMAGE_PMM_SERVER` - PMM server, `perconalab/pmm-server:3-dev-latest` by default
 * `IMAGE_LOGCOLLECTOR` - log collector, `perconalab/fluentbit:main-logcollector` by default
-* `IMAGE_CLUSTERSYNC` - cluster sync, `percona/percona-clustersync-mongodb:0.9.0` by default
+* `IMAGE_CLUSTERSYNC` - cluster sync, `percona/percona-clustersync-mongodb:1.0.0` by default
 
 `REGISTRY_NAME` changes the registry prefix for `percona/*` and `perconalab/*`
 images. It defaults to `docker.io`.
@@ -238,7 +305,16 @@ images. It defaults to `docker.io`.
 * `SKIP_BACKUPS_TO_AWS_GCP_AZURE` - skips cloud backup tests, `1` by default when cloud credentials are unavailable
 * `UPDATE_COMPARE_FILES=1` - replaces expected resource files with the current Kubernetes output
 * `OPERATOR_NS` - deploys the operator in a separate namespace
-* `CERT_MANAGER_VER`, `MINIO_VER`, `CHAOS_MESH_VER`, and `PMM_SERVER_VER` - override dependency versions
+* `CERT_MANAGER_VER`, `SEAWEEDFS_VER`, `CHAOS_MESH_VER`, and `PMM_SERVER_VER` - override dependency versions
+
+### Running several tests on one cluster
+
+The PR check in the `Jenkinsfile` runs several tests at the same time on each cluster. It sets these variables for each test; a serial run, local or in CI, does not set them and behaves as before.
+
+* `SHARED_CLUSTER=1` - other tests run on the same cluster. With `OPERATOR_NS` set, the test's operator gets its own namespace (`<test>-<hex>-op`), a ClusterRole and ClusterRoleBinding named after it, and `WATCH_NAMESPACE` set to the test namespace, so each test has its own operator and tests do not reconcile each other's clusters. Tests tagged `ownCluster` in `tests.yaml` run without it and keep the operator that watches all namespaces. One operator per test, rather than one cluster-wide operator for all tests on the cluster, keeps tests apart: tests restart, upgrade or kill their operator and read its logs, and one operator would reconcile all clusters through one queue (`MAX_CONCURRENT_RECONCILES` is 1 by default).
+* `E2E_NAMESPACE_OWNER` - `create_namespace` (bash) and the `create_namespace` / `create_infra` fixtures (pytest) label each namespace they create with `e2e.percona.com/owner=<value>`. After the test the runner deletes the namespaces with its label, so create test namespaces with these helpers.
+
+Which tests may share a cluster is set by `ownCluster` and `locks` in `tests.yaml`; `uv run e2e-tests/select_tests.py check-placement` finds tests that need them.
 
 ### Using automatic clean-up after testing
 
@@ -260,5 +336,5 @@ Making backups [on S3-compatible storage](https://www.percona.com/doc/kubernetes
 SKIP_BACKUPS_TO_AWS_GCP_AZURE=1
 ```
 
-The backups tests will use only [MinIO](https://min.io/) if this variable is declared,
-which is enough for local testing.
+The backups tests will use only the in-cluster [SeaweedFS](https://github.com/seaweedfs/seaweedfs)
+S3-compatible storage if this variable is declared, which is enough for local testing.

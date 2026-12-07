@@ -10,6 +10,9 @@ env:
   # github.repository as <account>/<repo>
   IMAGE_NAME: perconalab/percona-server-mongodb-operator
 
+  # Final image must stay below this RootFS layer count.
+  MAX_IMAGE_LAYERS: 40
+
 jobs:
   build:
     name: Build
@@ -19,10 +22,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Build an image from Dockerfile (linux/arm64)
         run: |
@@ -32,6 +35,17 @@ jobs:
           export DOCKER_DEFAULT_PLATFORM='linux/arm64'
           ./e2e-tests/build
 
+      - name: Check image layer count (linux/arm64)
+        run: |
+          image="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}-arm64"
+          layers=$(docker inspect --format='{{len .RootFS.Layers}}' "$image")
+          echo "$image has $layers layers (must be fewer than ${{ env.MAX_IMAGE_LAYERS }})"
+          if [ "$layers" -ge "${{ env.MAX_IMAGE_LAYERS }}" ]; then
+            echo "::error::Docker image $image has $layers layers, which is greater than ${{ env.MAX_IMAGE_LAYERS }} allowed by Openshift certification"
+            exit 1
+          fi
+
+
       - name: Build an image from Dockerfile (linux/amd64)
         run: |
           export IMAGE=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}-amd64
@@ -39,3 +53,13 @@ jobs:
           export DOCKER_SQUASH=0
           export DOCKER_DEFAULT_PLATFORM='linux/amd64'
           ./e2e-tests/build
+
+      - name: Check image layer count (linux/amd64)
+        run: |
+          image="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}-amd64"
+          layers=$(docker inspect --format='{{len .RootFS.Layers}}' "$image")
+          echo "$image has $layers layers (must be fewer than ${{ env.MAX_IMAGE_LAYERS }})"
+          if [ "$layers" -ge "${{ env.MAX_IMAGE_LAYERS }}" ]; then
+            echo "::error::Docker image $image has $layers layers, which is greater than ${{ env.MAX_IMAGE_LAYERS }} allowed by Openshift certification"
+            exit 1
+          fi

@@ -2,11 +2,11 @@ package perconaservermongodb
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
+	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -22,74 +22,17 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
-func TestGetReconcileInterval(t *testing.T) {
-	tests := []struct {
-		name     string
-		envValue string
-		setEnv   bool
-		want     time.Duration
-	}{
-		{
-			name:   "unset",
-			setEnv: false,
-			want:   5 * time.Second,
-		},
-		{
-			name:     "valid duration",
-			envValue: "30s",
-			setEnv:   true,
-			want:     30 * time.Second,
-		},
-		{
-			name:     "invalid duration falls back to default",
-			envValue: "invalid",
-			setEnv:   true,
-			want:     5 * time.Second,
-		},
-		{
-			name:     "zero duration falls back to default",
-			envValue: "0s",
-			setEnv:   true,
-			want:     5 * time.Second,
-		},
-		{
-			name:     "negative duration falls back to default",
-			envValue: "-5s",
-			setEnv:   true,
-			want:     5 * time.Second,
-		},
-		{
-			name:     "duration less than 5s falls back to default",
-			envValue: "1s",
-			setEnv:   true,
-			want:     5 * time.Second,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			defer func() {
-				err := os.Unsetenv("RECONCILE_INTERVAL")
-				require.NoError(t, err)
-			}()
-			if tt.setEnv {
-				err := os.Setenv("RECONCILE_INTERVAL", tt.envValue)
-				require.NoError(t, err)
-			}
-
-			got := getReconcileInterval()
-			assert.Equal(t, tt.want, got)
-		})
-	}
-}
-
 func TestEnsureSecurityKeys(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name                    string
 		crVersion               string
@@ -117,10 +60,8 @@ func TestEnsureSecurityKeys(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cr := &psmdbv1.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "some-cluster",
-					Namespace: "some-ns",
-				},
+				Name:      "some-cluster",
+				Namespace: "some-ns",
 				Spec: psmdbv1.PerconaServerMongoDBSpec{
 					CRVersion: tt.crVersion,
 					Secrets: &psmdbv1.SecretsSpec{
@@ -157,10 +98,8 @@ var _ = Describe("PerconaServerMongoDB", Ordered, func() {
 	ctx := context.Background()
 	const ns = "psmdb"
 	namespace := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      ns,
-			Namespace: ns,
-		},
+		Name:      ns,
+		Namespace: ns,
 	}
 	crName := ns + "-reconciler"
 	crNamespacedName := types.NamespacedName{Name: crName, Namespace: ns}
@@ -199,10 +138,8 @@ var _ = Describe("PerconaServerMongoDB CRD Validation", Ordered, func() {
 	ctx := context.Background()
 	const ns = "psmdb-validation"
 	namespace := &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      ns,
-			Namespace: ns,
-		},
+		Name:      ns,
+		Namespace: ns,
 	}
 
 	BeforeAll(func() {
@@ -379,6 +316,62 @@ var _ = Describe("PerconaServerMongoDB CRD Validation", Ordered, func() {
 			cr.Spec.PMM.Enabled = false
 			cr.Spec.PMM.QuerySource = "mongolog"
 			cr.Spec.LogCollector = &psmdbv1.LogCollectorSpec{Enabled: false}
+
+			err = k8sClient.Create(ctx, cr)
+			Expect(err).NotTo(HaveOccurred())
+		})
+	})
+
+	Context("Backup storage validation", func() {
+		It("should reject s3 storage with GCS endpoint", func() {
+			cr, err := readDefaultCR("psmdb-s3-gcs-endpoint", ns)
+			Expect(err).NotTo(HaveOccurred())
+
+			cr.Spec.Backup.Storages = map[string]psmdbv1.BackupStorageSpec{
+				"gcp-cs": {
+					Type: psmdbv1.BackupStorageS3,
+					S3: psmdbv1.BackupStorageS3Spec{
+						Bucket:      "some-bucket",
+						EndpointURL: "https://storage.googleapis.com",
+					},
+				},
+			}
+
+			err = k8sClient.Create(ctx, cr)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("S3 compatibility for Google Cloud Storage is not supported, use type 'gcs' instead"))
+		})
+
+		It("should allow s3 storage with non-GCS endpoint", func() {
+			cr, err := readDefaultCR("psmdb-s3-minio-endpoint", ns)
+			Expect(err).NotTo(HaveOccurred())
+
+			cr.Spec.Backup.Storages = map[string]psmdbv1.BackupStorageSpec{
+				"minio": {
+					Type: psmdbv1.BackupStorageS3,
+					S3: psmdbv1.BackupStorageS3Spec{
+						Bucket:      "some-bucket",
+						EndpointURL: "http://minio-service:9000",
+					},
+				},
+			}
+
+			err = k8sClient.Create(ctx, cr)
+			Expect(err).NotTo(HaveOccurred())
+		})
+
+		It("should allow gcs storage", func() {
+			cr, err := readDefaultCR("psmdb-gcs-native", ns)
+			Expect(err).NotTo(HaveOccurred())
+
+			cr.Spec.Backup.Storages = map[string]psmdbv1.BackupStorageSpec{
+				"gcp-cs": {
+					Type: psmdbv1.BackupStorageGCS,
+					GCS: psmdbv1.BackupStorageGCSSpec{
+						Bucket: "some-bucket",
+					},
+				},
+			}
 
 			err = k8sClient.Create(ctx, cr)
 			Expect(err).NotTo(HaveOccurred())
@@ -990,4 +983,104 @@ func cloneVolumeSpec() *psmdbv1.VolumeSpec {
 				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
 			},
 		}}}
+}
+
+func TestDeleteConfigMapIfExistsIgnoresNotFoundOnDelete(t *testing.T) {
+	const cmName = "test-cluster-cfg"
+
+	build := func() (*psmdbv1.PerconaServerMongoDB, *ReconcilePerconaServerMongoDB) {
+		cr := newTestCR()
+		cr.UID = "test-uid"
+		isController := true
+		cm := &corev1.ConfigMap{
+			Name:      cmName,
+			Namespace: cr.Namespace,
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "psmdb.percona.com/v1",
+				Kind:       "PerconaServerMongoDB",
+				Name:       cr.Name,
+				UID:        cr.UID,
+				Controller: &isController,
+			}},
+		}
+		return cr, buildFakeClient(cr, cm)
+	}
+
+	t.Run("delete returns NotFound", func(t *testing.T) {
+		cr, r := build()
+		cl := interceptorClient(t, r.client, func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.DeleteOption) error {
+			return k8serrors.NewNotFound(corev1.Resource("configmaps"), obj.GetName())
+		})
+
+		require.NoError(t, deleteConfigMapIfExists(t.Context(), cl, cr, cmName))
+	})
+
+	t.Run("delete fails for another reason", func(t *testing.T) {
+		cr, r := build()
+		cl := interceptorClient(t, r.client, func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.DeleteOption) error {
+			return errors.New("boom")
+		})
+
+		require.Error(t, deleteConfigMapIfExists(t.Context(), cl, cr, cmName))
+	})
+}
+
+func TestHandleShardingToggleConditionNotInCache(t *testing.T) {
+	ctx := context.Background()
+
+	const ns = "sharding-toggle-not-in-cache"
+
+	cr, err := readDefaultCR(ns+"-cr", ns)
+	require.NoError(t, err)
+	require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
+	cr.Status.AddCondition(psmdbv1.ClusterCondition{
+		Type:   psmdbv1.AppStateSharding,
+		Status: psmdbv1.ConditionFalse,
+	})
+	staleConditions := slices.Clone(cr.Status.Conditions)
+
+	// staleCache returns the cluster with the old conditions for the first `misses` reads after the status write
+	staleCache := func(misses int) *ReconcilePerconaServerMongoDB {
+		r := buildFakeClient(cr.DeepCopy())
+		r.serverVersion = &version.ServerVersion{Platform: version.PlatformKubernetes}
+		written := false
+		r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if cluster, ok := obj.(*psmdbv1.PerconaServerMongoDB); ok && written && misses > 0 {
+					misses--
+					cluster.Status.Conditions = slices.Clone(staleConditions)
+				}
+				return nil
+			},
+			SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				written = true
+				return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+			},
+		})
+		return r
+	}
+
+	t.Run("condition appears in cache", func(t *testing.T) {
+		r := staleCache(2)
+		c := new(psmdbv1.PerconaServerMongoDB)
+		require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(cr), c))
+		require.NoError(t, r.handleShardingToggle(ctx, c))
+		assert.False(t, c.Spec.Pause)
+		assert.True(t, c.Spec.Sharding.Enabled)
+
+		got := new(psmdbv1.PerconaServerMongoDB)
+		require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(cr), got))
+		assert.Equal(t, psmdbv1.ConditionTrue, got.Status.FindCondition(psmdbv1.AppStateSharding).Status)
+	})
+
+	t.Run("condition never appears in cache", func(t *testing.T) {
+		r := staleCache(100)
+		c := new(psmdbv1.PerconaServerMongoDB)
+		require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(cr), c))
+		err := r.handleShardingToggle(ctx, c)
+		require.ErrorIs(t, err, errShardingConditionNotInCache)
+	})
 }

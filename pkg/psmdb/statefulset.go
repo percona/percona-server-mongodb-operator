@@ -23,19 +23,16 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector/logrotate"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/pmm"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 )
 
 // NewStatefulSet returns a StatefulSet object configured for a name
 func NewStatefulSet(name, namespace string) *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{
-		TypeMeta: metav1.TypeMeta{
-			APIVersion: "apps/v1",
-			Kind:       "StatefulSet",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
+		APIVersion: "apps/v1",
+		Kind:       "StatefulSet",
+		Name:       name,
+		Namespace:  namespace,
 	}
 }
 
@@ -54,6 +51,37 @@ const (
 // context requests a read-only root filesystem.
 func readOnlyRootFilesystemEnabled(sc *corev1.SecurityContext) bool {
 	return sc != nil && sc.ReadOnlyRootFilesystem != nil && *sc.ReadOnlyRootFilesystem
+}
+
+// hasVolume reports whether a volume with the given name is already present in
+// the slice, so the shared /tmp emptyDir is not added more than once.
+func hasVolume(volumes []corev1.Volume, name string) bool {
+	for i := range volumes {
+		if volumes[i].Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// AddPMMTmpVolume mounts the shared writable /tmp emptyDir into the pmm
+// container and adds the volume to the pod when the PMM sidecar runs with a
+// read-only root filesystem. It returns the (possibly updated) volumes slice.
+func AddPMMTmpVolume(cr *api.PerconaServerMongoDB, pmmC *corev1.Container, volumes []corev1.Volume) []corev1.Volume {
+	if pmmC == nil || !pmm.TmpVolumeRequired(cr) {
+		return volumes
+	}
+	pmmC.VolumeMounts = append(pmmC.VolumeMounts, corev1.VolumeMount{
+		Name:      tmpVolumeName,
+		MountPath: tmpMountPath,
+	})
+	if !hasVolume(volumes, tmpVolumeName) {
+		volumes = append(volumes, corev1.Volume{
+			Name:     tmpVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
+		})
+	}
+	return volumes
 }
 
 // needsTmpVolume reports whether a shared writable /tmp emptyDir must be added
@@ -127,8 +155,37 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 	containerEnvFrom := group.EnvFrom
 	livenessProbe := group.LivenessProbe
 	readinessProbe := group.ReadinessProbe
+	startupProbe := group.StartupProbe
 	configName := group.ConfigName
 	logCollectionConfigName := logcollector.ConfigMapName(cr.Name)
+
+	// vpaKey is the status.vpaStatus key for this component, empty when VPA does
+	// not manage it (the arbiter has no VPA configuration).
+	vpaKey := naming.VPAStatusKey(replset.Name, group.Component)
+
+	logPVC := replset.LogPVC(cr, group.Component)
+	logVol := config.MongodLogVolume()
+	var mongodLogVol *config.LogVolume
+	if logPVC != nil {
+		logVol = config.MongodPVCLogVolume()
+		mongodLogVol = &logVol
+	}
+
+	journalPVC := replset.JournalPVC(cr, group.Component)
+	var journalMount *corev1.VolumeMount
+	if journalPVC != nil {
+		journalMount = &corev1.VolumeMount{
+			Name:      config.MongodJournalVolClaimName,
+			MountPath: config.MongodContainerJournalDir,
+		}
+	}
+
+	// Resources come from what the operator committed for this component when VPA
+	// is managing it, and from the declared spec otherwise. The operator never
+	// writes resources back into spec.
+	if vpaKey != "" {
+		resources = cr.VPAResources(vpaKey, resources)
+	}
 
 	customLabels := make(map[string]string, len(ls))
 	maps.Copy(customLabels, ls)
@@ -143,10 +200,8 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 
 	volumes := []corev1.Volume{
 		{
-			Name: config.BinVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{},
-			},
+			Name:     config.BinVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		},
 	}
 
@@ -154,12 +209,10 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 		volumes = append([]corev1.Volume{
 			{
 				Name: cr.Spec.Secrets.GetInternalKey(cr),
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						DefaultMode: &secretFileMode,
-						SecretName:  cr.Spec.Secrets.GetInternalKey(cr),
-						Optional:    &fvar,
-					},
+				Secret: &corev1.SecretVolumeSource{
+					DefaultMode: &secretFileMode,
+					SecretName:  cr.Spec.Secrets.GetInternalKey(cr),
+					Optional:    &fvar,
 				},
 			},
 		}, volumes...)
@@ -167,10 +220,8 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 
 	if cr.CompareVersion("1.21.0") >= 0 {
 		volumes = append(volumes, corev1.Volume{
-			Name: config.MongoshHomeVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{},
-			},
+			Name:     config.MongoshHomeVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		})
 	}
 
@@ -179,10 +230,8 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 	// volumeMounts are added to the respective containers below.
 	if needsTmpVolume(cr, containerSecurityContext) {
 		volumes = append(volumes, corev1.Volume{
-			Name: tmpVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{},
-			},
+			Name:     tmpVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		})
 	}
 
@@ -216,12 +265,10 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 				volumes,
 				corev1.Volume{
 					Name: cr.Spec.Secrets.Vault,
-					VolumeSource: corev1.VolumeSource{
-						Secret: &corev1.SecretVolumeSource{
-							DefaultMode: &secretFileMode,
-							SecretName:  cr.Spec.Secrets.Vault,
-							Optional:    &fvar,
-						},
+					Secret: &corev1.SecretVolumeSource{
+						DefaultMode: &secretFileMode,
+						SecretName:  cr.Spec.Secrets.Vault,
+						Optional:    &fvar,
 					},
 				},
 			)
@@ -230,12 +277,10 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 				volumes,
 				corev1.Volume{
 					Name: cr.Spec.Secrets.EncryptionKey,
-					VolumeSource: corev1.VolumeSource{
-						Secret: &corev1.SecretVolumeSource{
-							DefaultMode: &secretFileMode,
-							SecretName:  cr.Spec.Secrets.EncryptionKey,
-							Optional:    &fvar,
-						},
+					Secret: &corev1.SecretVolumeSource{
+						DefaultMode: &secretFileMode,
+						SecretName:  cr.Spec.Secrets.EncryptionKey,
+						Optional:    &fvar,
 					},
 				},
 			)
@@ -251,9 +296,12 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 		useConfigFile:            configs.MongoDConf.Type.IsUsable(),
 		livenessProbe:            livenessProbe,
 		readinessProbe:           readinessProbe,
+		startupProbe:             startupProbe,
 		containerSecurityContext: containerSecurityContext,
 		containerEnv:             containerEnv,
 		containerEnvFrom:         containerEnvFrom,
+		logVolume:                mongodLogVol,
+		journalMount:             journalMount,
 	}
 	c, err := container(ctx, cr, params)
 	if err != nil {
@@ -263,6 +311,12 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 	initContainers := psmdbInit.Containers(cr, initImage)
 	for i := range initContainers {
 		initContainers[i].Resources = c.Resources
+	}
+
+	if journalPVC != nil {
+		migration := psmdbInit.JournalMigrationContainer(cr, containerSecurityContext)
+		migration.Resources = c.Resources
+		initContainers = append(initContainers, migration)
 	}
 
 	containers, ok := multiAZ.WithSidecars(c)
@@ -283,12 +337,10 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 
 	sslVolume := corev1.Volume{
 		Name: "ssl",
-		VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{
-				SecretName:  api.SSLSecretName(cr),
-				Optional:    &cr.Spec.Unsafe.TLS,
-				DefaultMode: &secretFileMode,
-			},
+		Secret: &corev1.SecretVolumeSource{
+			SecretName:  api.SSLSecretName(cr),
+			Optional:    &cr.Spec.Unsafe.TLS,
+			DefaultMode: &secretFileMode,
 		},
 	}
 
@@ -299,20 +351,16 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 		sslVolume,
 		corev1.Volume{
 			Name: "ssl-internal",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName:  api.SSLInternalSecretName(cr),
-					Optional:    &t,
-					DefaultMode: &secretFileMode,
-				},
+			Secret: &corev1.SecretVolumeSource{
+				SecretName:  api.SSLInternalSecretName(cr),
+				Optional:    &t,
+				DefaultMode: &secretFileMode,
 			},
 		},
 		corev1.Volume{
 			Name: "users-secret-file",
-			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{
-					SecretName: api.InternalUserSecretName(cr),
-				},
+			Secret: &corev1.SecretVolumeSource{
+				SecretName: api.InternalUserSecretName(cr),
 			},
 		},
 	)
@@ -321,19 +369,15 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 			volumes,
 			corev1.Volume{
 				Name: config.LDAPTLSVolClaimName,
-				VolumeSource: corev1.VolumeSource{
-					Secret: &corev1.SecretVolumeSource{
-						SecretName:  cr.Spec.Secrets.LDAPSecret,
-						Optional:    &t,
-						DefaultMode: &secretFileMode,
-					},
+				Secret: &corev1.SecretVolumeSource{
+					SecretName:  cr.Spec.Secrets.LDAPSecret,
+					Optional:    &t,
+					DefaultMode: &secretFileMode,
 				},
 			},
 			corev1.Volume{
-				Name: config.LDAPConfVolClaimName,
-				VolumeSource: corev1.VolumeSource{
-					EmptyDir: &corev1.EmptyDirVolumeSource{},
-				},
+				Name:     config.LDAPConfVolClaimName,
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
 			},
 		)
 	}
@@ -343,10 +387,8 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 			volumes,
 			[]corev1.Volume{
 				{
-					Name: config.MongodDataVolClaimName,
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{},
-					},
+					Name:     config.MongodDataVolClaimName,
+					EmptyDir: &corev1.EmptyDirVolumeSource{},
 				},
 			}...,
 		)
@@ -366,21 +408,26 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 			volumes = append(
 				volumes,
 				corev1.Volume{
-					Name: config.MongodDataVolClaimName,
-					VolumeSource: corev1.VolumeSource{
-						HostPath: volumeSpec.HostPath,
-						EmptyDir: volumeSpec.EmptyDir,
-					},
+					Name:     config.MongodDataVolClaimName,
+					HostPath: volumeSpec.HostPath,
+					EmptyDir: volumeSpec.EmptyDir,
 				},
 			)
 		}
 
 		if cr.Spec.Backup.Enabled {
+			if cr.CompareVersion("1.24.0") >= 0 && cr.TLSEnabled() {
+				volumes = append(volumes, PBMClientTLSVolume(cr))
+			}
 			rsName := replset.Name
 			if name, err := replset.CustomReplsetName(); err == nil {
 				rsName = name
 			}
-			containers = append(containers, backupAgentContainer(ctx, cr, rsName, replset.GetPort(), cr.TLSEnabled(), secrets.SSLSecret))
+			backupC := backupAgentContainer(ctx, cr, rsName, replset.GetPort(), cr.TLSEnabled(), secrets.SSLSecret)
+			if journalMount != nil {
+				backupC.VolumeMounts = append(backupC.VolumeMounts, *journalMount)
+			}
+			containers = append(containers, backupC)
 
 			if cr.CompareVersion("1.22.0") >= 0 && cr.Spec.Backup.HookScript.Specified() {
 				name := cr.Spec.Backup.HookScript.ConfigMapRef.Name
@@ -389,13 +436,9 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 				}
 				volumes = append(volumes, corev1.Volume{
 					Name: config.PBMHookscriptVolClaimName,
-					VolumeSource: corev1.VolumeSource{
-						ConfigMap: &corev1.ConfigMapVolumeSource{
-							LocalObjectReference: corev1.LocalObjectReference{
-								Name: name,
-							},
-							Optional: new(true),
-						},
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						Name:     name,
+						Optional: new(true),
 					},
 				})
 			}
@@ -403,11 +446,29 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 
 		pmmC := pmm.Container(ctx, cr, secrets.UsersSecret, replset.GetPort(), cr.Spec.PMM.MongodParams)
 		if pmmC != nil {
+			volumes = AddPMMTmpVolume(cr, pmmC, volumes)
+			if mongodLogVol != nil {
+				pmmC.VolumeMounts = append(pmmC.VolumeMounts, corev1.VolumeMount{
+					Name:      mongodLogVol.Name,
+					MountPath: mongodLogVol.MountPath,
+					ReadOnly:  true,
+				})
+			}
 			containers = append(containers, *pmmC)
 		}
 
+		if journalPVC != nil {
+			volumeClaimTemplates = append(volumeClaimTemplates,
+				extraPVC(cr, config.MongodJournalVolClaimName, journalPVC))
+		}
+
+		if logPVC != nil {
+			volumeClaimTemplates = append(volumeClaimTemplates,
+				extraPVC(cr, config.MongodLogVolClaimName, logPVC))
+		}
+
 		if cr.CompareVersion("1.21.0") >= 0 {
-			logCollectorCs, err := logcollector.Containers(cr, replset.GetPort(), config.MongodLogVolume())
+			logCollectorCs, err := logcollector.Containers(cr, replset.GetPort(), logVol)
 			if err != nil {
 				log.Error(err, "error preparing logcollector containers")
 			}
@@ -422,13 +483,9 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 		}
 		volumes = append(volumes, corev1.Volume{
 			Name: config.HookscriptVolClaimName,
-			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{
-						Name: name,
-					},
-					Optional: new(true),
-				},
+			ConfigMap: &corev1.ConfigMapVolumeSource{
+				Name:     name,
+				Optional: new(true),
 			},
 		})
 	}
@@ -511,10 +568,8 @@ func logRotateConfigVolume(configs StatefulConfigParams, cr *api.PerconaServerMo
 	if len(logrotateConfigVolumeProjections) > 0 {
 		return &corev1.Volume{
 			Name: logrotate.VolumeName,
-			VolumeSource: corev1.VolumeSource{
-				Projected: &corev1.ProjectedVolumeSource{
-					Sources: logrotateConfigVolumeProjections,
-				},
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: logrotateConfigVolumeProjections,
 			},
 		}
 	}
@@ -571,10 +626,8 @@ func backupAgentContainer(ctx context.Context, cr *api.PerconaServerMongoDB, rep
 				Name: "PBM_AGENT_MONGODB_USERNAME",
 				ValueFrom: &corev1.EnvVarSource{
 					SecretKeyRef: &corev1.SecretKeySelector{
-						Key: "MONGODB_BACKUP_USER_ESCAPED",
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: usersSecretName,
-						},
+						Key:      "MONGODB_BACKUP_USER_ESCAPED",
+						Name:     usersSecretName,
 						Optional: &fvar,
 					},
 				},
@@ -583,10 +636,8 @@ func backupAgentContainer(ctx context.Context, cr *api.PerconaServerMongoDB, rep
 				Name: "PBM_AGENT_MONGODB_PASSWORD",
 				ValueFrom: &corev1.EnvVarSource{
 					SecretKeyRef: &corev1.SecretKeySelector{
-						Key: "MONGODB_BACKUP_PASSWORD_ESCAPED",
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: usersSecretName,
-						},
+						Key:      "MONGODB_BACKUP_PASSWORD_ESCAPED",
+						Name:     usersSecretName,
 						Optional: &fvar,
 					},
 				},
@@ -628,10 +679,14 @@ func backupAgentContainer(ctx context.Context, cr *api.PerconaServerMongoDB, rep
 	if cr.Spec.Sharding.Enabled {
 		c.Env = append(c.Env, corev1.EnvVar{Name: "SHARDED", Value: "TRUE"})
 	}
+	if cr.CompareVersion("1.24.0") >= 0 && tlsEnabled {
+		c.VolumeMounts = append(c.VolumeMounts, PBMClientTLSVolumeMount())
+		c.Env = append(c.Env, corev1.EnvVar{Name: "PBM_AGENT_TLS_DIR", Value: naming.PBMClientTLSDirectory})
+	}
 
 	mongoDBURI := "mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@$(POD_NAME)"
 	if cr.CompareVersion("1.20.0") >= 0 {
-		mongoDBURI = BuildMongoDBURI(ctx, tlsEnabled, sslSecret)
+		mongoDBURI = BuildMongoDBURI(ctx, cr, tlsEnabled, sslSecret)
 	}
 
 	c.Env = append(c.Env, []corev1.EnvVar{
@@ -674,6 +729,20 @@ func backupAgentContainer(ctx context.Context, cr *api.PerconaServerMongoDB, rep
 	}
 
 	return c
+}
+
+func PBMClientTLSVolume(cr *api.PerconaServerMongoDB) corev1.Volume {
+	return corev1.Volume{
+		Name: naming.PBMClientTLSVolumeName,
+		Secret: &corev1.SecretVolumeSource{
+			SecretName:  tls.CertificatePBMClient(cr).SecretName(),
+			DefaultMode: &secretFileMode,
+		},
+	}
+}
+
+func PBMClientTLSVolumeMount() corev1.VolumeMount {
+	return corev1.VolumeMount{Name: naming.PBMClientTLSVolumeName, MountPath: naming.PBMClientTLSDirectory, ReadOnly: true}
 }
 
 func AWSSDKChecksumEnvVars() []corev1.EnvVar {
@@ -744,15 +813,19 @@ func OCIResourcePrincipalEnvVars(cr *api.PerconaServerMongoDB) []corev1.EnvVar {
 	}
 }
 
-func BuildMongoDBURI(ctx context.Context, tlsEnabled bool, sslSecret *corev1.Secret) string {
+func BuildMongoDBURI(ctx context.Context, cr *api.PerconaServerMongoDB, tlsEnabled bool, sslSecret *corev1.Secret) string {
 	uri := "mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)"
 	if tlsEnabled {
 		if ok := sslSecretDataExist(ctx, sslSecret); ok {
-			// the certificate tmp/tls.pem is created on the fly during the execution of build/pbm-entry.sh
-			uri += fmt.Sprintf(
-				"/?tls=true&tlsCertificateKeyFile=/tmp/tls.pem&tlsCAFile=%s/ca.crt&tlsInsecure=true",
-				config.SSLDir,
-			)
+			// the PEM file is created on the fly during the execution of build/pbm-entry.sh
+			pemFile := "/tmp/tls.pem"
+			if cr.CompareVersion("1.24.0") >= 0 {
+				pemFile = naming.PBMClientTLSPEMFile
+			}
+			uri += fmt.Sprintf("/?tls=true&tlsCertificateKeyFile=%s&tlsCAFile=%s/ca.crt", pemFile, config.SSLDir)
+			if cr.InvalidCertificatesAllowed() {
+				uri += "&tlsInsecure=true"
+			}
 		}
 	}
 	return uri
@@ -786,19 +859,28 @@ func sslSecretDataExist(ctx context.Context, secret *corev1.Secret) bool {
 // PersistentVolumeClaim returns a Persistent Volume Claims for Mongod pod
 func PersistentVolumeClaim(name, namespace string, spec *api.VolumeSpec) corev1.PersistentVolumeClaim {
 	pvc := corev1.PersistentVolumeClaim{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       "PersistentVolumeClaim",
-			APIVersion: "v1",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
+		Kind:       "PersistentVolumeClaim",
+		APIVersion: "v1",
+		Name:       name,
+		Namespace:  namespace,
 	}
 
 	if spec.PersistentVolumeClaim.PersistentVolumeClaimSpec != nil {
 		pvc.Spec = *spec.PersistentVolumeClaim.PersistentVolumeClaimSpec
 	}
+	return pvc
+}
+
+func extraPVC(cr *api.PerconaServerMongoDB, name string, storage *api.PVCSpec) corev1.PersistentVolumeClaim {
+	pvc := corev1.PersistentVolumeClaim{
+		Name:      name,
+		Namespace: cr.Namespace,
+	}
+
+	if storage.PersistentVolumeClaimSpec != nil {
+		pvc.Spec = *storage.PersistentVolumeClaimSpec
+	}
+
 	return pvc
 }
 
@@ -901,9 +983,7 @@ func getCAVolumes(cas []api.SecretKeySelector) []corev1.Volume {
 	for i, ca := range cas {
 		sources = append(sources, corev1.VolumeProjection{
 			Secret: &corev1.SecretProjection{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: ca.Name,
-				},
+				Name: ca.Name,
 				Items: []corev1.KeyToPath{
 					// Items field ensures only the specified key is mounted.
 					// This prevents mounting server certificates (tls.crt) or
@@ -920,17 +1000,13 @@ func getCAVolumes(cas []api.SecretKeySelector) []corev1.Volume {
 	return []corev1.Volume{
 		{
 			Name: naming.BackupStorageCAInputVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				Projected: &corev1.ProjectedVolumeSource{
-					Sources: sources,
-				},
+			Projected: &corev1.ProjectedVolumeSource{
+				Sources: sources,
 			},
 		},
 		{
-			Name: naming.BackupStorageCAFileVolumeName,
-			VolumeSource: corev1.VolumeSource{
-				EmptyDir: &corev1.EmptyDirVolumeSource{},
-			},
+			Name:     naming.BackupStorageCAFileVolumeName,
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
 		},
 	}
 }

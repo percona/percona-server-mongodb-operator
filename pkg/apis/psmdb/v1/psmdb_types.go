@@ -21,8 +21,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/sets"
 	k8sversion "k8s.io/apimachinery/pkg/version"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -108,6 +108,7 @@ type PerconaServerMongoDBSpec struct {
 	EnableExternalVolumeAutoscaling bool                `json:"enableExternalVolumeAutoscaling,omitempty"`
 	StorageScaling                  *StorageScalingSpec `json:"storageScaling,omitempty"`
 	VaultSpec                       *VaultSpec          `json:"vault,omitempty"`
+	VPA                             *VPASpec            `json:"vpa,omitempty"`
 	Search                          *SearchSpec         `json:"search,omitempty"`
 	DefaultRWConcern                *DefaultRWConcern   `json:"defaultRWConcern,omitempty"`
 }
@@ -224,6 +225,13 @@ type TLSSpec struct {
 	CertManagementPolicy CertManagementPolicy `json:"certManagementPolicy,omitempty"`
 }
 
+func (cr *PerconaServerMongoDB) InvalidCertificatesAllowed() bool {
+	if cr.CompareVersion("1.24.0") < 0 {
+		return true
+	}
+	return ptr.Deref(cr.Spec.TLS.AllowInvalidCertificates, DefaultAllowInvalidCertificates)
+}
+
 func (spec *PerconaServerMongoDBSpec) Replset(name string) *ReplsetSpec {
 	switch name {
 	case "":
@@ -253,6 +261,21 @@ func (spec *PerconaServerMongoDBSpec) IsVolumeExpansionEnabled() bool {
 		return spec.StorageScaling.EnableVolumeScaling
 	}
 	return spec.VolumeExpansionEnabled
+}
+
+// IsVolumeShrinkEnabled returns whether PVC shrink operations are enabled.
+func (spec *PerconaServerMongoDBSpec) IsVolumeShrinkEnabled() bool {
+	if spec.StorageScaling != nil {
+		return spec.StorageScaling.EnableVolumeShrink
+	}
+	return false
+}
+
+func (spec *PerconaServerMongoDBSpec) ShrinkMaxDiskUsagePercent() float64 {
+	if spec.StorageScaling != nil && spec.StorageScaling.ShrinkOpts != nil && spec.StorageScaling.ShrinkOpts.MaxDiskUsagePercent != nil {
+		return float64(*spec.StorageScaling.ShrinkOpts.MaxDiskUsagePercent) / 100.0
+	}
+	return 0.8
 }
 
 // StorageAutoscaling returns the storage autoscaling configuration.
@@ -384,24 +407,27 @@ func GetDefaultVersionServiceEndpoint() string {
 
 // PerconaServerMongoDBStatus defines the observed state of PerconaServerMongoDB
 type PerconaServerMongoDBStatus struct {
-	State              AppState                            `json:"state,omitempty"`
-	MongoVersion       string                              `json:"mongoVersion,omitempty"`
-	MongoImage         string                              `json:"mongoImage,omitempty"`
-	Message            string                              `json:"message,omitempty"`
-	Conditions         []ClusterCondition                  `json:"conditions,omitempty"`
-	Replsets           map[string]ReplsetStatus            `json:"replsets,omitempty"`
-	Mongos             *MongosStatus                       `json:"mongos,omitempty"`
-	ObservedGeneration int64                               `json:"observedGeneration,omitempty"`
-	BackupVersion      string                              `json:"backupVersion,omitempty"`
-	BackupImage        string                              `json:"backupImage,omitempty"`
-	BackupConfigHash   string                              `json:"backupConfigHash,omitempty"`
-	PMMStatus          AppState                            `json:"pmmStatus,omitempty"`
-	PMMVersion         string                              `json:"pmmVersion,omitempty"`
-	Host               string                              `json:"host,omitempty"`
-	Size               int32                               `json:"size"`
-	Ready              int32                               `json:"ready"`
-	StorageAutoscaling map[string]StorageAutoscalingStatus `json:"storageAutoscaling,omitempty"`
-	Search             map[string]SearchStatus             `json:"search,omitempty"`
+	State                AppState                            `json:"state,omitempty"`
+	MongoVersion         string                              `json:"mongoVersion,omitempty"`
+	MongoImage           string                              `json:"mongoImage,omitempty"`
+	Message              string                              `json:"message,omitempty"`
+	Conditions           []ClusterCondition                  `json:"conditions,omitempty"`
+	Replsets             map[string]ReplsetStatus            `json:"replsets,omitempty"`
+	Mongos               *MongosStatus                       `json:"mongos,omitempty"`
+	ObservedGeneration   int64                               `json:"observedGeneration,omitempty"`
+	BackupVersion        string                              `json:"backupVersion,omitempty"`
+	BackupImage          string                              `json:"backupImage,omitempty"`
+	BackupConfigHash     string                              `json:"backupConfigHash,omitempty"`
+	PMMStatus            AppState                            `json:"pmmStatus,omitempty"`
+	PMMVersion           string                              `json:"pmmVersion,omitempty"`
+	Host                 string                              `json:"host,omitempty"`
+	Size                 int32                               `json:"size"`
+	Ready                int32                               `json:"ready"`
+	StorageAutoscaling   map[string]StorageAutoscalingStatus `json:"storageAutoscaling,omitempty"`
+	VPAStatus            map[string]VPAComponentStatus       `json:"vpaStatus,omitempty"`
+	PVCShrink            map[string]PVCShrinkState           `json:"pvcShrink,omitempty"`
+	Search               map[string]SearchStatus             `json:"search,omitempty"`
+	VaultLastRequestedAt *metav1.Time                        `json:"vaultLastRequestedAt,omitempty"`
 }
 
 type ConditionStatus string
@@ -418,7 +444,13 @@ const (
 
 	ConditionTypePBMReady AppState = "PBMReady"
 
-	ConditionTypeTLSSecretsReady AppState = "TLSSecretsReady"
+	ConditionTypeTLSSecretsReady        AppState = "TLSSecretsReady"
+	ConditionTypeImageUpgradeInProgress AppState = "ImageUpgradeInProgress"
+
+	// ConditionTypeVPAReady reports whether the operator is able to read VerticalPodAutoscaler
+	// recommendations. It is False when spec.vpa.enabled is set but the VerticalPodAutoscaler
+	// CRD is not installed in the cluster, and absent when spec.vpa is disabled.
+	ConditionTypeVPAReady AppState = "VPAReady"
 )
 
 type ClusterCondition struct {
@@ -507,30 +539,6 @@ type PMMSpec struct {
 	// ReadinessProbe sets a readiness probe for the pmm-client container.
 	// When not set the pmm-client container has no readiness probe.
 	ReadinessProbe *corev1.Probe `json:"readinessProbe,omitempty"`
-}
-
-// HasSecret is used for PMM2. PMM2 is reaching its EOL.
-func (pmm *PMMSpec) HasSecret(secret *corev1.Secret) bool {
-	if len(secret.Data) == 0 {
-		return false
-	}
-	s := sets.StringKeySet(secret.Data)
-	if s.HasAll(PMMUserKey, PMMPasswordKey) || s.Has(PMMAPIKey) {
-		return true
-	}
-	return false
-}
-
-// ShouldUseAPIKeyAuth is used for PMM2. PMM2 is reaching its EOL.
-func (spec *PMMSpec) ShouldUseAPIKeyAuth(secret *corev1.Secret) bool {
-	if _, ok := secret.Data[PMMAPIKey]; !ok {
-		_, okl := secret.Data[PMMUserKey]
-		_, okp := secret.Data[PMMPasswordKey]
-		if okl && okp {
-			return false
-		}
-	}
-	return true
 }
 
 type MultiAZ struct {
@@ -666,9 +674,19 @@ type NonVotingSpec struct {
 	VolumeSpec               *VolumeSpec                `json:"volumeSpec,omitempty"`
 	ReadinessProbe           *corev1.Probe              `json:"readinessProbe,omitempty"`
 	LivenessProbe            *LivenessProbeExtended     `json:"livenessProbe,omitempty"`
+	StartupProbe             *corev1.Probe              `json:"startupProbe,omitempty"`
 	PodSecurityContext       *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	ContainerSecurityContext *corev1.SecurityContext    `json:"containerSecurityContext,omitempty"`
 	Configuration            MongoConfiguration         `json:"configuration,omitempty"`
+	VPA                      *ComponentVPASpec          `json:"vpa,omitempty"`
+
+	// JournalStorage moves the WiredTiger journal to its own PVC at /data/db/journal.
+	// Enabling it on running pods needs SmartUpdate and rolls members one at a time; disabling is rejected. Only the size can change later.
+	JournalStorage *StorageSpec `json:"journalStorage,omitempty"`
+
+	// LogStorage moves mongod logs to their own PVC at /data/db/logs. Needs the log collector.
+	// Toggling it on running pods needs SmartUpdate and recreates the statefulset; data PVCs are kept.
+	LogStorage *StorageSpec `json:"logStorage,omitempty"`
 
 	MultiAZ `json:",inline"`
 }
@@ -686,9 +704,19 @@ type HiddenSpec struct {
 	VolumeSpec               *VolumeSpec                `json:"volumeSpec,omitempty"`
 	ReadinessProbe           *corev1.Probe              `json:"readinessProbe,omitempty"`
 	LivenessProbe            *LivenessProbeExtended     `json:"livenessProbe,omitempty"`
+	StartupProbe             *corev1.Probe              `json:"startupProbe,omitempty"`
 	PodSecurityContext       *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	ContainerSecurityContext *corev1.SecurityContext    `json:"containerSecurityContext,omitempty"`
 	Configuration            MongoConfiguration         `json:"configuration,omitempty"`
+	VPA                      *ComponentVPASpec          `json:"vpa,omitempty"`
+
+	// JournalStorage moves the WiredTiger journal to its own PVC at /data/db/journal.
+	// Enabling it on running pods needs SmartUpdate and rolls members one at a time; disabling is rejected. Only the size can change later.
+	JournalStorage *StorageSpec `json:"journalStorage,omitempty"`
+
+	// LogStorage moves mongod logs to their own PVC at /data/db/logs. Needs the log collector.
+	// Toggling it on running pods needs SmartUpdate and recreates the statefulset; data PVCs are kept.
+	LogStorage *StorageSpec `json:"logStorage,omitempty"`
 
 	MultiAZ `json:",inline"`
 }
@@ -937,6 +965,7 @@ type ReplsetSpec struct {
 	HostAliases              []corev1.HostAlias           `json:"hostAliases,omitempty"`
 	ReplsetOverrides         ReplsetOverrides             `json:"replsetOverrides,omitempty"`
 	PrimaryPreferTagSelector PrimaryPreferTagSelectorSpec `json:"primaryPreferTagSelector,omitempty"`
+	VPA                      *ComponentVPASpec            `json:"vpa,omitempty"`
 	Search                   *SearchReplsetOverride       `json:"search,omitempty"`
 
 	// The following fields may be overridden per-instance.
@@ -947,7 +976,16 @@ type ReplsetSpec struct {
 	PodSecurityContext       *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	ReadinessProbe           *corev1.Probe              `json:"readinessProbe,omitempty"`
 	LivenessProbe            *LivenessProbeExtended     `json:"livenessProbe,omitempty"`
+	StartupProbe             *corev1.Probe              `json:"startupProbe,omitempty"`
 	VolumeSpec               *VolumeSpec                `json:"volumeSpec,omitempty"`
+
+	// JournalStorage moves the WiredTiger journal to its own PVC at /data/db/journal.
+	// Enabling it on running pods needs SmartUpdate and rolls members one at a time; disabling is rejected. Only the size can change later.
+	JournalStorage *StorageSpec `json:"journalStorage,omitempty"`
+
+	// LogStorage moves mongod logs to their own PVC at /data/db/logs. Needs the log collector.
+	// Toggling it on running pods needs SmartUpdate and recreates the statefulset; data PVCs are kept.
+	LogStorage *StorageSpec `json:"logStorage,omitempty"`
 
 	// The following fields will be deprecated in favor of Instances[].
 
@@ -967,6 +1005,16 @@ type ReplsetSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=50
 	Instances []InstanceSpec `json:"instances,omitempty"`
+}
+
+func (r *ReplsetSpec) SearchStorage(cr *PerconaServerMongoDB) *VolumeSpec {
+	if r != nil && r.Search != nil && r.Search.Storage != nil {
+		return r.Search.Storage
+	}
+	if cr.Spec.Search != nil {
+		return cr.Spec.Search.Storage
+	}
+	return nil
 }
 
 func (r *ReplsetSpec) GetHorizons(withPorts bool) map[string]map[string]string {
@@ -1142,18 +1190,36 @@ type StorageScalingSpec struct {
 	// When enabled, the operator skips internal autoscaling and resize operations
 	EnableExternalAutoscaling bool `json:"enableExternalAutoscaling,omitempty"`
 
-	// EnableVolumeScaling allows volume expansion/resizing operations
-	// When disabled, PVC sizes will not be modified even if storage changes in the spec
+	// EnableVolumeScaling allows volume expansion operations
+	// When disabled, PVC sizes will not be scaled up even if storage changes in the spec
 	EnableVolumeScaling bool `json:"enableVolumeScaling,omitempty"`
+
+	// EnableVolumeShrink allows PVC shrink operations by deleting and recreating PVCs
+	// Requires initial sync for data recovery; only enable when replica set is healthy
+	EnableVolumeShrink bool `json:"enableVolumeShrink,omitempty"`
+
+	// ShrinkOpts configures PVC shrink behavior
+	ShrinkOpts *ShrinkOptsSpec `json:"shrinkOpts,omitempty"`
 
 	// Autoscaling configures automatic storage expansion based on disk usage
 	Autoscaling *AutoscalingSpec `json:"autoscaling,omitempty"`
+}
+
+// ShrinkOptsSpec defines options for PVC shrink operations
+type ShrinkOptsSpec struct {
+	// MaxDiskUsagePercent is the maximum allowed disk usage as a percentage
+	// of the target PVC size. Shrink is rejected if any pod exceeds this
+	// threshold. Default is 80 (20% headroom).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=99
+	MaxDiskUsagePercent *int `json:"maxDiskUsagePercent,omitempty"`
 }
 
 type SecretsSpec struct {
 	Users       string `json:"users,omitempty"`
 	SSL         string `json:"ssl,omitempty"`
 	SSLInternal string `json:"sslInternal,omitempty"`
+	SSLPBM      string `json:"sslPBM,omitempty"`
 
 	// Use (*SecretsSpec) GetInternalKey() to get InternalKey
 	InternalKey string `json:"keyFile,omitempty"`
@@ -1171,13 +1237,26 @@ type VaultSpec struct {
 	TLSSecret   string `json:"tlsSecret,omitempty"`
 	//+optional
 	SyncUsersSpec SyncUsersSpec `json:"syncUsers"`
+	//+optional
+	ReinitInterval *metav1.Duration `json:"reinitInterval,omitempty"`
+	// RequestInterval controls how often the operator queries Vault for the users secret.
+	// If unset, Vault is queried on every reconciliation. Set this to reduce the request
+	// rate against Vault for clusters that don't need near-instant credential propagation.
+	//+optional
+	RequestInterval *metav1.Duration `json:"requestInterval,omitempty"`
 }
 
 type SyncUsersSpec struct {
 	Role        string `json:"role,omitempty"`
 	TokenSecret string `json:"tokenSecret,omitempty"`
-	MountPath   string `json:"mountPath,omitempty"`
-	KeyPath     string `json:"keyPath,omitempty"`
+	// ServiceAccountName is the service account in the cluster's namespace
+	// that the operator uses for Vault Kubernetes auth when TokenSecret is
+	// empty. The operator requests a short-lived token for it with the
+	// audience "vault", so the Vault role must be bound to this service
+	// account and have audience=vault. Required when TokenSecret is empty.
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	MountPath          string `json:"mountPath,omitempty"`
+	KeyPath            string `json:"keyPath,omitempty"`
 }
 
 func (s *SecretsSpec) GetInternalKey(cr *PerconaServerMongoDB) string {
@@ -1211,6 +1290,7 @@ type MongosSpec struct {
 	Env                      []corev1.EnvVar            `json:"env,omitempty"`
 	EnvFrom                  []corev1.EnvFromSource     `json:"envFrom,omitempty"`
 	HostAliases              []corev1.HostAlias         `json:"hostAliases,omitempty"`
+	VPA                      *ComponentVPASpec          `json:"vpa,omitempty"`
 	Logs                     *MongosLogsSpec            `json:"logs,omitempty"`
 }
 
@@ -1372,9 +1452,10 @@ type S3Retryer struct {
 }
 
 type BackupStorageS3Spec struct {
-	Bucket                string                  `json:"bucket"`
-	Prefix                string                  `json:"prefix,omitempty"`
-	Region                string                  `json:"region,omitempty"`
+	Bucket string `json:"bucket"`
+	Prefix string `json:"prefix,omitempty"`
+	Region string `json:"region,omitempty"`
+	// +kubebuilder:validation:MaxLength=2048
 	EndpointURL           string                  `json:"endpointUrl,omitempty"`
 	CredentialsSecret     string                  `json:"credentialsSecret,omitempty"`
 	UploadPartSize        int                     `json:"uploadPartSize,omitempty"`
@@ -1530,6 +1611,7 @@ const (
 	BackupStorageOCI        BackupStorageType = "oci"
 )
 
+// +kubebuilder:validation:XValidation:rule="self.type != 's3' || !has(self.s3) || !has(self.s3.endpointUrl) || !self.s3.endpointUrl.contains('storage.googleapis.com')",message="S3 compatibility for Google Cloud Storage is not supported, use type 'gcs' instead"
 type BackupStorageSpec struct {
 	Type BackupStorageType   `json:"type"`
 	Main bool                `json:"main,omitempty"`
@@ -1581,9 +1663,10 @@ type BackupConfig struct {
 }
 
 type BackupSpec struct {
-	Enabled                  bool                         `json:"enabled"`
-	Annotations              map[string]string            `json:"annotations,omitempty"`
-	Labels                   map[string]string            `json:"labels,omitempty"`
+	Enabled     bool              `json:"enabled"`
+	Annotations map[string]string `json:"annotations,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
+	// +kubebuilder:validation:MaxProperties=64
 	Storages                 map[string]BackupStorageSpec `json:"storages,omitempty"`
 	Image                    string                       `json:"image"`
 	Tasks                    []BackupTaskSpec             `json:"tasks,omitempty"`
@@ -1769,9 +1852,6 @@ const (
 )
 
 const (
-	PMMUserKey     = "PMM_SERVER_USER"
-	PMMPasswordKey = "PMM_SERVER_PASSWORD"
-	PMMAPIKey      = "PMM_SERVER_API_KEY"
 	PMMServerToken = "PMM_SERVER_TOKEN"
 )
 
@@ -1786,9 +1866,6 @@ const (
 	EnvMongoDBBackupPassword         = "MONGODB_BACKUP_PASSWORD"
 	EnvMongoDBClusterMonitorUser     = "MONGODB_CLUSTER_MONITOR_USER"
 	EnvMongoDBClusterMonitorPassword = "MONGODB_CLUSTER_MONITOR_PASSWORD"
-	EnvPMMServerUser                 = PMMUserKey
-	EnvPMMServerPassword             = PMMPasswordKey
-	EnvPMMServerAPIKey               = PMMAPIKey
 	EnvPMMServerToken                = PMMServerToken
 	EnvMongoDBSearchUser             = "MONGODB_SEARCH_USER"
 	EnvMongoDBSearchPassword         = "MONGODB_SEARCH_PASSWORD"
@@ -1988,11 +2065,44 @@ const (
 	AnnotationResyncPBM                = "percona.com/resync-pbm"
 	AnnotationResyncInProgress         = "percona.com/resync-in-progress"
 	AnnotationPVCResizeInProgress      = "percona.com/pvc-resize-in-progress"
+	AnnotationPVCResizeClaim           = "percona.com/pvc-resize-claim"
 	annotationPreservedRestartedAtBase = "percona.com/preserved-restarted-at"
 )
 
 func AnnotationPreservedRestartedAt(stsName string) string {
 	return annotationPreservedRestartedAtBase + "." + stsName
+}
+
+type PVCShrinkState struct {
+	TargetSize    string   `json:"targetSize"`
+	StartedAt     string   `json:"startedAt"`
+	Phase         string   `json:"phase"`
+	ProcessedPods []string `json:"processedPods"`
+	PrimaryPod    string   `json:"primaryPod"`
+	WaitingFor    string   `json:"waitingFor,omitempty"`
+}
+
+func (cr *PerconaServerMongoDB) IsPVCShrinkInProgress() bool {
+	return len(cr.Status.PVCShrink) > 0
+}
+
+func (cr *PerconaServerMongoDB) GetPVCShrinkState(stsName string) (PVCShrinkState, bool) {
+	if cr.Status.PVCShrink == nil {
+		return PVCShrinkState{}, false
+	}
+	state, ok := cr.Status.PVCShrink[stsName]
+	return state, ok
+}
+
+func (cr *PerconaServerMongoDB) SetPVCShrinkState(stsName string, state PVCShrinkState) {
+	if cr.Status.PVCShrink == nil {
+		cr.Status.PVCShrink = make(map[string]PVCShrinkState)
+	}
+	cr.Status.PVCShrink[stsName] = state
+}
+
+func (cr *PerconaServerMongoDB) ClearPVCShrinkState(stsName string) {
+	delete(cr.Status.PVCShrink, stsName)
 }
 
 func (cr *PerconaServerMongoDB) PBMResyncNeeded() bool {
@@ -2148,6 +2258,15 @@ type LogCollectorSpec struct {
 	ReadinessProbe *corev1.Probe `json:"readinessProbe,omitempty"`
 }
 
+// StorageSpec defines a dedicated PVC for an extra mongod volume.
+type StorageSpec struct {
+	// PersistentVolumeClaim specifies the PVC backing the volume. When set, the
+	// data is written to a dedicated volume instead of the mongod data volume.
+	//
+	// +kubebuilder:validation:XValidation:rule="has(self.resources) && has(self.resources.requests) && 'storage' in self.resources.requests",message="persistentVolumeClaim.resources.requests.storage must be set"
+	PersistentVolumeClaim *PVCSpec `json:"persistentVolumeClaim,omitempty"`
+}
+
 // LogRotateSpec defines the configuration for the logrotate container.
 type LogRotateSpec struct {
 	// Configuration allows overriding the default logrotate configuration.
@@ -2176,6 +2295,63 @@ func (cr *PerconaServerMongoDB) IsLogCollectorEnabled() bool {
 	return cr.Spec.LogCollector != nil && cr.Spec.LogCollector.Enabled
 }
 
+// Component label values of replset members, aliased in pkg/naming.
+const (
+	ComponentNonVoting = "nonVoting"
+	ComponentHidden    = "hidden"
+	ComponentArbiter   = "arbiter"
+)
+
+// LogPVC returns the PVC spec for mongod logs of the given component, or nil
+// when logs stay on the data volume.
+func (r *ReplsetSpec) LogPVC(cr *PerconaServerMongoDB, component string) *PVCSpec {
+	_, logs := r.componentStorage(component)
+	return logPVC(cr, logs)
+}
+
+// JournalPVC returns the PVC spec for the WiredTiger journal of the given
+// component, or nil when the journal stays on the data volume.
+func (r *ReplsetSpec) JournalPVC(cr *PerconaServerMongoDB, component string) *PVCSpec {
+	journal, _ := r.componentStorage(component)
+	return storagePVC(cr, journal)
+}
+
+// componentStorage returns the journal and log storage of a replset component. The arbiter has none.
+func (r *ReplsetSpec) componentStorage(component string) (journal, logs *StorageSpec) {
+	if r.InstanceMode() {
+		i := r.Instance(component)
+		if i == nil || i.IsArbiterOnly() {
+			return nil, nil
+		}
+		return i.JournalStorage, i.LogStorage
+	}
+
+	switch component {
+	case ComponentArbiter:
+		return nil, nil
+	case ComponentNonVoting:
+		return r.NonVoting.JournalStorage, r.NonVoting.LogStorage
+	case ComponentHidden:
+		return r.Hidden.JournalStorage, r.Hidden.LogStorage
+	}
+	return r.JournalStorage, r.LogStorage
+}
+
+// logPVC follows the log collector: with it off nothing collects or rotates the logs.
+func logPVC(cr *PerconaServerMongoDB, storage *StorageSpec) *PVCSpec {
+	if !cr.IsLogCollectorEnabled() {
+		return nil
+	}
+	return storagePVC(cr, storage)
+}
+
+func storagePVC(cr *PerconaServerMongoDB, storage *StorageSpec) *PVCSpec {
+	if cr.CompareVersion("1.24.0") < 0 || storage == nil {
+		return nil
+	}
+	return storage.PersistentVolumeClaim
+}
+
 func (cr *PerconaServerMongoDB) GetAllReplsets() []*ReplsetSpec {
 	replsets := make([]*ReplsetSpec, len(cr.Spec.Replsets))
 	copy(replsets, cr.Spec.Replsets)
@@ -2183,4 +2359,157 @@ func (cr *PerconaServerMongoDB) GetAllReplsets() []*ReplsetSpec {
 		replsets = append(replsets, cr.Spec.Sharding.ConfigsvrReplSet)
 	}
 	return replsets
+}
+
+// VPAUpdateMode controls how the operator applies VPA recommendations.
+// +kubebuilder:validation:Enum=Off;Auto
+type VPAUpdateMode string
+
+const (
+	// VPAUpdateModeOff — operator reads VPA recommendations and records them in status,
+	// but never patches CR resources. Use for observation/evaluation.
+	VPAUpdateModeOff VPAUpdateMode = "Off"
+
+	// VPAUpdateModeAuto — operator reads VPA recommendations, clamps them to the
+	// configured bounds, checks the stabilization window, patches CR resources, and
+	// triggers a SmartUpdate rolling restart.
+	VPAUpdateModeAuto VPAUpdateMode = "Auto"
+)
+
+// VPAControlledValues selects which resource fields are updated when a recommendation is applied.
+// +kubebuilder:validation:Enum=RequestsOnly;RequestsAndLimits
+type VPAControlledValues string
+
+const (
+	// VPAControlledValuesRequestsOnly — only resource requests are updated. Limits are left unchanged.
+	VPAControlledValuesRequestsOnly VPAControlledValues = "RequestsOnly"
+
+	// VPAControlledValuesRequestsAndLimits — requests are updated to the recommendation;
+	// limits are scaled proportionally to preserve the original limit/request ratio.
+	VPAControlledValuesRequestsAndLimits VPAControlledValues = "RequestsAndLimits"
+)
+
+// +kubebuilder:validation:XValidation:rule="!has(self.minAllowed) || !has(self.maxAllowed) || ((!('cpu' in self.minAllowed) || !('cpu' in self.maxAllowed) || quantity(string(self.minAllowed['cpu'])).compareTo(quantity(string(self.maxAllowed['cpu']))) <= 0) && (!('memory' in self.minAllowed) || !('memory' in self.maxAllowed) || quantity(string(self.minAllowed['memory'])).compareTo(quantity(string(self.maxAllowed['memory']))) <= 0))",message="minAllowed must not exceed maxAllowed for any resource"
+// VPASpec configures how the operator reads and applies VPA recommendations cluster-wide.
+// The operator never creates or modifies VPA objects — an external tool (e.g. VPA Recommender,
+// Goldilocks) must create and populate them. The operator only reads status.recommendation.
+type VPASpec struct {
+	// Enabled activates VPA recommendation reading. Defaults to false.
+	Enabled bool `json:"enabled"`
+
+	// UpdateMode controls whether recommendations are applied (Auto) or only observed (Off).
+	// Defaults to Off.
+	// +kubebuilder:default=Off
+	UpdateMode VPAUpdateMode `json:"updateMode,omitempty"`
+
+	// ControlledValues selects which resource fields are updated.
+	// Defaults to RequestsOnly.
+	// +kubebuilder:default=RequestsOnly
+	ControlledValues VPAControlledValues `json:"controlledValues,omitempty"`
+
+	// MinAllowed sets a floor for recommendations across all components.
+	// Per-component MinAllowed takes precedence when both are set.
+	MinAllowed corev1.ResourceList `json:"minAllowed,omitempty"`
+
+	// MaxAllowed sets a ceiling for recommendations across all components.
+	// Per-component MaxAllowed takes precedence when both are set.
+	MaxAllowed corev1.ResourceList `json:"maxAllowed,omitempty"`
+
+	// StabilizationWindow is the minimum time between adopting new recommendations.
+	// Prevents thrashing when recommendations change frequently.
+	// +kubebuilder:default="5m"
+	StabilizationWindow metav1.Duration `json:"stabilizationWindow,omitempty"`
+
+	// InPlaceResize applies committed resources by resizing running pods in place
+	// instead of recreating them, and falls back to recreating a pod when the
+	// resize is not possible. It requires Kubernetes 1.33+ and updateStrategy
+	// SmartUpdate, and only takes effect with updateMode Auto.
+	//
+	// Enabling or disabling it changes how the WiredTiger cache size is passed
+	// to mongod, which causes one rolling restart. While it is enabled, applies
+	// no longer restart pods, so stabilizationWindow can be lowered.
+	//
+	// The VerticalPodAutoscaler objects must keep updatePolicy.updateMode Off,
+	// otherwise the VPA updater evicts or resizes pods as well.
+	InPlaceResize bool `json:"inPlaceResize,omitempty"`
+}
+
+// ComponentVPASpec provides per-component VPA configuration that overrides the cluster-wide VPASpec.
+type ComponentVPASpec struct {
+	// ObjectName is the name of the VPA object to read recommendations from.
+	// When omitted the operator uses the convention "<cluster>-<component>-vpa".
+	ObjectName string `json:"objectName,omitempty"`
+
+	// MinAllowed overrides spec.vpa.minAllowed for this component.
+	MinAllowed corev1.ResourceList `json:"minAllowed,omitempty"`
+
+	// MaxAllowed overrides spec.vpa.maxAllowed for this component.
+	MaxAllowed corev1.ResourceList `json:"maxAllowed,omitempty"`
+
+	// StabilizationWindow overrides spec.vpa.stabilizationWindow for this component.
+	StabilizationWindow *metav1.Duration `json:"stabilizationWindow,omitempty"`
+}
+
+// VPAComponentStatus records the last observed and applied VPA recommendation for one component.
+type VPAComponentStatus struct {
+	// LastObservedAt is the time the recommendation in Recommended was read from
+	// the VPA object. Under updateMode Auto it is therefore also when that
+	// recommendation was adopted, and stabilizationWindow is measured from it.
+	LastObservedAt *metav1.Time `json:"lastObservedAt,omitempty"`
+
+	// LastAppliedAt is the time Applied last changed. Nil when updateMode is Off
+	// or nothing has been applied yet. It is informational: the stabilization
+	// window is measured from LastObservedAt, not from this.
+	LastAppliedAt *metav1.Time `json:"lastAppliedAt,omitempty"`
+
+	// Recommended is the recommendation the operator is currently sizing this
+	// component from. Under updateMode Auto a newer recommendation is not adopted
+	// here until the stabilization window allows it, and Message names the one
+	// waiting in the meantime. Under Off nothing is applied, so it simply tracks
+	// the latest observation.
+	Recommended corev1.ResourceList `json:"recommended,omitempty"`
+
+	// Applied is the last set of resource requirements that the operator has actually
+	// applied to the StatefulSet for this component. The StatefulSet is generated from this.
+	Applied *corev1.ResourceRequirements `json:"applied,omitempty"`
+
+	// Message contains additional explanation for the current VPA recommendations.
+	Message string `json:"message,omitempty"`
+}
+
+// VPAResources returns the resource requirements to generate a component's
+// StatefulSet from: the values the operator has committed from a VPA
+// recommendation, or the declared spec values when VPA is not managing this
+// component.
+func (cr *PerconaServerMongoDB) VPAResources(
+	statusKey string, declared corev1.ResourceRequirements,
+) corev1.ResourceRequirements {
+	// Off observes without changing anything, so the declared values apply. This
+	// also means switching Auto -> Off returns the component to what spec says.
+	if cr.Spec.VPA == nil || !cr.Spec.VPA.Enabled || cr.Spec.VPA.UpdateMode != VPAUpdateModeAuto {
+		return declared
+	}
+	s, ok := cr.Status.VPAStatus[statusKey]
+	if !ok || s.Applied == nil {
+		return declared
+	}
+	return *s.Applied.DeepCopy()
+}
+
+// VPAInPlaceResizeEnabled reports whether VPA-committed resources are applied to
+// running pods with in-place resize rather than by recreating them.
+func (cr *PerconaServerMongoDB) VPAInPlaceResizeEnabled() bool {
+	return cr.CompareVersion("1.24.0") >= 0 &&
+		cr.Spec.UpdateStrategy == SmartUpdateStatefulSetStrategyType &&
+		cr.Spec.VPA != nil &&
+		cr.Spec.VPA.Enabled &&
+		cr.Spec.VPA.UpdateMode == VPAUpdateModeAuto &&
+		cr.Spec.VPA.InPlaceResize
+}
+
+func (r ReplsetSpec) MongoReplsetName() string {
+	if name, err := r.CustomReplsetName(); err == nil {
+		return name
+	}
+	return r.Name
 }

@@ -55,11 +55,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcileBackupHookScript(ctx context.Co
 	}
 
 	cm := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: cr.Namespace,
-			Labels:    naming.ClusterLabels(cr),
-		},
+		Name:      name,
+		Namespace: cr.Namespace,
+		Labels:    naming.ClusterLabels(cr),
 		Data: map[string]string{
 			"hook.sh": cr.Spec.Backup.HookScript.Script,
 		},
@@ -72,6 +70,10 @@ func (r *ReconcilePerconaServerMongoDB) reconcileBackupHookScript(ctx context.Co
 }
 
 func (r *ReconcilePerconaServerMongoDB) reconcileBackupTasks(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	if cr.IsPVCShrinkInProgress() {
+		return nil
+	}
+
 	ctasks := make(map[string]api.BackupTaskSpec)
 
 	for _, task := range cr.Spec.Backup.Tasks {
@@ -102,6 +104,10 @@ func (r *ReconcilePerconaServerMongoDB) reconcileBackupTasks(ctx context.Context
 }
 
 func (r *ReconcilePerconaServerMongoDB) createOrUpdateBackupTask(ctx context.Context, cr *api.PerconaServerMongoDB, task api.BackupTaskSpec) error {
+	return r.createOrUpdateBackupTaskAt(ctx, cr, task, time.Now())
+}
+
+func (r *ReconcilePerconaServerMongoDB) createOrUpdateBackupTaskAt(ctx context.Context, cr *api.PerconaServerMongoDB, task api.BackupTaskSpec, now time.Time) error {
 	t := BackupScheduleJob{}
 	bj, ok := r.crons.backupJobs.Load(task.JobName(cr))
 	if ok {
@@ -122,6 +128,11 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateBackupTask(ctx context.Con
 
 	if !ok && t.Type == defs.IncrementalBackup {
 		logf.FromContext(ctx).Info(".keep option does not work with incremental backups", "name", task.Name, "namespace", cr.Namespace)
+	}
+
+	if err := r.catchUpMissedScheduledBackup(ctx, cr, task, now); err != nil {
+		r.crons.crons.Remove(jobID)
+		return err
 	}
 
 	r.crons.backupJobs.Store(task.JobName(cr), BackupScheduleJob{
@@ -187,24 +198,123 @@ func (r *ReconcilePerconaServerMongoDB) createBackupTask(ctx context.Context, cr
 	log := logf.FromContext(ctx)
 
 	return func() {
-		localCr := &api.PerconaServerMongoDB{}
-		err := r.client.Get(ctx, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, localCr)
-		if k8sErrors.IsNotFound(err) {
-			log.Info("cluster is not found, deleting the job", "job", task.Name)
-			r.deleteBackupTask(cr, task)
-			return
-		}
-		bcp, err := backup.BackupFromTask(cr, &task)
-		if err != nil {
-			log.Error(err, "failed to create backup")
-			return
-		}
-		bcp.Namespace = cr.Namespace
-		err = r.client.Create(ctx, bcp)
-		if err != nil {
+		if err := r.createBackup(ctx, cr, task); err != nil {
 			log.Error(err, "failed to create backup")
 		}
 	}
+}
+
+func (r *ReconcilePerconaServerMongoDB) createBackup(ctx context.Context, cr *api.PerconaServerMongoDB, task api.BackupTaskSpec) error {
+	localCr := &api.PerconaServerMongoDB{}
+	err := r.client.Get(ctx, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, localCr)
+	if k8sErrors.IsNotFound(err) {
+		logf.FromContext(ctx).Info("cluster is not found, deleting the job", "job", task.Name)
+		r.deleteBackupTask(cr, task)
+		return nil
+	}
+	if err != nil {
+		return errors.Wrap(err, "get cluster")
+	}
+
+	bcp, err := backup.BackupFromTask(cr, &task)
+	if err != nil {
+		return errors.Wrap(err, "build backup")
+	}
+	bcp.Namespace = cr.Namespace
+	if err := r.client.Create(ctx, bcp); err != nil {
+		return errors.Wrap(err, "create backup")
+	}
+	return nil
+}
+
+// missedCronTick reports whether schedule should have fired after last and
+// before now. A zero last time returns false so a cluster with no prior
+// backups does not immediately create one on operator start.
+func missedCronTick(schedule string, last, now time.Time) (bool, error) {
+	if last.IsZero() {
+		return false, nil
+	}
+	sched, err := cron.ParseStandard(schedule)
+	if err != nil {
+		return false, errors.Wrap(err, "parse cron schedule")
+	}
+	next := sched.Next(last)
+	return !next.IsZero() && next.Before(now), nil
+}
+
+func backupInProgress(state api.BackupState) bool {
+	switch state {
+	case api.BackupStateNew, api.BackupStateWaiting, api.BackupStateRequested, api.BackupStateRunning:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *ReconcilePerconaServerMongoDB) latestScheduledBackup(ctx context.Context, cr *api.PerconaServerMongoDB, ancestor string) (*api.PerconaServerMongoDBBackup, error) {
+	bcpList := api.PerconaServerMongoDBBackupList{}
+	err := r.client.List(ctx,
+		&bcpList,
+		&client.ListOptions{
+			Namespace: cr.Namespace,
+			LabelSelector: labels.SelectorFromSet(map[string]string{
+				naming.LabelCluster:        cr.Name,
+				naming.LabelBackupAncestor: ancestor,
+			}),
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var latest *api.PerconaServerMongoDBBackup
+	for i := range bcpList.Items {
+		b := &bcpList.Items[i]
+		if latest == nil || latest.CreationTimestamp.Before(&b.CreationTimestamp) {
+			latest = b
+		}
+	}
+	return latest, nil
+}
+
+// catchUpMissedScheduledBackup creates one backup when the in-memory cron
+// missed a tick (operator restart or eviction). Schedules are not Kubernetes
+// CronJobs, so robfig/cron does not catch up on its own.
+func (r *ReconcilePerconaServerMongoDB) catchUpMissedScheduledBackup(ctx context.Context, cr *api.PerconaServerMongoDB, task api.BackupTaskSpec, now time.Time) error {
+	log := logf.FromContext(ctx)
+
+	latest, err := r.latestScheduledBackup(ctx, cr, task.Name)
+	if err != nil {
+		return errors.Wrap(err, "list scheduled backups")
+	}
+	if latest == nil {
+		return nil
+	}
+	if backupInProgress(latest.Status.State) {
+		return nil
+	}
+
+	missed, err := missedCronTick(task.Schedule, latest.CreationTimestamp.Time, now)
+	if err != nil {
+		return err
+	}
+	if !missed {
+		return nil
+	}
+
+	running, err := r.isBackupRunning(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "check if backup is running")
+	}
+	if running {
+		return nil
+	}
+
+	log.Info("catching up missed scheduled backup", "job", task.Name, "lastBackup", latest.Name, "schedule", task.Schedule)
+	if err := r.createBackup(ctx, cr, task); err != nil {
+		return errors.Wrap(err, "create catch-up backup")
+	}
+	return nil
 }
 
 func (r *ReconcilePerconaServerMongoDB) deleteBackupTask(cr *api.PerconaServerMongoDB, task api.BackupTaskSpec) {
@@ -215,7 +325,7 @@ func (r *ReconcilePerconaServerMongoDB) deleteBackupTask(cr *api.PerconaServerMo
 	r.crons.crons.Remove(job.(BackupScheduleJob).JobID)
 }
 
-// oldScheduledBackups returns list of the most old psmdb-backups that execeed `keep` limit
+// oldScheduledBackups returns backups that exceed the retention count, pruning canceled backups first.
 func (r *ReconcilePerconaServerMongoDB) oldScheduledBackups(ctx context.Context, cr *api.PerconaServerMongoDB,
 	ancestor string, keep int,
 ) ([]api.PerconaServerMongoDBBackup, error) {
@@ -241,7 +351,7 @@ func (r *ReconcilePerconaServerMongoDB) oldScheduledBackups(ctx context.Context,
 	h := &minHeap{}
 	heap.Init(h)
 	for _, bcp := range bcpList.Items {
-		if bcp.Status.State == api.BackupStateReady {
+		if bcp.Status.State == api.BackupStateReady || bcp.Status.State == api.BackupStateCanceled {
 			heap.Push(h, bcp)
 		}
 	}
@@ -264,6 +374,9 @@ type minHeap []api.PerconaServerMongoDBBackup
 func (h minHeap) Len() int { return len(h) }
 
 func (h minHeap) Less(i, j int) bool {
+	if h[i].Status.State != h[j].Status.State {
+		return h[i].Status.State == api.BackupStateCanceled
+	}
 	return h[i].CreationTimestamp.Before(&h[j].CreationTimestamp)
 }
 
@@ -300,6 +413,10 @@ func (r *ReconcilePerconaServerMongoDB) isRestoreRunning(ctx context.Context, cr
 			continue
 		}
 
+		if rst.Status.State == api.RestoreStateWaiting && rst.Status.WaitingReason == api.RestoreWaitingReasonBackupLease {
+			continue
+		}
+
 		return true, nil
 	}
 
@@ -316,9 +433,13 @@ func (r *ReconcilePerconaServerMongoDB) isBackupRunning(ctx context.Context, cr 
 	}
 
 	for _, bcp := range bcps.Items {
-		if bcp.Status.State != api.BackupStateReady &&
-			bcp.Status.State != api.BackupStateError &&
-			bcp.Spec.GetClusterName() == cr.Name {
+		if bcp.Spec.GetClusterName() != cr.Name {
+			continue
+		}
+		switch bcp.Status.State {
+		case api.BackupStateReady, api.BackupStateError, api.BackupStateCanceled, api.BackupStateWaiting:
+			continue
+		default:
 			return true, nil
 		}
 	}
@@ -377,7 +498,7 @@ func updateLatestRestorableTime(ctx context.Context, cl client.Client, pbm backu
 
 	tl, err := pbm.GetLatestTimelinePITR(ctx, nil)
 	if err != nil {
-		if err == backup.ErrNoOplogsForPITR {
+		if errors.Is(err, backup.ErrNoOplogsForPITR) {
 			return nil
 		}
 		return errors.Wrap(err, "get latest PITR timeline")

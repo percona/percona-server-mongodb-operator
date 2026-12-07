@@ -17,6 +17,8 @@ import (
 )
 
 func TestAcquireLease(t *testing.T) {
+	t.Parallel()
+
 	t.Run("creates a lease", func(t *testing.T) {
 		cl := fake.NewClientBuilder().Build()
 		ctx := context.Background()
@@ -76,6 +78,8 @@ func TestAcquireLease(t *testing.T) {
 }
 
 func TestReleaseLease(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	name := "backup-lock"
@@ -94,10 +98,8 @@ func TestReleaseLease(t *testing.T) {
 
 func lease(name, namespace, holder string) *coordv1.Lease {
 	return &coordv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
+		Name:      name,
+		Namespace: namespace,
 		Spec: coordv1.LeaseSpec{
 			AcquireTime:    &metav1.MicroTime{Time: time.Now()},
 			HolderIdentity: new(holder),

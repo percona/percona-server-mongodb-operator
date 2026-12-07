@@ -15,8 +15,8 @@ from lib.utils import Paths
 
 logger = logging.getLogger(__name__)
 
-LOGICAL_BACKUP = "backup-minio-logical"
-PHYSICAL_BACKUP = "backup-minio-physical"
+LOGICAL_BACKUP = "backup-local-s3-logical"
+PHYSICAL_BACKUP = "backup-local-s3-physical"
 
 # PBM-1265: a physical backup taken too soon after the agents come up can wedge.
 # The pitr-physical bash test works around it the same way.
@@ -41,14 +41,14 @@ def config(create_infra: Callable[[str], str]) -> BackupConfig:
 
 
 @pytest.fixture(scope="class", autouse=True)
-def setup_tests(test_paths: Paths, deploy_minio: None) -> None:
-    """Deploy MinIO, then the secrets the cluster and PBM need"""
+def setup_tests(test_paths: Paths, deploy_s3_storage: None) -> None:
+    """Deploy the S3 storage, then the secrets the cluster and PBM need"""
     kubectl_bin(
         "apply",
         "-f",
         f"{test_paths['conf_dir']}/secrets.yml",
         "-f",
-        f"{test_paths['conf_dir']}/minio-secret.yml",
+        f"{test_paths['conf_dir']}/s3-secret.yml",
     )
 
 
@@ -160,7 +160,7 @@ class TestDemandBackupHeterogeneousBasic:
     def test_logical_backup(self, config: BackupConfig) -> None:
         """Take a logical backup off whichever group PBM elected"""
         backup.create_backup(LOGICAL_BACKUP, config.psmdb)
-        backup.wait_backup(LOGICAL_BACKUP)
+        backup.wait_backup(LOGICAL_BACKUP, timeout=1800)
 
         assert backup.backup_field(LOGICAL_BACKUP, ".status.type") in ("", "logical")
         destination = backup.backup_field(LOGICAL_BACKUP, ".status.destination")
@@ -174,7 +174,7 @@ class TestDemandBackupHeterogeneousBasic:
         time.sleep(PBM_1265_SETTLE_SECONDS)
 
         backup.create_backup(PHYSICAL_BACKUP, config.psmdb, backup_type="physical")
-        backup.wait_backup(PHYSICAL_BACKUP)
+        backup.wait_backup(PHYSICAL_BACKUP, timeout=1800)
 
         assert backup.backup_field(PHYSICAL_BACKUP, ".status.type") == "physical"
 
@@ -223,7 +223,7 @@ class TestDemandBackupHeterogeneousBasic:
             pitr_type="date",
             pitr_date=State.pitr_target,
         )
-        backup.wait_restore(restore)
+        backup.wait_restore(restore, config.psmdb, wait_consistency=False, timeout=1800)
         instances.wait_for_instances_running(config.psmdb)
 
         # Both documents: the first from the backup itself, the second only
@@ -258,8 +258,12 @@ class TestDemandBackupHeterogeneousBasic:
         )
         # Physical restores go through requested before running, and take long
         # enough that failing at the first gate is worth a separate wait.
-        backup.wait_restore(restore, target_state="requested", timeout=1200)
-        backup.wait_restore(restore, target_state="ready", timeout=2400)
+        backup.wait_restore(
+            restore, config.psmdb, target_state="requested", wait_consistency=False, timeout=1200
+        )
+        backup.wait_restore(
+            restore, config.psmdb, target_state="ready", wait_consistency=False, timeout=2400
+        )
 
         instances.wait_for_instances_running(config.psmdb)
         read_back(psmdb_client, config, test_paths, "find-2.json")

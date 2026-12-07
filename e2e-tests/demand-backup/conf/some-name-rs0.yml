@@ -6,6 +6,9 @@ spec:
   #platform: openshift
   image:
   imagePullPolicy: Always
+  tls:
+    mode: preferTLS
+    allowInvalidCertificates: false
   backup:
     enabled: true
     image: perconalab/percona-server-mongodb-operator:1.1.0-backup
@@ -19,24 +22,15 @@ spec:
           bucket: operator-testing
           prefix: psmdb-demand-backup
           insecureSkipTLSVerify: false
-      minio:
+      local-s3:
         type: minio
         minio:
-          credentialsSecret: minio-secret
+          credentialsSecret: s3-secret
           region: us-east-1
           bucket: operator-testing
-          endpointUrl: minio-service:9000
+          endpointUrl: s3-storage-all-in-one:8333
           insecureSkipTLSVerify: false
           secure: false
-      gcp-cs-s3:
-        type: s3
-        s3:
-          credentialsSecret: gcp-cs-secret
-          region: us-east-1
-          bucket: operator-testing
-          prefix: psmdb-demand-backup
-          endpointUrl: https://storage.googleapis.com
-          insecureSkipTLSVerify: false
       azure-blob:
         type: azure
         azure:
@@ -90,6 +84,8 @@ spec:
       type: ClusterIP
     size: 3
     configuration: |
+      systemLog:
+        quiet: false
       operationProfiling:
         mode: slowOp
         slowOpThresholdMs: 100

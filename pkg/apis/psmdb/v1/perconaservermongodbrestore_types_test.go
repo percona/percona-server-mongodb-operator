@@ -11,6 +11,8 @@ import (
 )
 
 func TestConditionsEqual(t *testing.T) {
+	t.Parallel()
+
 	tests := map[string]struct {
 		a        []metav1.Condition
 		b        []metav1.Condition
@@ -98,6 +100,8 @@ func TestConditionsEqual(t *testing.T) {
 }
 
 func TestIsCloningNamespace(t *testing.T) {
+	t.Parallel()
+
 	tests := map[string]struct {
 		selective *SelectiveRestoreOpts
 		expected  bool
@@ -141,6 +145,8 @@ func TestIsCloningNamespace(t *testing.T) {
 }
 
 func TestCheckFieldsBackupSourceStorage(t *testing.T) {
+	t.Parallel()
+
 	tests := map[string]struct {
 		backupSource *PerconaServerMongoDBBackupStatus
 		expectErr    string
@@ -185,6 +191,8 @@ func TestCheckFieldsBackupSourceStorage(t *testing.T) {
 }
 
 func TestCheckFieldsCloningNamespace(t *testing.T) {
+	t.Parallel()
+
 	tests := map[string]struct {
 		backupType defs.BackupType
 		selective  *SelectiveRestoreOpts
@@ -244,6 +252,8 @@ func TestCheckFieldsCloningNamespace(t *testing.T) {
 }
 
 func TestRestoreCheckFieldsBackupSourceOSS(t *testing.T) {
+	t.Parallel()
+
 	tests := map[string]struct {
 		restore *PerconaServerMongoDBRestore
 		wantErr string
@@ -282,6 +292,46 @@ func TestRestoreCheckFieldsBackupSourceOSS(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			err := tt.restore.CheckFields(defs.LogicalBackup)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
+}
+
+func TestRestoreCheckFieldsBackupSourceS3GCS(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		endpointURL string
+		wantErr     string
+	}{
+		"aws s3 source": {
+			endpointURL: "",
+		},
+		"gcs endpoint": {
+			endpointURL: "https://storage.googleapis.com",
+			wantErr:     "S3 compatibility for Google Cloud Storage is not supported, use backupSource.gcs instead",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			r := &PerconaServerMongoDBRestore{
+				Spec: PerconaServerMongoDBRestoreSpec{
+					ClusterName: "some-cluster",
+					BackupSource: &PerconaServerMongoDBBackupStatus{
+						Destination: "s3://some-bucket/some-prefix/2026-06-17T10:00:00Z",
+						S3: &BackupStorageS3Spec{
+							Bucket:      "some-bucket",
+							EndpointURL: tt.endpointURL,
+						},
+					},
+				},
+			}
+			err := r.CheckFields(defs.LogicalBackup)
 			if tt.wantErr == "" {
 				assert.NoError(t, err)
 				return

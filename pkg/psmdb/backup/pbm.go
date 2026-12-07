@@ -14,7 +14,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -40,31 +39,32 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/topo"
 	"github.com/percona/percona-backup-mongodb/pbm/util"
 
-	"github.com/percona/percona-server-mongodb-operator/clientcmd"
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
+	psmdbtls "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 )
 
 const (
-	MinPBMVersionOSS                 = "2.12.0"
-	KMSKeyID                         = "KMS_KEY_ID"
-	SSECustomerKey                   = "SSE_CUSTOMER_KEY"
-	AWSAccessKeySecretKey            = "AWS_ACCESS_KEY_ID"
-	AWSSecretAccessKeySecretKey      = "AWS_SECRET_ACCESS_KEY"
-	AWSSessionTokenSecretKey         = "AWS_SESSION_TOKEN"
-	OSSAccessKeySecretKey            = "ALIBABA_ACCESS_KEY_ID"
-	OSSSecretAccessKeySecretKey      = "ALIBABA_ACCESS_KEY_SECRET"
-	AzureStorageAccountNameSecretKey = "AZURE_STORAGE_ACCOUNT_NAME"
-	AzureStorageAccountKeySecretKey  = "AZURE_STORAGE_ACCOUNT_KEY"
-	GCSClientEmailSecretKey          = "GCS_CLIENT_EMAIL"
-	GCSPrivateKeySecretKey           = "GCS_PRIVATE_KEY"
-	OCITenancySecretKey              = "OCI_TENANCY"
-	OCIUserSecretKey                 = "OCI_USER"
-	OCIFingerprintSecretKey          = "OCI_FINGERPRINT"
-	OCIPrivateKeySecretKey           = "OCI_PRIVATE_KEY"
-	OCIPrivateKeyPassphraseSecretKey = "OCI_PRIVATE_KEY_PASSPHRASE"
-	OCISSECustomerKeySecretKey       = "OCI_SSE_CUSTOMER_KEY"
+	MinPBMVersionOSS                      = "2.12.0"
+	KMSKeyID                              = "KMS_KEY_ID"
+	SSECustomerKey                        = "SSE_CUSTOMER_KEY"
+	AWSAccessKeySecretKey                 = "AWS_ACCESS_KEY_ID"
+	AWSSecretAccessKeySecretKey           = "AWS_SECRET_ACCESS_KEY"
+	AWSSessionTokenSecretKey              = "AWS_SESSION_TOKEN"
+	OSSAccessKeySecretKey                 = "ALIBABA_ACCESS_KEY_ID"
+	OSSSecretAccessKeySecretKey           = "ALIBABA_ACCESS_KEY_SECRET"
+	AzureStorageAccountNameSecretKey      = "AZURE_STORAGE_ACCOUNT_NAME"
+	AzureStorageAccountKeySecretKey       = "AZURE_STORAGE_ACCOUNT_KEY"
+	AzureStorageConnectionStringSecretKey = "AZURE_STORAGE_CONNECTION_STRING"
+	GCSClientEmailSecretKey               = "GCS_CLIENT_EMAIL"
+	GCSPrivateKeySecretKey                = "GCS_PRIVATE_KEY"
+	OCITenancySecretKey                   = "OCI_TENANCY"
+	OCIUserSecretKey                      = "OCI_USER"
+	OCIFingerprintSecretKey               = "OCI_FINGERPRINT"
+	OCIPrivateKeySecretKey                = "OCI_PRIVATE_KEY"
+	OCIPrivateKeyPassphraseSecretKey      = "OCI_PRIVATE_KEY_PASSPHRASE"
+	OCISSECustomerKeySecretKey            = "OCI_SSE_CUSTOMER_KEY"
 )
 
 type pbmC struct {
@@ -91,6 +91,7 @@ type PBM interface {
 	SendCmd(ctx context.Context, cmd ctrl.Cmd) error
 	Close(ctx context.Context) error
 	HasLocks(ctx context.Context, predicates ...LockHeaderPredicate) (bool, error)
+	HasBackupLock(ctx context.Context, opID string) (bool, error)
 	ValidateBackup(ctx context.Context, cfg *config.Config, bcp *psmdbv1.PerconaServerMongoDBBackup) error
 
 	ResyncMainStorage(ctx context.Context) error
@@ -101,6 +102,7 @@ type PBM interface {
 	GetBackupMeta(ctx context.Context, bcpName string) (*backup.BackupMeta, error)
 	GetRestoreMeta(ctx context.Context, name string) (*restore.RestoreMeta, error)
 	FinishBackup(ctx context.Context, bcpName string) error
+	CancelBackup(ctx context.Context, bcpName string) error
 
 	DeleteBackup(ctx context.Context, name string) error
 	DeleteBackupMeta(ctx context.Context, name string) error
@@ -180,6 +182,16 @@ func getMongoUri(ctx context.Context, k8sclient client.Client, cr *psmdbv1.Perco
 
 	tlsKey := sslSecret.Data["tls.key"]
 	tlsCert := sslSecret.Data["tls.crt"]
+
+	if cr.CompareVersion("1.24.0") >= 0 {
+		pbmCert := psmdbtls.CertificatePBMClient(cr)
+		pbmSecret, err := getSecret(ctx, k8sclient, cr.Namespace, pbmCert.SecretName())
+		if err != nil {
+			return "", errors.Wrap(err, "get PBM client TLS secret")
+		}
+		tlsKey = pbmSecret.Data["tls.key"]
+		tlsCert = pbmSecret.Data["tls.crt"]
+	}
 	tlsPemFile := fmt.Sprintf("/tmp/%s-%s-tls.pem", cr.Namespace, cr.Name)
 	tlsPem := append(tlsKey, tlsCert...)
 
@@ -196,16 +208,17 @@ func getMongoUri(ctx context.Context, k8sclient client.Client, cr *psmdbv1.Perco
 		return "", errors.Wrapf(err, "error checking and writing CA certificate to file %s", tlsPemFile)
 	}
 
-	murl += fmt.Sprintf(
-		"?tls=true&tlsCertificateKeyFile=%s&tlsCAFile=%s&tlsAllowInvalidCertificates=true&tlsInsecure=true",
-		tlsPemFile,
-		caCertFile,
-	)
+	murl += fmt.Sprintf("?tls=true&tlsCertificateKeyFile=%s&tlsCAFile=%s", tlsPemFile, caCertFile)
+	if cr.InvalidCertificatesAllowed() {
+		murl += "&tlsInsecure=true"
+	}
 
 	return murl, nil
 }
 
 type NewPBMFunc func(ctx context.Context, c client.Client, cluster *psmdbv1.PerconaServerMongoDB) (PBM, error)
+
+var ErrNoReplsetAddrs = errors.New("no replset addresses")
 
 // NewPBM creates a new connection to PBM.
 // It should be closed after the last use with.
@@ -224,6 +237,10 @@ func NewPBM(ctx context.Context, c client.Client, cluster *psmdbv1.PerconaServer
 	addrs, err := psmdb.GetReplsetAddrs(ctx, c, cluster, cluster.Spec.ClusterServiceDNSMode, rs, false, pods.Items)
 	if err != nil {
 		return nil, errors.Wrap(err, "get replset addrs")
+	}
+
+	if len(addrs) == 0 {
+		return nil, ErrNoReplsetAddrs
 	}
 
 	murl, err := getMongoUri(ctx, c, cluster, addrs, cluster.TLSEnabled())
@@ -246,7 +263,13 @@ func NewPBM(ctx context.Context, c client.Client, cluster *psmdbv1.PerconaServer
 }
 
 // GetPriorities returns priorities to be used in PBM config.
+//
+// Deprecated: For >=1.24.0 this is no-op, operator doesn't configure any priorities any more.
 func GetPriorities(ctx context.Context, k8sclient client.Client, cluster *psmdbv1.PerconaServerMongoDB) (map[string]float64, error) {
+	if cluster.CompareVersion("1.24.0") >= 0 {
+		return nil, nil
+	}
+
 	log := logf.FromContext(ctx)
 	priorities := make(map[string]float64)
 
@@ -497,18 +520,6 @@ func GetPBMStorageS3Config(
 	return storageConf, nil
 }
 
-func getGCSFromS3CompatibleConfig(cfg *s3.Config) *gcs.Config {
-	return &gcs.Config{
-		Bucket:    cfg.Bucket,
-		Prefix:    cfg.Prefix,
-		ChunkSize: cfg.UploadPartSize,
-		Credentials: gcs.Credentials{
-			HMACAccessKey: cfg.Credentials.AccessKeyID,
-			HMACSecret:    cfg.Credentials.SecretAccessKey,
-		},
-	}
-}
-
 func GetPBMStorageGCSConfig(
 	ctx context.Context,
 	k8sclient client.Client,
@@ -536,14 +547,6 @@ func GetPBMStorageGCSConfig(
 				PrivateKey:  storage.MaskedString(gcsSecret.Data[GCSPrivateKeySecretKey]),
 			}
 		}
-
-		// s3 compatibility
-		if _, ok := gcsSecret.Data[AWSAccessKeySecretKey]; ok {
-			storageConf.GCS.Credentials = gcs.Credentials{
-				HMACAccessKey: storage.MaskedString(gcsSecret.Data[AWSAccessKeySecretKey]),
-				HMACSecret:    storage.MaskedString(gcsSecret.Data[AWSSecretAccessKeySecretKey]),
-			}
-		}
 	} else {
 		// No credentials secret provided — enable WorkloadIdentity so PBM
 		// uses Application Default Credentials (GKE Workload Identity / ADC).
@@ -561,30 +564,6 @@ func GetPBMStorageGCSConfig(
 	}
 
 	return storageConf, nil
-}
-
-func GetPBMStorageS3CompatibleGCSConfig(
-	ctx context.Context,
-	k8sclient client.Client,
-	cluster *psmdbv1.PerconaServerMongoDB,
-	stg psmdbv1.BackupStorageSpec,
-) (config.StorageConf, error) {
-	gcs := psmdbv1.BackupStorageSpec{
-		Type: psmdbv1.BackupStorageGCS,
-		GCS: psmdbv1.BackupStorageGCSSpec{
-			Bucket:            stg.S3.Bucket,
-			Prefix:            stg.S3.Prefix,
-			ChunkSize:         stg.S3.UploadPartSize,
-			CredentialsSecret: stg.S3.CredentialsSecret,
-		},
-	}
-
-	conf, err := GetPBMStorageGCSConfig(ctx, k8sclient, cluster, gcs)
-	if err != nil {
-		return config.StorageConf{}, errors.Wrap(err, "get gcs config")
-	}
-
-	return conf, nil
 }
 
 func GetPBMStorageS3CompatibleOSSConfig(
@@ -629,20 +608,55 @@ func GetPBMStorageAzureConfig(
 		return config.StorageConf{}, errors.Wrap(err, "get azure credentials secret")
 	}
 
+	account := string(azureSecret.Data[AzureStorageAccountNameSecretKey])
+	key := string(azureSecret.Data[AzureStorageAccountKeySecretKey])
+
+	if connStr := string(azureSecret.Data[AzureStorageConnectionStringSecretKey]); connStr != "" {
+		account, key, err = ParseAzureConnectionString(connStr)
+		if err != nil {
+			return config.StorageConf{}, errors.Wrap(err, "parse azure connection string")
+		}
+	}
+
 	storageConf := config.StorageConf{
 		Type: storage.Azure,
 		Azure: &azure.Config{
-			Account:     string(azureSecret.Data[AzureStorageAccountNameSecretKey]),
+			Account:     account,
 			Container:   stg.Azure.Container,
 			EndpointURL: stg.Azure.EndpointURL,
 			Prefix:      stg.Azure.Prefix,
 			Credentials: azure.Credentials{
-				Key: storage.MaskedString(azureSecret.Data[AzureStorageAccountKeySecretKey]),
+				Key: storage.MaskedString(key),
 			},
 		},
 	}
 
 	return storageConf, nil
+}
+
+// ParseAzureConnectionString extracts AccountName and AccountKey from an Azure
+// storage connection string of the form:
+//
+//	DefaultEndpointsProtocol=https;AccountName=<name>;AccountKey=<key>;EndpointSuffix=core.windows.net
+func ParseAzureConnectionString(connStr string) (account, key string, err error) {
+	for part := range strings.SplitSeq(strings.TrimRight(connStr, ";"), ";") {
+		// Use approach (strings.SplitN per segment with limit 2) so that
+		// base64-padded AccountKey values containing '=' are handled correctly.
+		parts := strings.SplitN(part, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		switch parts[0] {
+		case "AccountName":
+			account = parts[1]
+		case "AccountKey":
+			key = parts[1]
+		}
+	}
+	if account == "" || key == "" {
+		return "", "", errors.New("AccountName or AccountKey not found in connection string")
+	}
+	return account, key, nil
 }
 
 func GetPBMStorageOSSConfig(
@@ -818,10 +832,6 @@ func GetPBMStorageConfig(
 	cluster *psmdbv1.PerconaServerMongoDB,
 	stg psmdbv1.BackupStorageSpec,
 ) (config.StorageConf, error) {
-	pbm2100Plus, err := cluster.ComparePBMAgentVersion("2.10.0")
-	if err != nil {
-		return config.StorageConf{}, errors.Wrap(err, "compare pbm-agent version")
-	}
 	pbm2120Plus, err := cluster.ComparePBMAgentVersion(MinPBMVersionOSS)
 	if err != nil {
 		return config.StorageConf{}, errors.Wrap(err, "compare pbm-agent version")
@@ -829,10 +839,6 @@ func GetPBMStorageConfig(
 
 	switch stg.Type {
 	case psmdbv1.BackupStorageS3:
-		if pbm2100Plus >= 0 && strings.Contains(stg.S3.EndpointURL, naming.GCSEndpointURL) {
-			conf, err := GetPBMStorageS3CompatibleGCSConfig(ctx, k8sclient, cluster, stg)
-			return conf, errors.Wrap(err, "get s3-compatible gcs config")
-		}
 		if pbm2120Plus >= 0 && strings.Contains(stg.S3.EndpointURL, naming.OSSCloudEndpointURL) {
 			conf, err := GetPBMStorageS3CompatibleOSSConfig(ctx, k8sclient, cluster, stg)
 			return conf, errors.Wrap(err, "get s3-compatible oss config")
@@ -1082,10 +1088,8 @@ func (b *pbmC) Logger() pbmLog.Logger {
 
 func getSecret(ctx context.Context, cl client.Client, namespace, secretName string) (*corev1.Secret, error) {
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      secretName,
-			Namespace: namespace,
-		},
+		Name:      secretName,
+		Namespace: namespace,
 	}
 	err := cl.Get(ctx, types.NamespacedName{Name: secretName, Namespace: namespace}, secret)
 	return secret, err
@@ -1129,6 +1133,20 @@ func NotJobLock(j Job) LockHeaderPredicate {
 }
 
 func (b *pbmC) HasLocks(ctx context.Context, predicates ...LockHeaderPredicate) (bool, error) {
+	return b.hasLocks(ctx, false, predicates...)
+}
+
+func (b *pbmC) hasActiveLocks(ctx context.Context, predicates ...LockHeaderPredicate) (bool, error) {
+	return b.hasLocks(ctx, true, predicates...)
+}
+
+func (b *pbmC) HasBackupLock(ctx context.Context, opID string) (bool, error) {
+	return b.hasActiveLocks(ctx, func(h lock.LockHeader) bool {
+		return h.Type == ctrl.CmdBackup && (opID == "" || h.OPID == opID)
+	})
+}
+
+func (b *pbmC) hasLocks(ctx context.Context, activeOnly bool, predicates ...LockHeaderPredicate) (bool, error) {
 	locks, err := lock.GetLocks(ctx, b.Client, &lock.LockHeader{})
 	if err != nil {
 		return false, errors.Wrap(err, "get lock data")
@@ -1140,6 +1158,13 @@ func (b *pbmC) HasLocks(ctx context.Context, predicates ...LockHeaderPredicate) 
 	}
 
 	locks = append(locks, opLocks...)
+	var clusterTime bson.Timestamp
+	if activeOnly && len(locks) > 0 {
+		clusterTime, err = topo.GetClusterTime(ctx, b.Client)
+		if err != nil {
+			return false, errors.Wrap(err, "get cluster time for backup locks")
+		}
+	}
 
 	allowedByAllPredicates := func(l lock.LockHeader) bool {
 		for _, allow := range predicates {
@@ -1151,6 +1176,9 @@ func (b *pbmC) HasLocks(ctx context.Context, predicates ...LockHeaderPredicate) 
 	}
 
 	for _, l := range locks {
+		if activeOnly && l.Heartbeat.T+defs.StaleFrameSec < clusterTime.T {
+			continue
+		}
 		if allowedByAllPredicates(l.LockHeader) {
 			return true, nil
 		}
@@ -1319,6 +1347,40 @@ func (b *pbmC) FinishBackup(ctx context.Context, bcpName string) error {
 	return backup.ChangeBackupState(b.Client, bcpName, defs.StatusCopyDone, "")
 }
 
+func (b *pbmC) CancelBackup(ctx context.Context, name string) error {
+	meta, err := b.GetBackupMeta(ctx, name)
+	if errors.Is(err, pbmErrors.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return errors.Wrap(err, "get backup metadata before cancellation")
+	}
+	if meta == nil || meta.Name != name || meta.OPID == "" ||
+		!meta.Status.IsRunning() {
+		return nil
+	}
+
+	matched := false
+	otherBackup, err := b.hasActiveLocks(ctx, func(h lock.LockHeader) bool {
+		if h.Type != ctrl.CmdBackup {
+			return false
+		}
+		if h.OPID == meta.OPID {
+			matched = true
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		return errors.Wrap(err, "check backup locks before cancellation")
+	}
+	if otherBackup || !matched {
+		return nil
+	}
+
+	return errors.Wrap(b.SendCmd(ctx, ctrl.Cmd{Cmd: ctrl.CmdCancelBackup}), "send backup cancellation")
+}
+
 // deleteBackup deletes backup with the given name from the current storage and pbm database
 // deleteBackup, deleteBackupImpl and deleteIncremetalChainImpl is copied from PBM v2.11.0 to fix PBM-1633
 // we need to stop maintaining these in operator v1.24.0
@@ -1348,12 +1410,7 @@ func deleteBackupImpl(
 	}
 
 	conf := bcp.Store.StorageConf
-	if conf.Type == storage.S3 && strings.Contains(conf.S3.EndpointURL, naming.GCSEndpointURL) {
-		conf = config.StorageConf{
-			Type: storage.GCS,
-			GCS:  getGCSFromS3CompatibleConfig(conf.S3),
-		}
-	}
+
 	// The operator pod does not have custom CA bundles mounted, so it cannot verify
 	// TLS when connecting to MinIO directly. Use InsecureSkipTLSVerify for this
 	// operation only. The actual TLS verification is handled by pbm-agent,
@@ -1397,12 +1454,7 @@ func deleteIncremetalChainImpl(ctx context.Context, conn connect.Client, bcp *Ba
 	}
 
 	conf := bcp.Store.StorageConf
-	if conf.Type == storage.S3 && strings.Contains(conf.S3.EndpointURL, naming.GCSEndpointURL) {
-		conf = config.StorageConf{
-			Type: storage.GCS,
-			GCS:  getGCSFromS3CompatibleConfig(conf.S3),
-		}
-	}
+
 	stg, err := util.StorageFromConfig(&conf, node, event)
 	if err != nil {
 		return errors.Wrap(err, "get storage")
@@ -1544,12 +1596,6 @@ func (b *pbmC) DeletePITRChunks(ctx context.Context, until bson.Timestamp) error
 	}
 
 	stgConf := cfg.Storage
-	if stgConf.Type == storage.S3 && strings.Contains(stgConf.S3.EndpointURL, naming.GCSEndpointURL) {
-		stgConf = config.StorageConf{
-			Type: storage.GCS,
-			GCS:  getGCSFromS3CompatibleConfig(stgConf.S3),
-		}
-	}
 
 	stg, err := util.StorageFromConfig(&stgConf, "", e)
 	if err != nil {
@@ -1566,7 +1612,7 @@ func (b *pbmC) DeletePITRChunks(ctx context.Context, until bson.Timestamp) error
 
 	for _, chnk := range chunks {
 		err = stg.Delete(chnk.FName)
-		if err != nil && err != storage.ErrNotExist {
+		if err != nil && !errors.Is(err, storage.ErrNotExist) {
 			return errors.Wrapf(err, "delete pitr chunk '%s' (%v) from storage", chnk.FName, chnk)
 		}
 
@@ -1582,24 +1628,6 @@ func (b *pbmC) DeletePITRChunks(ctx context.Context, until bson.Timestamp) error
 			return errors.Wrap(err, "delete pitr chunk metadata")
 		}
 	}
-	return nil
-}
-
-func ResyncConfigExec(ctx context.Context, cl clientcmd.Client, pod *corev1.Pod) error {
-	log := logf.FromContext(ctx)
-
-	stdoutBuffer := bytes.Buffer{}
-	stderrBuffer := bytes.Buffer{}
-
-	command := []string{"pbm", "config", "--force-resync"}
-
-	log.Info("starting config resync", "pod", pod.Name, "command", command)
-
-	err := cl.Exec(ctx, pod, naming.ContainerBackupAgent, command, nil, &stdoutBuffer, &stderrBuffer, false)
-	if err != nil {
-		return errors.Wrapf(err, "start resync: run %v stderr: %s stdout: %s", command, stderrBuffer.String(), stdoutBuffer.String())
-	}
-
 	return nil
 }
 

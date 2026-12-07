@@ -5,28 +5,35 @@ import (
 	"os"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/yaml"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector/logrotate"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
 func TestReconcileStatefulSet(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 
 	const (
@@ -60,7 +67,17 @@ func TestReconcileStatefulSet(t *testing.T) {
 	defaultCR.Spec.Sharding.ConfigsvrReplSet.Hidden.Size = 2
 	defaultCR.Spec.Unsafe.ReplsetSize = true
 	defaultCR.Spec.LogCollector.Configuration = "config"
+	for _, rs := range []*api.ReplsetSpec{defaultCR.Spec.Replsets[0], defaultCR.Spec.Sharding.ConfigsvrReplSet} {
+		rs.LogStorage = logStorageSpec("2Gi")
+		rs.NonVoting.LogStorage = logStorageSpec("2Gi")
+		rs.Hidden.LogStorage = logStorageSpec("2Gi")
+	}
 	if err := defaultCR.CheckNSetDefaults(ctx, version.PlatformKubernetes); err != nil {
+		t.Fatal(err)
+	}
+
+	caCert, tlsCert, tlsKey, err := tls.Issue(tls.GetCertificateSans(defaultCR))
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -71,9 +88,7 @@ func TestReconcileStatefulSet(t *testing.T) {
 	defaultCR.Spec.Replsets[0].EnvFrom = []corev1.EnvFromSource{
 		{
 			ConfigMapRef: &corev1.ConfigMapEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: "test-configmap",
-				},
+				Name:     "test-configmap",
 				Optional: new(true),
 			},
 		},
@@ -85,9 +100,7 @@ func TestReconcileStatefulSet(t *testing.T) {
 	defaultCR.Spec.Sharding.ConfigsvrReplSet.EnvFrom = []corev1.EnvFromSource{
 		{
 			ConfigMapRef: &corev1.ConfigMapEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: "test-configmap-cfg",
-				},
+				Name:     "test-configmap-cfg",
 				Optional: new(true),
 			},
 		},
@@ -98,80 +111,112 @@ func TestReconcileStatefulSet(t *testing.T) {
 		cr             *api.PerconaServerMongoDB
 		rsName         string
 		group          string
+		ls             map[string]string
 		crUpdate       func(cr *api.PerconaServerMongoDB)
 		additionalObjs []client.Object
 
-		expectedSts *appsv1.StatefulSet
+		compareFile string
 	}{
 		{
 			name:        "rs0-mongod",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
 			group:       naming.GroupMongod,
-			expectedSts: expectedSts(t, "reconcile-statefulset/rs0-mongod.yaml"),
+			compareFile: "reconcile-statefulset/rs0-mongod.yaml",
 		},
 		{
 			name:        "rs0-arbiter",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
 			group:       naming.GroupArbiter,
-			expectedSts: expectedSts(t, "reconcile-statefulset/rs0-arbiter.yaml"),
+			compareFile: "reconcile-statefulset/rs0-arbiter.yaml",
 		},
 		{
 			name:        "rs0-non-voting",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
 			group:       naming.GroupNonVoting,
-			expectedSts: expectedSts(t, "reconcile-statefulset/rs0-nv.yaml"),
+			compareFile: "reconcile-statefulset/rs0-nv.yaml",
 		},
 		{
 			name:        "rs0-hidden",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
 			group:       naming.GroupHidden,
-			expectedSts: expectedSts(t, "reconcile-statefulset/rs0-hidden.yaml"),
+			compareFile: "reconcile-statefulset/rs0-hidden.yaml",
 		},
 		{
 			name:        "cfg-mongod",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "cfg",
 			group:       naming.GroupMongod,
-			expectedSts: expectedSts(t, "reconcile-statefulset/cfg-mongod.yaml"),
+			compareFile: "reconcile-statefulset/cfg-mongod.yaml",
 		},
 		{
 			name:        "cfg-non-voting",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "cfg",
 			group:       naming.GroupNonVoting,
-			expectedSts: expectedSts(t, "reconcile-statefulset/cfg-nv.yaml"),
+			compareFile: "reconcile-statefulset/cfg-nv.yaml",
 		},
 		{
 			name:        "cfg-hidden",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "cfg",
 			group:       naming.GroupHidden,
-			expectedSts: expectedSts(t, "reconcile-statefulset/cfg-hidden.yaml"),
+			compareFile: "reconcile-statefulset/cfg-hidden.yaml",
 		},
 		{
 			name:        "rs0-instance-hot",
 			cr:          instanceModeCR(t, defaultCR),
 			rsName:      "rs0",
 			group:       "hot",
-			expectedSts: expectedSts(t, "reconcile-statefulset/rs0-instance-hot.yaml"),
+			compareFile: "reconcile-statefulset/rs0-instance-hot.yaml",
 		},
 		{
 			name:        "rs0-instance-arbiter",
 			cr:          instanceModeCR(t, defaultCR),
 			rsName:      "rs0",
 			group:       "arb",
-			expectedSts: expectedSts(t, "reconcile-statefulset/rs0-instance-arbiter.yaml"),
+			compareFile: "reconcile-statefulset/rs0-instance-arbiter.yaml",
+		},
+		{
+			name:        "rs0-no-log-storage",
+			cr:          defaultCR.DeepCopy(),
+			rsName:      "rs0",
+			group:       naming.GroupMongod,
+			compareFile: "reconcile-statefulset/rs0-no-log-storage.yaml",
+			crUpdate: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].LogStorage = nil
+			},
+		},
+		{
+			name:        "rs0-journal",
+			cr:          defaultCR.DeepCopy(),
+			rsName:      "rs0",
+			group:       naming.GroupMongod,
+			compareFile: "reconcile-statefulset/rs0-journal.yaml",
+			crUpdate: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].JournalStorage = &api.StorageSpec{
+					PersistentVolumeClaim: &api.PVCSpec{
+						PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
+							AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+							Resources: corev1.VolumeResourceRequirements{
+								Requests: corev1.ResourceList{
+									corev1.ResourceStorage: resource.MustParse("5Gi"),
+								},
+							},
+						},
+					},
+				}
+			},
 		},
 		{
 			name:        "rs0-logrotate",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
 			group:       naming.GroupMongod,
-			expectedSts: expectedSts(t, "reconcile-statefulset/rs0-logrotate.yaml"),
+			compareFile: "reconcile-statefulset/rs0-logrotate.yaml",
 			crUpdate: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.LogCollector.LogRotate = &api.LogRotateSpec{
 					Configuration: "test-config",
@@ -183,19 +228,15 @@ func TestReconcileStatefulSet(t *testing.T) {
 			},
 			additionalObjs: []client.Object{
 				&corev1.ConfigMap{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      logrotate.ConfigMapName(crName),
-						Namespace: ns,
-					},
+					Name:      logrotate.ConfigMapName(crName),
+					Namespace: ns,
 					Data: map[string]string{
 						logrotate.MongodbConfig: "custom-config",
 					},
 				},
 				&corev1.ConfigMap{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "extra-config",
-						Namespace: ns,
-					},
+					Name:      "extra-config",
+					Namespace: ns,
 					Data: map[string]string{
 						"custom.conf": "custom-config",
 					},
@@ -207,36 +248,20 @@ func TestReconcileStatefulSet(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 
-			mockObjs := []client.Object{
-				tt.cr,
-				&corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      crName + "-ssl",
-						Namespace: tt.cr.Namespace,
-					},
-					Data: map[string][]byte{
-						"ca.crt":  []byte("fake-ca-cert"),
-						"tls.crt": []byte("fake-tls-cert"),
-						"tls.key": []byte("fake-tls-key"),
-					},
-				},
-				&corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      crName + "-ssl-internal",
-						Namespace: tt.cr.Namespace,
-					},
-				},
-
+			mockObjs := append([]client.Object{tt.cr}, tlsSecrets(tt.cr, map[string][]byte{
+				"ca.crt":  caCert,
+				"tls.crt": tlsCert,
+				"tls.key": tlsKey,
+			})...)
+			mockObjs = append(mockObjs,
 				&corev1.ConfigMap{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      logcollector.ConfigMapName(tt.cr.Name),
-						Namespace: tt.cr.Namespace,
-					},
+					Name:      logcollector.ConfigMapName(tt.cr.Name),
+					Namespace: tt.cr.Namespace,
 					Data: map[string]string{
 						"fluentbit_custom.conf": "config",
 					},
 				},
-			}
+			)
 
 			mockObjs = append(mockObjs, tt.additionalObjs...)
 			r := buildFakeClient(mockObjs...)
@@ -271,57 +296,32 @@ func TestReconcileStatefulSet(t *testing.T) {
 			sts.Kind = gvk.Kind
 			sts.APIVersion = gvk.GroupVersion().String()
 
-			compareSts(t, sts, tt.expectedSts)
+			if os.Getenv("UPDATE_COMPARE_FILES") == "1" {
+				updateSts(t, tt.compareFile, sts)
+			}
+
+			compareSts(t, sts, expectedSts(t, tt.compareFile))
 		})
 	}
 }
 
-// instanceModeCR rewrites the default fixture's rs0 as instances[], keeping
-// everything else identical so the generated workloads are comparable.
-func instanceModeCR(t *testing.T, base *api.PerconaServerMongoDB) *api.PerconaServerMongoDB {
+func updateSts(t *testing.T, filename string, sts *appsv1.StatefulSet) {
 	t.Helper()
 
-	cr := base.DeepCopy()
-	rs := cr.Spec.Replsets[0]
+	sts = sts.DeepCopy()
+	delete(sts.Annotations, "percona.com/last-config-hash")
+	delete(sts.Spec.Template.Annotations, naming.AnnotationSSLHash)
+	delete(sts.Spec.Template.Annotations, naming.AnnotationSSLInternalHash)
+	delete(sts.Spec.Template.Annotations, naming.AnnotationPBMTLSHash)
 
-	rs.Size = new(int32(0))
-	rs.VolumeSpec = nil
-	rs.Arbiter = api.Arbiter{}
-	rs.NonVoting = api.NonVotingSpec{}
-	rs.Hidden = api.HiddenSpec{}
-	rs.Instances = []api.InstanceSpec{
-		{
-			Name: "hot", Replicas: 2,
-			RSConfig:   &api.MemberConfigSpec{Priority: new(int32(10)), Votes: new(int32(1))},
-			VolumeSpec: instanceVolumeSpec("fast-nvme", "42Gi"),
-			MultiAZ: api.MultiAZ{Resources: corev1.ResourceRequirements{
-				Limits: corev1.ResourceList{
-					corev1.ResourceCPU:    resource.MustParse("2"),
-					corev1.ResourceMemory: resource.MustParse("4G"),
-				},
-			}},
-		},
-		{
-			Name: "arb", Replicas: 1,
-			RSConfig: &api.MemberConfigSpec{
-				ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))},
-		},
+	data, err := yaml.Marshal(sts)
+	if err != nil {
+		t.Fatal(err)
 	}
-	cr.Spec.Unsafe.ReplsetSize = true
 
-	require.NoError(t, cr.CheckNSetDefaults(context.Background(), version.PlatformKubernetes))
-
-	return cr
-}
-
-func instanceVolumeSpec(storageClass, size string) *api.VolumeSpec {
-	return &api.VolumeSpec{PersistentVolumeClaim: api.PVCSpec{
-		PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
-			StorageClassName: &storageClass,
-			Resources: corev1.VolumeResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
-			},
-		}}}
+	if err := os.WriteFile("testdata/"+filename, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func expectedSts(t *testing.T, filename string) *appsv1.StatefulSet {
@@ -365,6 +365,7 @@ func compareSts(t *testing.T, got, want *appsv1.StatefulSet) {
 	compareSpec := func(got, want appsv1.StatefulSetSpec) {
 		delete(got.Template.Annotations, naming.AnnotationSSLHash)
 		delete(got.Template.Annotations, naming.AnnotationSSLInternalHash)
+		delete(got.Template.Annotations, naming.AnnotationPBMTLSHash)
 		gotBytes, err := yaml.Marshal(got)
 		if err != nil {
 			t.Fatalf("error marshaling got: %v", err)
@@ -384,6 +385,164 @@ func compareSts(t *testing.T, got, want *appsv1.StatefulSet) {
 	}
 }
 
+func tlsSecrets(cr *api.PerconaServerMongoDB, sslData map[string][]byte) []client.Object {
+	return []client.Object{
+		&corev1.Secret{
+			Name:      api.SSLSecretName(cr),
+			Namespace: cr.Namespace,
+			Data:      sslData,
+		},
+		&corev1.Secret{
+			Name:      api.SSLInternalSecretName(cr),
+			Namespace: cr.Namespace,
+		},
+		&corev1.Secret{
+			Name:      tls.CertificatePBMClient(cr).SecretName(),
+			Namespace: cr.Namespace,
+		},
+	}
+}
+
+func TestGetStatefulsetFromReplsetConfigNotInCache(t *testing.T) {
+	ctx := context.Background()
+
+	const (
+		ns     = "sts-config-not-in-cache"
+		crName = ns + "-cr"
+	)
+
+	cr, err := readDefaultCR(crName, ns)
+	require.NoError(t, err)
+	cr.Spec.Replsets[0].Configuration = "operationProfiling:\n  mode: slowOp\n"
+	require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
+
+	rs := cr.Spec.Replset("rs0")
+	configMapName := naming.MongodCustomConfigName(cr, rs)
+	objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
+	objs = append(objs, &corev1.ConfigMap{
+		Name:      configMapName,
+		Namespace: ns,
+		Data: map[string]string{
+			"mongod.conf": string(rs.Configuration),
+		},
+	})
+
+	want, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, rs, resolveGroup(t, cr, rs, naming.GroupMongod))
+	require.NoError(t, err)
+
+	// staleCache hides the config map from the first `misses` reads
+	staleCache := func(misses int) *ReconcilePerconaServerMongoDB {
+		r := buildFakeClient(objs...)
+		r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok && key.Name == configMapName && misses > 0 {
+					misses--
+					return k8serrors.NewNotFound(corev1.Resource("configmaps"), key.Name)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		return r
+	}
+
+	t.Run("config map appears in cache", func(t *testing.T) {
+		got, err := staleCache(2).getStatefulsetFromReplset(ctx, cr, rs, resolveGroup(t, cr, rs, naming.GroupMongod))
+		require.NoError(t, err)
+		require.NotEmpty(t, got.Spec.Template.Annotations[naming.AnnotationConfigHash])
+		require.Equal(t, want.Spec, got.Spec)
+	})
+
+	t.Run("config map never appears in cache", func(t *testing.T) {
+		_, err := staleCache(100).getStatefulsetFromReplset(ctx, cr, rs, resolveGroup(t, cr, rs, naming.GroupMongod))
+		require.ErrorIs(t, err, errConfigNotInCache)
+	})
+}
+
+func TestReconcileStatefulSetFinishedResize(t *testing.T) {
+	ctx := t.Context()
+
+	const (
+		ns     = "sts-finished-resize"
+		crName = ns + "-cr"
+	)
+
+	cr, err := readDefaultCR(crName, ns)
+	require.NoError(t, err)
+	require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
+
+	rs := cr.Spec.Replset("rs0")
+	group := resolveGroup(t, cr, rs, naming.GroupMongod)
+	ls := group.Labels
+	objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
+
+	sts, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, rs, group)
+	require.NoError(t, err)
+	sts.Annotations = map[string]string{
+		api.AnnotationPVCResizeInProgress: time.Now().Format(time.RFC3339),
+		api.AnnotationPVCResizeClaim:      config.MongodDataVolClaimName,
+	}
+
+	pod := newPod(ns, sts.Name+"-0", ls)
+	size := rs.VolumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+	pvc := newPVC(ns, config.MongodDataVolClaimName+"-"+pod.Name, ls, size, size)
+
+	r := buildFakeClient(append(objs, sts, pod, pvc)...)
+
+	_, err = r.reconcileStatefulSet(ctx, cr, rs, group)
+	require.NoError(t, err)
+
+	err = r.client.Get(ctx, client.ObjectKeyFromObject(sts), new(appsv1.StatefulSet))
+	require.True(t, k8serrors.IsNotFound(err), "statefulset must be rebuilt on the next reconcile, got %v", err)
+}
+
+// instanceModeCR rewrites the default fixture's rs0 as instances[], keeping
+// everything else identical so the generated workloads are comparable.
+func instanceModeCR(t *testing.T, base *api.PerconaServerMongoDB) *api.PerconaServerMongoDB {
+	t.Helper()
+
+	cr := base.DeepCopy()
+	rs := cr.Spec.Replsets[0]
+
+	rs.Size = new(int32(0))
+	rs.VolumeSpec = nil
+	rs.Arbiter = api.Arbiter{}
+	rs.NonVoting = api.NonVotingSpec{}
+	rs.Hidden = api.HiddenSpec{}
+	rs.Instances = []api.InstanceSpec{
+		{
+			Name: "hot", Replicas: 2,
+			RSConfig:   &api.MemberConfigSpec{Priority: new(int32(10)), Votes: new(int32(1))},
+			VolumeSpec: instanceVolumeSpec("fast-nvme", "42Gi"),
+			Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{
+					corev1.ResourceCPU:    resource.MustParse("2"),
+					corev1.ResourceMemory: resource.MustParse("4G"),
+				},
+			},
+		},
+		{
+			Name: "arb", Replicas: 1,
+			RSConfig: &api.MemberConfigSpec{
+				ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))},
+		},
+	}
+	cr.Spec.Unsafe.ReplsetSize = true
+
+	require.NoError(t, cr.CheckNSetDefaults(context.Background(), version.PlatformKubernetes))
+
+	return cr
+}
+
+func instanceVolumeSpec(storageClass, size string) *api.VolumeSpec {
+	return &api.VolumeSpec{PersistentVolumeClaim: api.PVCSpec{
+		PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
+			StorageClassName: &storageClass,
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+			},
+		}}}
+}
+
 func TestInstanceModeEquivalence(t *testing.T) {
 	ctx := context.Background()
 
@@ -401,14 +560,14 @@ func TestInstanceModeEquivalence(t *testing.T) {
 		mutate(cr)
 		require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
 
-		r := buildFakeClient(cr,
-			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{
-				Name: crName + "-ssl", Namespace: ns,
-			}},
-			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{
-				Name: crName + "-ssl-internal", Namespace: ns,
-			}},
-		)
+		caCert, tlsCert, tlsKey, err := tls.Issue(tls.GetCertificateSans(cr))
+		require.NoError(t, err)
+
+		r := buildFakeClient(append([]client.Object{cr}, tlsSecrets(cr, map[string][]byte{
+			"ca.crt":  caCert,
+			"tls.crt": tlsCert,
+			"tls.key": tlsKey,
+		})...)...)
 
 		rs := cr.Spec.Replsets[0]
 		set, err := membergroup.Resolve(cr, rs)
@@ -456,6 +615,7 @@ func TestInstanceModeEquivalence(t *testing.T) {
 		t.Fatalf("a legacy replica set and its instances[] rewrite must build the same workload:\n%s", diff)
 	}
 }
+
 func TestStatefulSetRejectsADataBearingGroupWithoutStorage(t *testing.T) {
 	ctx := context.Background()
 

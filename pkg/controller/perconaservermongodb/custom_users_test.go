@@ -8,7 +8,6 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -31,6 +30,8 @@ func (m *mockMongoClientForRoles) UpdateUserRoles(ctx context.Context, db, usern
 }
 
 func TestUpdateRoles(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name               string
 		user               *api.User
@@ -119,6 +120,8 @@ func TestUpdateRoles(t *testing.T) {
 }
 
 func TestRolesChanged(t *testing.T) {
+	t.Parallel()
+
 	r2 := &mongo.Role{
 		Privileges: []mongo.RolePrivilege{
 			{
@@ -346,6 +349,7 @@ func TestRolesChanged(t *testing.T) {
 }
 
 func TestValidateUser(t *testing.T) {
+	t.Parallel()
 
 	tests := map[string]struct {
 		user            *api.User
@@ -409,6 +413,8 @@ func TestValidateUser(t *testing.T) {
 }
 
 func TestGetCustomUserSecret(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	err := corev1.AddToScheme(scheme)
@@ -437,10 +443,8 @@ func TestGetCustomUserSecret(t *testing.T) {
 			crName: "my-cluster-user-has-secret",
 			client: func() client.Client {
 				existingSecret := &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "custom-secret",
-						Namespace: ns,
-					},
+					Name:      "custom-secret",
+					Namespace: ns,
 					Data: map[string][]byte{
 						passKey: []byte("existing-password"),
 					},
@@ -471,11 +475,9 @@ func TestGetCustomUserSecret(t *testing.T) {
 			crName: "my-cluster-existing-secret-missing-password",
 			client: func() client.Client {
 				defaultSecret := &corev1.Secret{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "my-cluster-existing-secret-missing-password-custom-user-secret",
-						Namespace: ns,
-					},
-					Data: map[string][]byte{},
+					Name:      "my-cluster-existing-secret-missing-password-custom-user-secret",
+					Namespace: ns,
+					Data:      map[string][]byte{},
 				}
 
 				return fake.NewClientBuilder().WithScheme(scheme).WithObjects(defaultSecret).Build()
@@ -486,10 +488,8 @@ func TestGetCustomUserSecret(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			cr := &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      tt.crName,
-					Namespace: ns,
-				},
+				Name:      tt.crName,
+				Namespace: ns,
 			}
 
 			secret, err := getCustomUserSecret(ctx, tt.client(), cr, tt.user, passKey)
@@ -519,6 +519,8 @@ func TestGetCustomUserSecret(t *testing.T) {
 }
 
 func TestBuildAnnotationKey(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name      string
 		crName    string
@@ -576,10 +578,8 @@ func TestBuildAnnotationKey(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cr := &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      tt.crName,
-					Namespace: "namespace",
-				},
+				Name:      tt.crName,
+				Namespace: "namespace",
 				Spec: api.PerconaServerMongoDBSpec{
 					CRVersion: version.Version(),
 				},
@@ -607,11 +607,11 @@ func TestBuildAnnotationKey(t *testing.T) {
 // the same annotation key, even when their cluster/user names share a long common
 // prefix that would have been truncated to an identical value by the old logic.
 func TestBuildAnnotationKeyNoCollision(t *testing.T) {
+	t.Parallel()
+
 	cr := &api.PerconaServerMongoDB{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      strings.Repeat("c", 20),
-			Namespace: "namespace",
-		},
+		Name:      strings.Repeat("c", 20),
+		Namespace: "namespace",
 		Spec: api.PerconaServerMongoDBSpec{
 			CRVersion: version.Version(),
 		},

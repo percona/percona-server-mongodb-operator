@@ -15,13 +15,28 @@ spec:
 #  storageScaling:
 #   enableExternalAutoscaling: false
 #   enableVolumeScaling: false
+#   enableVolumeShrink: false
+#   shrinkOpts:
+#     maxDiskUsagePercent: 80
 #   autoscaling:
 #     enabled: false
 #     triggerThresholdPercent: 80
 #     growthStep: 2Gi
 #     maxSize: "10Gi"
+#  vpa:
+#    enabled: false
+#    updateMode: "Off"
+#    controlledValues: RequestsOnly
+#    minAllowed:
+#      cpu: 100m
+#      memory: 256Mi
+#    maxAllowed:
+#      cpu: "8"
+#      memory: 16Gi
+#    stabilizationWindow: 2h
+#    inPlaceResize: true
   crVersion: 1.24.0
-  image: perconalab/percona-server-mongodb-operator:main-mongod8.0
+  image: perconalab/percona-server-mongodb-operator:main-mongod8.3
   imagePullPolicy: Always
 #  tls:
 #    mode: preferTLS
@@ -65,16 +80,21 @@ spec:
 #  vault:
 #    endpointURL: https://vault-service:8200
 #    tlsSecret: my-tls-vault-secret
+#    reinitInterval: 30m
+#    requestInterval: 1m
 #    syncUsers:
 #      role: operator
 #      mountPath: secrets
 #      keyPath: psmdb/operator/namespace/my-cluster-name/users
 #      tokenSecret: my-vault-sync-token-secret
+#      # used when tokenSecret is empty; the Vault role must be bound to this SA and have audience=vault
+#      serviceAccountName: my-vault-sync-sa
   secrets:
     users: my-cluster-name-secrets
     encryptionKey: my-cluster-name-mongodb-encryption-key
 #    ssl: my-cluster-name-ssl
 #    sslInternal: my-cluster-name-ssl-internal
+#    sslPBM: my-cluster-name-pbm
 #    keyFile: my-cluster-name-mongodb-keyfile
 #    vault: my-cluster-name-vault
 #    ldapSecret: my-ldap-secret
@@ -118,6 +138,13 @@ spec:
   replsets:
   - name: rs0
     size: 3
+#    # vpa per-replset overrides (requires spec.vpa.enabled: true).
+#    # objectName defaults to "<cluster>-rs0-vpa" when omitted.
+#    vpa:
+#      objectName: my-custom-vpa-for-rs0   # optional: override convention name
+#      minAllowed:
+#        memory: 512Mi                      # override global minAllowed for rs0
+#      stabilizationWindow: 4h             # override global stabilizationWindow
 #    terminationGracePeriodSeconds: 300
 #    serviceAccountName: default
 #    topologySpreadConstraints:
@@ -217,6 +244,10 @@ spec:
 #      periodSeconds: 3
 #      successThreshold: 1
 #      timeoutSeconds: 2
+#    startupProbe:
+#      failureThreshold: 8640
+#      periodSeconds: 10
+#      timeoutSeconds: 10
 #    containerSecurityContext:
 #      privileged: false
 #    podSecurityContext:
@@ -316,6 +347,20 @@ spec:
         resources:
           requests:
             storage: 3Gi
+#    journalStorage:
+#      persistentVolumeClaim:
+#        storageClassName: standard
+#        accessModes: [ "ReadWriteOnce" ]
+#        resources:
+#          requests:
+#            storage: 2Gi
+#    logStorage:
+#      persistentVolumeClaim:
+#        storageClassName: standard
+#        accessModes: [ "ReadWriteOnce" ]
+#        resources:
+#          requests:
+#            storage: 2Gi
 
     hidden:
       enabled: false
@@ -383,6 +428,20 @@ spec:
           resources:
             requests:
               storage: 3Gi
+#      journalStorage:
+#        persistentVolumeClaim:
+#          storageClassName: standard
+#          accessModes: [ "ReadWriteOnce" ]
+#          resources:
+#            requests:
+#              storage: 2Gi
+#      logStorage:
+#        persistentVolumeClaim:
+#          storageClassName: standard
+#          accessModes: [ "ReadWriteOnce" ]
+#          resources:
+#            requests:
+#              storage: 2Gi
 
     nonvoting:
       enabled: false
@@ -450,6 +509,20 @@ spec:
           resources:
             requests:
               storage: 3Gi
+#      journalStorage:
+#        persistentVolumeClaim:
+#          storageClassName: standard
+#          accessModes: [ "ReadWriteOnce" ]
+#          resources:
+#            requests:
+#              storage: 2Gi
+#      logStorage:
+#        persistentVolumeClaim:
+#          storageClassName: standard
+#          accessModes: [ "ReadWriteOnce" ]
+#          resources:
+#            requests:
+#              storage: 2Gi
     arbiter:
       enabled: false
       size: 1
@@ -578,6 +651,10 @@ spec:
 #        periodSeconds: 3
 #        successThreshold: 1
 #        timeoutSeconds: 2
+#      startupProbe:
+#        failureThreshold: 8640
+#        periodSeconds: 10
+#        timeoutSeconds: 10
 #      containerSecurityContext:
 #        privileged: false
 #      podSecurityContext:
@@ -642,6 +719,20 @@ spec:
           resources:
             requests:
               storage: 3Gi
+#      journalStorage:
+#        persistentVolumeClaim:
+#          storageClassName: standard
+#          accessModes: [ "ReadWriteOnce" ]
+#          resources:
+#            requests:
+#              storage: 2Gi
+#      logStorage:
+#        persistentVolumeClaim:
+#          storageClassName: standard
+#          accessModes: [ "ReadWriteOnce" ]
+#          resources:
+#            requests:
+#              storage: 2Gi
 #      hostAliases:
 #      - ip: "10.10.0.2"
 #        hostnames:
@@ -650,6 +741,12 @@ spec:
 
     mongos:
       size: 3
+#      # vpa per-mongos overrides (requires spec.vpa.enabled: true).
+#      # objectName defaults to "<cluster>-mongos-vpa" when omitted.
+#      vpa:
+#        objectName: my-custom-vpa-for-mongos
+#        maxAllowed:
+#          cpu: "4"
 #      terminationGracePeriodSeconds: 300
 #      serviceAccountName: default
 #      topologySpreadConstraints:
@@ -1063,22 +1160,84 @@ spec:
 #      configuration: |
 #        /data/db/logs/mongod.full.log {
 #           daily
-#           maxsize 100M
+#           maxsize 500M
 #           rotate 7
 #           missingok
-#           nocompress
+#           compress
+#           delaycompress
 #           notifempty
 #           copytruncate
-#           prerotate
-#               # rotate mongod.log using 'db.adminCommand({ logRotate: 1 })'
-#               mongosh "mongodb://${MONGODB_USER}:${MONGODB_PASSWORD}@${MONGODB_HOST}:${MONGODB_PORT}/admin" \
-#                 --eval 'db.adminCommand({ logRotate: 1 })'
-#               find /data/db/logs/ -type f -name 'mongod.log.*' -mtime +7 -delete
+#           sharedscripts
+#           postrotate
+#               export HOME=/tmp
+#               if [ -d /etc/users-secret ]; then
+#                   MONGODB_USER=$(cat /etc/users-secret/MONGODB_CLUSTER_ADMIN_USER_ESCAPED) || exit 1
+#                   MONGODB_PASSWORD=$(cat /etc/users-secret/MONGODB_CLUSTER_ADMIN_PASSWORD_ESCAPED) || exit 1
+#               fi
+#               uri="mongodb://${MONGODB_USER}:${MONGODB_PASSWORD}@${MONGODB_HOST}:${MONGODB_PORT}/admin?directConnection=true"
+#               tls_pem=
+#               tls_allow_invalid=
+#               if [ "${MONGODB_TLS_ENABLED:-false}" = true ]; then
+#                   tls_dir=/etc/mongodb-ssl
+#                   if [ "${MONGODB_TLS_INSECURE:-false}" = true ]; then
+#                       tls_allow_invalid=--tlsAllowInvalidCertificates
+#                   fi
+#                   tls_pem=/tmp/logrotate-mongosh.pem
+#                   umask 077
+#                   cat "$tls_dir/tls.key" "$tls_dir/tls.crt" >"$tls_pem" || exit 1
+#               fi
+#               if ! mongosh "$uri" \
+#                   ${tls_pem:+--tls --tlsAllowInvalidHostnames $tls_allow_invalid --tlsCAFile "$tls_dir/ca.crt" --tlsCertificateKeyFile "$tls_pem"} \
+#                   --eval 'db.adminCommand({ logRotate: 1 })'; then
+#                   echo 'ERROR: failed to rotate mongod.log with mongosh' >&2
+#                   exit 1
+#               fi
+#               LOG_PATH=/data/db/logs/mongod.log MAX_FILE_KIB=512000 MAX_COUNT=7 DAYS=7 \
+#                   bash /opt/percona/logcollector/logrotate/mongodb-log-retention.sh || exit 1
+#           endscript
+#        }
+#
+#        /data/db/logs/mongos.full.log {
+#           daily
+#           maxsize 500M
+#           rotate 7
+#           missingok
+#           compress
+#           delaycompress
+#           notifempty
+#           copytruncate
+#           sharedscripts
+#           postrotate
+#               export HOME=/tmp
+#               if [ -d /etc/users-secret ]; then
+#                   MONGODB_USER=$(cat /etc/users-secret/MONGODB_CLUSTER_ADMIN_USER_ESCAPED) || exit 1
+#                   MONGODB_PASSWORD=$(cat /etc/users-secret/MONGODB_CLUSTER_ADMIN_PASSWORD_ESCAPED) || exit 1
+#               fi
+#               uri="mongodb://${MONGODB_USER}:${MONGODB_PASSWORD}@${MONGODB_HOST}:${MONGODB_PORT}/admin"
+#               tls_pem=
+#               tls_allow_invalid=
+#               if [ "${MONGODB_TLS_ENABLED:-false}" = true ]; then
+#                   tls_dir=/etc/mongodb-ssl
+#                   if [ "${MONGODB_TLS_INSECURE:-false}" = true ]; then
+#                       tls_allow_invalid=--tlsAllowInvalidCertificates
+#                   fi
+#                   tls_pem=/tmp/logrotate-mongosh.pem
+#                   umask 077
+#                   cat "$tls_dir/tls.key" "$tls_dir/tls.crt" >"$tls_pem" || exit 1
+#               fi
+#               if ! mongosh "$uri" \
+#                   ${tls_pem:+--tls --tlsAllowInvalidHostnames $tls_allow_invalid --tlsCAFile "$tls_dir/ca.crt" --tlsCertificateKeyFile "$tls_pem"} \
+#                   --eval 'db.adminCommand({ logRotate: 1 })'; then
+#                   echo 'ERROR: failed to rotate mongos.log with mongosh' >&2
+#                   exit 1
+#               fi
+#               LOG_PATH=/data/db/logs/mongos.log MAX_FILE_KIB=512000 MAX_COUNT=7 DAYS=7 \
+#                   bash /opt/percona/logcollector/logrotate/mongodb-log-retention.sh || exit 1
 #           endscript
 #        }
 #      extraConfig:
 #        name: logrotate-config
-#      schedule: "0 0 * * *"
+#      schedule: "0 * * * *"
 #      # Add a liveness/readiness probe for the logrotate container.
 #      # When not set, the container has no probes.
 #      livenessProbe:

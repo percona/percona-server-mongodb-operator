@@ -6,10 +6,13 @@ from typing import Any
 
 from pytest_html import extras
 
+from lib.allure_support import attach_summary, mask
 from lib.k8s_collector import K8sCollector
 from lib.kubectl import kubectl_bin
+from lib.secret_scan import register_known_secrets
 
 MIN_READY_NODES = 3
+MIN_READY_NODES_BY_PLATFORM = {"minikube": 1}
 
 ENV_VARS_TO_REPORT = [
     "KUBE_VERSION",
@@ -31,13 +34,11 @@ ENV_VARS_TO_REPORT = [
     "IMAGE_BACKUP",
     "IMAGE_PMM_CLIENT",
     "IMAGE_PMM_SERVER",
-    "IMAGE_PMM3_CLIENT",
-    "IMAGE_PMM3_SERVER",
     "IMAGE_LOGCOLLECTOR",
     "IMAGE_CLUSTERSYNC",
     "CERT_MANAGER_VER",
     "CHAOS_MESH_VER",
-    "MINIO_VER",
+    "SEAWEEDFS_VER",
     "CLEAN_NAMESPACE",
     "DELETE_CRD_ON_START",
     "SKIP_DELETE",
@@ -74,8 +75,17 @@ def pytest_html_results_summary(
         prefix.append(table)
 
 
-def check_nodes_ready(min_ready: int = MIN_READY_NODES) -> dict[str, Any]:
+def min_ready_nodes(platform: str | None = None) -> int:
+    """Return the minimum ready-node count required for a platform."""
+    platform = platform or os.environ.get("PLATFORM", "")
+    return MIN_READY_NODES_BY_PLATFORM.get(platform.lower(), MIN_READY_NODES)
+
+
+def check_nodes_ready(min_ready: int | None = None) -> dict[str, Any]:
     """Return node readiness counts at the current moment."""
+    if min_ready is None:
+        min_ready = min_ready_nodes()
+
     output = kubectl_bin(
         "get",
         "nodes",
@@ -89,7 +99,12 @@ def check_nodes_ready(min_ready: int = MIN_READY_NODES) -> dict[str, Any]:
     statuses = [s for s in output.split() if s in ("True", "False")]
     ready = sum(1 for s in statuses if s == "True")
     total = len(statuses)
-    return {"ready": ready, "total": total, "ok": total > 0 and ready >= min_ready}
+    return {
+        "ready": ready,
+        "total": total,
+        "required": min_ready,
+        "ok": total > 0 and ready >= min_ready,
+    }
 
 
 def _nodes_cell(nodes: dict[str, Any] | None) -> str:
@@ -173,7 +188,10 @@ def generate_report(namespace: str) -> list[Any]:
         </div>
         """
 
-    summary = K8sCollector(namespace).capture_summary()
+    # Masked once for both the HTML report and Allure.
+    register_known_secrets(namespace)
+    summary = {key: mask(text) for key, text in K8sCollector(namespace).capture_summary().items()}
+    attach_summary(summary)
 
     return [
         extras.html(
@@ -187,4 +205,8 @@ def generate_report(namespace: str) -> list[Any]:
                 "Kubernetes Events", highlight_log_levels(summary["events"])
             )
         ),
+        extras.html(
+            create_collapsible_section("PBM Status and Logs", html.escape(summary["pbm"]))
+        ),
+        extras.html(create_collapsible_section("Mongod Logs", html.escape(summary["mongod"]))),
     ]

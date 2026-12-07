@@ -39,12 +39,24 @@ const (
 	BackupStateRunning   BackupState = "running"
 	BackupStateError     BackupState = "error"
 	BackupStateReady     BackupState = "ready"
+	BackupStateCanceling BackupState = "canceling"
+	BackupStateCanceled  BackupState = "canceled"
+)
+
+type BackupWaitingReason string
+
+const (
+	BackupWaitingReasonConcurrentJob BackupWaitingReason = "ConcurrentJob"
+	BackupWaitingReasonClusterSync   BackupWaitingReason = "ClusterSync"
+	BackupWaitingReasonBackupLease   BackupWaitingReason = "BackupLease"
 )
 
 // PerconaServerMongoDBBackupStatus defines the observed state of PerconaServerMongoDBBackup
 type PerconaServerMongoDBBackupStatus struct {
 	Type         defs.BackupType              `json:"type,omitempty"`
 	State        BackupState                  `json:"state,omitempty"`
+	// WaitingReason identifies the blocker while State is waiting.
+	WaitingReason BackupWaitingReason          `json:"waitingReason,omitempty"`
 	Destination  string                       `json:"destination,omitempty"`
 	StorageName  string                       `json:"storageName,omitempty"`
 	S3           *BackupStorageS3Spec         `json:"s3,omitempty"`
@@ -80,6 +92,16 @@ type SnapshotInfo struct {
 	ReplsetName string `json:"replsetName,omitempty"`
 	// SnapshotName is the name of the snapshot.
 	SnapshotName string `json:"snapshotName,omitempty"`
+	// JournalSnapshotName is the name of the journal volume snapshot, set when the node has journalStorage.
+	JournalSnapshotName string `json:"journalSnapshotName,omitempty"`
+}
+
+// Names returns the data and, if taken, journal snapshot names.
+func (s SnapshotInfo) Names() []string {
+	if s.JournalSnapshotName == "" {
+		return []string{s.SnapshotName}
+	}
+	return []string{s.SnapshotName, s.JournalSnapshotName}
 }
 
 func (s SnapshotInfos) GetSnapshotInfo(replsetName string) *SnapshotInfo {

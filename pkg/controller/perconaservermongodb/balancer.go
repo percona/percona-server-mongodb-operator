@@ -27,6 +27,10 @@ func (r *ReconcilePerconaServerMongoDB) enableBalancerIfNeeded(ctx context.Conte
 		return nil
 	}
 
+	if cr.IsPVCShrinkInProgress() {
+		return nil
+	}
+
 	uptodate, err := r.isAllSfsUpToDate(ctx, cr)
 	if err != nil {
 		return errors.Wrap(err, "failed to check if all sfs are up to date")
@@ -120,6 +124,16 @@ func (r *ReconcilePerconaServerMongoDB) disableBalancerIfNeeded(ctx context.Cont
 		cr.Spec.Unmanaged {
 		return nil
 	}
+
+	certOK, err := r.mongosCertCoversHosts(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "check mongos certificate")
+	}
+	if !certOK {
+		logf.FromContext(ctx).V(1).Info("Waiting for mongos to serve a certificate valid for its hostnames, skipping balancer disable")
+		return nil
+	}
+
 	return r.disableBalancer(ctx, cr)
 }
 
@@ -138,6 +152,11 @@ func (r *ReconcilePerconaServerMongoDB) disableBalancer(ctx context.Context, cr 
 	}
 	if err != nil {
 		return errors.Wrapf(err, "get mongos statefulset %s", msSts.Name)
+	}
+
+	if msSts.Spec.Replicas != nil && *msSts.Spec.Replicas == 0 {
+		log.V(1).Info("mongos is not scaled up yet, skipping balancer disable", "statefulset", msSts.Name)
+		return nil
 	}
 
 	mongosSession, err := r.mongosClientWithRole(ctx, cr, api.RoleClusterAdmin)

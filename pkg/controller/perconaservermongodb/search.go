@@ -8,7 +8,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -40,10 +39,6 @@ func (r *ReconcilePerconaServerMongoDB) reconcileSearch(ctx context.Context, cr 
 	if err := r.createOrUpdateConfigMap(ctx, cr, cm); err != nil {
 		return errors.Wrapf(err, "reconcile mongot ConfigMap %s", cm.Name)
 	}
-	configHash, err := psmdbconfig.HashConfigMap(cm)
-	if err != nil {
-		return errors.Wrapf(err, "hash mongot ConfigMap %s", cm.Name)
-	}
 
 	svc := vectorsearch.Service(cr, rs)
 	if err := setControllerReference(cr, svc, r.scheme); err != nil {
@@ -53,28 +48,43 @@ func (r *ReconcilePerconaServerMongoDB) reconcileSearch(ctx context.Context, cr 
 		return errors.Wrapf(err, "reconcile mongot Service %s", svc.Name)
 	}
 
+	_, err = r.reconcileStatefulSet(ctx, cr, rs, searchGroup(cr, rs))
+	return errors.Wrap(err, "reconcile mongot StatefulSet")
+}
+
+func (r *ReconcilePerconaServerMongoDB) getSearchStatefulSet(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) (*appsv1.StatefulSet, error) {
+	cm, err := vectorsearch.ConfigMap(cr, rs)
+	if err != nil {
+		return nil, errors.Wrapf(err, "build mongot ConfigMap for %s", rs.Name)
+	}
+	configHash, err := psmdbconfig.HashConfigMap(cm)
+	if err != nil {
+		return nil, errors.Wrapf(err, "hash mongot ConfigMap %s", cm.Name)
+	}
 	sslAnnotations, err := r.sslAnnotation(ctx, cr.DeepCopy() /* sslAnnotation mutates status conditions */)
 	if err != nil {
-		return errors.Wrap(err, "get ssl annotations")
+		return nil, errors.Wrap(err, "get ssl annotations")
 	}
 
 	sts := vectorsearch.StatefulSet(cr, rs, r.initImage, configHash, sslAnnotations)
-
-	s := new(appsv1.StatefulSet)
-	if err := r.client.Get(ctx, client.ObjectKeyFromObject(sts), s); err == nil {
-		if _, ok := s.Annotations[api.AnnotationRestoreInProgress]; ok {
-			return nil
+	current := new(appsv1.StatefulSet)
+	if err := r.client.Get(ctx, client.ObjectKeyFromObject(sts), current); err == nil {
+		sts.Annotations = current.Annotations
+		if value, ok := current.Spec.Template.Annotations[naming.AnnotationKubectlRestartedAt]; ok {
+			sts.Spec.Template.Annotations[naming.AnnotationKubectlRestartedAt] = value
+		}
+	} else if !k8serrors.IsNotFound(err) {
+		return nil, errors.Wrap(err, "get mongot StatefulSet")
+	}
+	if _, ok := current.Spec.Template.Annotations[naming.AnnotationKubectlRestartedAt]; !ok {
+		if value, ok := cr.Annotations[api.AnnotationPreservedRestartedAt(sts.Name)]; ok {
+			sts.Spec.Template.Annotations[naming.AnnotationKubectlRestartedAt] = value
 		}
 	}
-
 	if err := setControllerReference(cr, sts, r.scheme); err != nil {
-		return errors.Wrapf(err, "set owner ref for StatefulSet %s", sts.Name)
+		return nil, errors.Wrapf(err, "set owner ref for StatefulSet %s", sts.Name)
 	}
-	if err := r.createOrUpdate(ctx, sts); err != nil {
-		return errors.Wrapf(err, "reconcile mongot StatefulSet %s", sts.Name)
-	}
-
-	return nil
+	return sts, nil
 }
 
 // deleteSearch removes any mongot StatefulSet, Service, and ConfigMap
@@ -84,9 +94,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcileSearch(ctx context.Context, cr 
 // caller is reconciling toward "absent".
 func (r *ReconcilePerconaServerMongoDB) deleteSearch(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) error {
 	ns := cr.Namespace
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: naming.SearchStatefulSetName(cr, rs), Namespace: ns}}
-	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: naming.SearchServiceName(cr, rs), Namespace: ns}}
-	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: naming.SearchConfigMapName(cr, rs), Namespace: ns}}
+	sts := &appsv1.StatefulSet{Name: naming.SearchStatefulSetName(cr, rs), Namespace: ns}
+	svc := &corev1.Service{Name: naming.SearchServiceName(cr, rs), Namespace: ns}
+	cm := &corev1.ConfigMap{Name: naming.SearchConfigMapName(cr, rs), Namespace: ns}
 
 	if err := k8sutils.DeleteIfExists(ctx, r.client, sts); err != nil {
 		return errors.Wrapf(err, "delete StatefulSet %s", sts.Name)

@@ -5,7 +5,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
@@ -15,15 +14,15 @@ import (
 )
 
 func TestContainers(t *testing.T) {
+	t.Parallel()
+
 	testEnvVar := []corev1.EnvVar{
 		{Name: "TEST_ENV1", Value: "test-value1"},
 	}
 	testEnvFrom := []corev1.EnvFromSource{
 		{
 			ConfigMapRef: &corev1.ConfigMapEnvSource{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: "test-configmap",
-				},
+				Name: "test-configmap",
 			},
 		},
 	}
@@ -35,6 +34,8 @@ func TestContainers(t *testing.T) {
 		Schedule: "0 0 * * *",
 	}
 	tests := map[string]struct {
+		crVersion              string
+		tls                    *api.TLSSpec
 		logCollector           *api.LogCollectorSpec
 		logRotate              *api.LogRotateSpec
 		secrets                *corev1.Secret
@@ -57,7 +58,48 @@ func TestContainers(t *testing.T) {
 				ImagePullPolicy: corev1.PullIfNotPresent,
 			},
 			expectedContainerNames: []string{"logs", "logrotate"},
-			expectedContainers:     expectedContainers("", nil, nil, nil),
+			expectedContainers:     expectedContainers("", nil, nil, nil, new(true), false),
+		},
+		"logcollector enabled with invalid certificates allowed": {
+			tls: &api.TLSSpec{Mode: api.TLSModeRequire, AllowInvalidCertificates: new(true)},
+			logCollector: &api.LogCollectorSpec{
+				Enabled:         true,
+				Image:           "log-test-image",
+				ImagePullPolicy: corev1.PullIfNotPresent,
+			},
+			expectedContainerNames: []string{"logs", "logrotate"},
+			expectedContainers:     expectedContainers("", nil, nil, nil, new(true), true),
+		},
+		"logcollector enabled with invalid certificates disallowed": {
+			tls: &api.TLSSpec{Mode: api.TLSModeRequire, AllowInvalidCertificates: new(false)},
+			logCollector: &api.LogCollectorSpec{
+				Enabled:         true,
+				Image:           "log-test-image",
+				ImagePullPolicy: corev1.PullIfNotPresent,
+			},
+			expectedContainerNames: []string{"logs", "logrotate"},
+			expectedContainers:     expectedContainers("", nil, nil, nil, new(true), false),
+		},
+		"logcollector enabled with TLS disabled": {
+			tls: &api.TLSSpec{Mode: api.TLSModeDisabled, AllowInvalidCertificates: new(true)},
+			logCollector: &api.LogCollectorSpec{
+				Enabled:         true,
+				Image:           "log-test-image",
+				ImagePullPolicy: corev1.PullIfNotPresent,
+			},
+			expectedContainerNames: []string{"logs", "logrotate"},
+			expectedContainers:     expectedContainers("", nil, nil, nil, new(false), false),
+		},
+		"logcollector enabled on 1.23.0": {
+			crVersion: "1.23.0",
+			tls:       &api.TLSSpec{Mode: api.TLSModeRequire, AllowInvalidCertificates: new(true)},
+			logCollector: &api.LogCollectorSpec{
+				Enabled:         true,
+				Image:           "log-test-image",
+				ImagePullPolicy: corev1.PullIfNotPresent,
+			},
+			expectedContainerNames: []string{"logs", "logrotate"},
+			expectedContainers:     expectedContainers("", nil, nil, nil, nil, false),
 		},
 		"logcollector enabled with configuration": {
 			logCollector: &api.LogCollectorSpec{
@@ -67,7 +109,7 @@ func TestContainers(t *testing.T) {
 				Configuration:   "my-config",
 			},
 			expectedContainerNames: []string{"logs", "logrotate"},
-			expectedContainers:     expectedContainers("my-config", nil, nil, nil),
+			expectedContainers:     expectedContainers("my-config", nil, nil, nil, new(true), false),
 		},
 		"logcollector enabled with env variable": {
 			logCollector: &api.LogCollectorSpec{
@@ -79,7 +121,7 @@ func TestContainers(t *testing.T) {
 				EnvFrom:         testEnvFrom,
 			},
 			expectedContainerNames: []string{"logs", "logrotate"},
-			expectedContainers:     expectedContainers("my-config", testEnvVar, testEnvFrom, nil),
+			expectedContainers:     expectedContainers("my-config", testEnvVar, testEnvFrom, nil, new(true), false),
 		},
 		"logcollector enabled with logrotate": {
 			logCollector: &api.LogCollectorSpec{
@@ -89,7 +131,7 @@ func TestContainers(t *testing.T) {
 			},
 			logRotate:              testLogRotate,
 			expectedContainerNames: []string{"logs", "logrotate"},
-			expectedContainers:     expectedContainers("", nil, nil, testLogRotate),
+			expectedContainers:     expectedContainers("", nil, nil, testLogRotate, new(true), false),
 		},
 	}
 
@@ -100,17 +142,20 @@ func TestContainers(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			cr := &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "my-cluster",
-					Namespace: "default",
-				},
+				Name:      "my-cluster",
+				Namespace: "default",
 				Spec: api.PerconaServerMongoDBSpec{
 					CRVersion:    version.Version(),
 					LogCollector: logColl,
+					TLS:          tt.tls,
 					Secrets: &api.SecretsSpec{
 						Users: "users-secret",
 					},
 				},
+			}
+
+			if tt.crVersion != "" {
+				cr.Spec.CRVersion = tt.crVersion
 			}
 
 			containers, err := Containers(cr, 27017, config.MongodLogVolume())
@@ -134,34 +179,28 @@ func TestContainers(t *testing.T) {
 }
 
 func TestContainersProbes(t *testing.T) {
+	t.Parallel()
+
 	logsLiveness := &corev1.Probe{
 		InitialDelaySeconds: 15,
-		ProbeHandler: corev1.ProbeHandler{
-			Exec: &corev1.ExecAction{Command: []string{"/bin/true"}},
-		},
+		Exec:                &corev1.ExecAction{Command: []string{"/bin/true"}},
 	}
 	logsReadiness := &corev1.Probe{
 		InitialDelaySeconds: 5,
-		ProbeHandler: corev1.ProbeHandler{
-			TCPSocket: &corev1.TCPSocketAction{Port: intstr.FromInt(2020)},
-		},
+		TCPSocket:           &corev1.TCPSocketAction{Port: intstr.FromInt(2020)},
 	}
 	rotateLiveness := &corev1.Probe{
 		InitialDelaySeconds: 20,
-		ProbeHandler: corev1.ProbeHandler{
-			Exec: &corev1.ExecAction{Command: []string{"/bin/true"}},
-		},
+		Exec:                &corev1.ExecAction{Command: []string{"/bin/true"}},
 	}
 	rotateReadiness := &corev1.Probe{
 		InitialDelaySeconds: 3,
-		ProbeHandler: corev1.ProbeHandler{
-			Exec: &corev1.ExecAction{Command: []string{"/bin/true"}},
-		},
+		Exec:                &corev1.ExecAction{Command: []string{"/bin/true"}},
 	}
 
 	newCR := func() *api.PerconaServerMongoDB {
 		return &api.PerconaServerMongoDB{
-			ObjectMeta: metav1.ObjectMeta{Name: "my-cluster", Namespace: "default"},
+			Name: "my-cluster", Namespace: "default",
 			Spec: api.PerconaServerMongoDBSpec{
 				CRVersion: version.Version(),
 				Secrets:   &api.SecretsSpec{Users: "users-secret"},
@@ -246,6 +285,8 @@ func expectedContainers(
 	envVars []corev1.EnvVar,
 	envFrom []corev1.EnvFromSource,
 	logrotateConfig *api.LogRotateSpec,
+	tlsEnabled *bool,
+	allowInvalidCertificates bool,
 ) []corev1.Container {
 	envs := []corev1.EnvVar{
 		{Name: "LOG_DATA_DIR", Value: config.MongodContainerDataLogsDir},
@@ -303,10 +344,8 @@ func expectedContainers(
 				Name: "MONGODB_USER",
 				ValueFrom: &corev1.EnvVarSource{
 					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "internal-my-cluster-users",
-						},
-						Key:      "MONGODB_CLUSTER_ADMIN_USER_ESCAPED",
+						Name:     "internal-my-cluster-users",
+						Key:      api.EnvMongoDBClusterAdminUser + "_ESCAPED",
 						Optional: &boolFalse,
 					},
 				},
@@ -315,10 +354,8 @@ func expectedContainers(
 				Name: "MONGODB_PASSWORD",
 				ValueFrom: &corev1.EnvVarSource{
 					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: "internal-my-cluster-users",
-						},
-						Key:      "MONGODB_CLUSTER_ADMIN_PASSWORD_ESCAPED",
+						Name:     "internal-my-cluster-users",
+						Key:      api.EnvMongoDBClusterAdminPassword + "_ESCAPED",
 						Optional: &boolFalse,
 					},
 				},
@@ -328,6 +365,24 @@ func expectedContainers(
 			{Name: config.MongodDataVolClaimName, MountPath: config.MongodContainerDataDir},
 			{Name: config.BinVolumeName, MountPath: config.BinMountPath},
 		},
+	}
+
+	if tlsEnabled != nil {
+		logRotateC.VolumeMounts = append(logRotateC.VolumeMounts, corev1.VolumeMount{
+			Name: "users-secret-file", MountPath: "/etc/users-secret", ReadOnly: true,
+		})
+		tlsValue := "false"
+		if *tlsEnabled {
+			tlsValue = "true"
+			logRotateC.VolumeMounts = append(logRotateC.VolumeMounts, corev1.VolumeMount{
+				Name: "ssl", MountPath: config.SSLDir, ReadOnly: true,
+			})
+		}
+		logRotateC.Env = append(logRotateC.Env, corev1.EnvVar{Name: "MONGODB_TLS_ENABLED", Value: tlsValue})
+	}
+
+	if allowInvalidCertificates {
+		logRotateC.Env = append(logRotateC.Env, corev1.EnvVar{Name: "MONGODB_TLS_INSECURE", Value: "true"})
 	}
 
 	if logrotateConfig != nil {

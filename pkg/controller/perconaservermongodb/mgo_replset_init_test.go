@@ -2,7 +2,9 @@ package perconaservermongodb
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,42 +21,139 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
+
+func TestMongoInitAdminUserEscaping(t *testing.T) {
+	t.Parallel()
+
+	const prefix = `db.getSiblingDB("admin").createUser(`
+
+	for _, tc := range []struct {
+		name string
+		user string
+		pwd  string
+	}{
+		{name: "double quote", user: "userAdmin", pwd: `literal"quote`},
+		{name: "single quote", user: "user'Admin", pwd: "literal'quote"},
+		{name: "backslash and newline", user: "userAdmin", pwd: "back\\slash\nnext"},
+		{name: "shell metacharacters", user: "userAdmin", pwd: "$(false);`false`$HOME"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quotedExpression, err := mongoInitAdminUser(tc.user, tc.pwd)
+			require.NoError(t, err)
+
+			actual, err := exec.Command("sh", "-c", `set -- `+quotedExpression+`; printf '%s' "$1"`).Output()
+			require.NoError(t, err)
+
+			expression := string(actual)
+			require.True(t, strings.HasPrefix(expression, prefix), "unexpected JavaScript: %q", expression)
+			require.True(t, strings.HasSuffix(expression, ")"), "unexpected JavaScript: %q", expression)
+
+			var userDoc struct {
+				User  string   `json:"user"`
+				Pwd   string   `json:"pwd"`
+				Roles []string `json:"roles"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(expression, prefix), ")")), &userDoc))
+			assert.Equal(t, tc.user, userDoc.User)
+			assert.Equal(t, tc.pwd, userDoc.Pwd)
+			assert.Equal(t, []string{"userAdminAnyDatabase"}, userDoc.Roles)
+		})
+	}
+}
+
+func TestHandleReplsetInitPassesConfigWithoutShell(t *testing.T) {
+	t.Parallel()
+
+	const replsetName = "rs'$(echo name)"
+	const tagValue = "literal\"quote'$(echo tag)\nnext"
+
+	exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
+	r, cr, rs := setupReplsetInitTest(t, &initMongoClientProvider{}, exec)
+	rs.Configuration = api.MongoConfiguration("replication:\n  replSetName: \"" + replsetName + "\"\n")
+	podName := cr.Name + "-" + rs.Name + "-0"
+	rs.ReplsetOverrides = api.ReplsetOverrides{
+		podName: {Tags: map[string]string{"special": tagValue}},
+	}
+
+	set, err := membergroup.Resolve(cr, rs)
+	require.NoError(t, err)
+
+	_, _, err = r.handleReplsetInit(context.Background(), cr, rs, set)
+	require.NoError(t, err)
+	require.NotEmpty(t, exec.initCommand)
+	assert.Equal(t, "mongosh", exec.initCommand[0])
+	assert.Contains(t, exec.initCommand, "--port")
+
+	const prefix = "rs.initiate("
+	require.True(t, strings.HasPrefix(exec.initInput, prefix), "unexpected JavaScript: %q", exec.initInput)
+	require.True(t, strings.HasSuffix(exec.initInput, ")\n"), "unexpected JavaScript: %q", exec.initInput)
+
+	var config struct {
+		ID      string `json:"_id"`
+		Version int    `json:"version"`
+		Members []struct {
+			Tags map[string]string `json:"tags"`
+		} `json:"members"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(exec.initInput, prefix), ")\n")), &config))
+	assert.Equal(t, replsetName, config.ID)
+	assert.Equal(t, 1, config.Version)
+	require.Len(t, config.Members, 1)
+	assert.Equal(t, tagValue, config.Members[0].Tags["special"])
+}
 
 // initMongoClientProvider lets a test decide, per role, whether obtaining a
 // mongo client succeeds. handleReplsetInit is only reached when the
 // RoleClusterAdmin connection fails, and createOrUpdateSystemUsers connects as
 // RoleUserAdmin.
 type initMongoClientProvider struct {
-	clusterAdminErr error
-	userAdminErr    error
-	cr              *api.PerconaServerMongoDB
-	pods            []client.Object
+	clusterAdminErr  error
+	userAdminErr     error
+	mongosErr        error
+	cr               *api.PerconaServerMongoDB
+	pods             []client.Object
+	clusterAdminConf *mongo.DialConfig
+	// rsClient, if set, backs every RoleClusterAdmin connection so a test
+	// can inspect the replset config the reconcile wrote.
+	rsClient mongo.Client
 }
 
-func (p *initMongoClientProvider) Mongo(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, role api.SystemUserRole) (mongo.Client, error) {
+func (p *initMongoClientProvider) Mongo(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
 	if role == api.RoleUserAdmin {
 		if p.userAdminErr != nil {
 			return nil, p.userAdminErr
 		}
-		return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(int), Client: mongoFake.NewClient()}, nil
+		return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(atomic.Int32), Client: mongoFake.NewClient()}, nil
+	}
+	p.clusterAdminConf = &mongo.DialConfig{Backoff: mongo.DefaultBackoff()}
+	for _, opt := range opts {
+		opt(p.clusterAdminConf)
 	}
 	if p.clusterAdminErr != nil {
 		return nil, p.clusterAdminErr
 	}
-	return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(int), Client: mongoFake.NewClient()}, nil
+	if p.rsClient != nil {
+		return p.rsClient, nil
+	}
+	return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(atomic.Int32), Client: mongoFake.NewClient()}, nil
 }
 
-func (p *initMongoClientProvider) Mongos(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole) (mongo.Client, error) {
-	return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(int), Client: mongoFake.NewClient()}, nil
+func (p *initMongoClientProvider) Mongos(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
+	if p.mongosErr != nil {
+		return nil, p.mongosErr
+	}
+	return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(atomic.Int32), Client: mongoFake.NewClient()}, nil
 }
 
-func (p *initMongoClientProvider) Standalone(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, host string, tlsEnabled bool) (mongo.Client, error) {
-	return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(int), Client: mongoFake.NewClient()}, nil
+func (p *initMongoClientProvider) Standalone(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, host string, tlsEnabled bool, opts ...mongo.ConfigOption) (mongo.Client, error) {
+	return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(atomic.Int32), Client: mongoFake.NewClient()}, nil
 }
 
 // replsetInitExecRecorder mocks the in-pod command execution performed by
@@ -67,6 +166,8 @@ type replsetInitExecRecorder struct {
 	authCheckErrAfterFirst    error
 	createUserCalls           atomic.Int32
 	authCheckCalls            atomic.Int32
+	initCommand               []string
+	initInput                 string
 }
 
 func (m *replsetInitExecRecorder) Exec(ctx context.Context, pod *corev1.Pod, containerName string, command []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) error {
@@ -77,7 +178,13 @@ func (m *replsetInitExecRecorder) Exec(ctx context.Context, pod *corev1.Pod, con
 			_, _ = stdout.Write([]byte("db version v7.0.0"))
 		}
 		return nil
-	case strings.Contains(joined, "rs.initiate"):
+	case stdin != nil:
+		input, err := io.ReadAll(stdin)
+		if err != nil {
+			return err
+		}
+		m.initCommand = append([]string(nil), command...)
+		m.initInput = string(input)
 		return nil
 	case strings.Contains(joined, "isWritablePrimary"):
 		if stdout != nil {
@@ -106,11 +213,9 @@ func fakeMongodPod(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, name strin
 	ls[naming.LabelKubernetesComponent] = naming.ComponentMongod
 
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: cr.Namespace,
-			Labels:    ls,
-		},
+		Name:      name,
+		Namespace: cr.Namespace,
+		Labels:    ls,
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "mongod"}},
 		},
@@ -135,10 +240,8 @@ func fakeMongodPod(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, name strin
 
 func internalUsersSecret(cr *api.PerconaServerMongoDB) *corev1.Secret {
 	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      api.InternalUserSecretName(cr),
-			Namespace: cr.Namespace,
-		},
+		Name:      api.InternalUserSecretName(cr),
+		Namespace: cr.Namespace,
 		Data: map[string][]byte{
 			api.EnvMongoDBUserAdminUser:          []byte("userAdmin"),
 			api.EnvMongoDBUserAdminPassword:      []byte("userAdmin123"),
@@ -156,11 +259,9 @@ func internalUsersSecret(cr *api.PerconaServerMongoDB) *corev1.Secret {
 
 func newReplsetInitCR() *api.PerconaServerMongoDB {
 	return &api.PerconaServerMongoDB{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       "init-test",
-			Namespace:  "psmdb",
-			Generation: 1,
-		},
+		Name:       "init-test",
+		Namespace:  "psmdb",
+		Generation: 1,
 		Spec: api.PerconaServerMongoDBSpec{
 			CRVersion: version.Version(),
 			Image:     "percona/percona-server-mongodb:latest",
@@ -388,4 +489,360 @@ func TestHandleReplsetInitIdempotentAdminUser(t *testing.T) {
 		assert.Equal(t, int32(0), exec.createUserCalls.Load(), "createUser should not run when auth check itself fails")
 		assert.Equal(t, int32(1), exec.authCheckCalls.Load())
 	})
+}
+
+// TestReconcileClusterRetriesOnlyInitializedReplsets checks that the clusterAdmin
+// connection fails fast before init, where a failure leads to replset init, and
+// retries after it, where a failure can lead to the full cluster crash handling.
+func TestReconcileClusterRetriesOnlyInitializedReplsets(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+	ctx := context.Background()
+
+	tests := map[string]struct {
+		initialized bool
+		retry       bool
+	}{
+		"not initialized": {initialized: false, retry: false},
+		"initialized":     {initialized: true, retry: true},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{
+				clusterAdminErr: errors.New("dial: no reachable servers"),
+			}
+			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			cr.Status.Replsets[rs.Name] = api.ReplsetStatus{Initialized: tt.initialized}
+
+			_, _, _ = r.reconcileCluster(ctx, cr, rs, nil)
+
+			require.NotNil(t, provider.clusterAdminConf)
+			assert.Equal(t, tt.retry, provider.clusterAdminConf.Backoff != nil)
+		})
+	}
+}
+
+// A logical restore swaps users and roles in admin, so recreating system roles
+// at the same time makes the restore fail with a duplicate key error.
+func TestReconcileClusterSkipsSystemUsersDuringRestore(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+	ctx := context.Background()
+
+	tests := map[string]struct {
+		restoreState    api.RestoreState
+		wantSystemUsers bool
+	}{
+		"restore running": {
+			restoreState:    api.RestoreStateRunning,
+			wantSystemUsers: false,
+		},
+		"restore finished": {
+			restoreState:    api.RestoreStateReady,
+			wantSystemUsers: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{
+				userAdminErr: errors.New("userAdmin client requested"),
+			}
+			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			cr.Status.Replsets[rs.Name] = api.ReplsetStatus{Initialized: true}
+
+			require.NoError(t, r.client.Create(ctx, &api.PerconaServerMongoDBRestore{
+				Name:      "restore",
+				Namespace: cr.Namespace,
+				Spec:      api.PerconaServerMongoDBRestoreSpec{ClusterName: cr.Name},
+				Status:    api.PerconaServerMongoDBRestoreStatus{State: tt.restoreState},
+			}))
+
+			_, _, err := r.reconcileCluster(ctx, cr, rs, nil)
+			if tt.wantSystemUsers {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "create system users")
+				return
+			}
+			if err != nil {
+				assert.NotContains(t, err.Error(), "create system users")
+			}
+		})
+	}
+}
+
+func TestReconcileCustomUsersSkipsDuringRestore(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+	ctx := context.Background()
+
+	tests := map[string]struct {
+		restoreState    api.RestoreState
+		wantCustomUsers bool
+	}{
+		"restore running": {
+			restoreState:    api.RestoreStateRunning,
+			wantCustomUsers: false,
+		},
+		"restore finished": {
+			restoreState:    api.RestoreStateReady,
+			wantCustomUsers: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{
+				userAdminErr: errors.New("userAdmin client requested"),
+			}
+			r, cr, _ := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			cr.Status.State = api.AppStateReady
+			cr.Spec.Users = []api.User{{Name: "user", DB: "admin"}}
+
+			require.NoError(t, r.client.Create(ctx, &api.PerconaServerMongoDBRestore{
+				Name:      "restore",
+				Namespace: cr.Namespace,
+				Spec:      api.PerconaServerMongoDBRestoreSpec{ClusterName: cr.Name},
+				Status:    api.PerconaServerMongoDBRestoreStatus{State: tt.restoreState},
+			}))
+
+			err := r.reconcileCustomUsers(ctx, cr)
+			if tt.wantCustomUsers {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "userAdmin client requested")
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+// A shard isn't added to the cluster until mongos is ready, and mongos isn't
+// created until smart update rolls the shard pods. Smart update needs members,
+// so they must not be dropped while waiting for mongos.
+func TestReconcileClusterKeepsMembersBeforeAddedAsShard(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+	ctx := context.Background()
+
+	r, cr, rs := setupReplsetInitTest(t, &initMongoClientProvider{}, &replsetInitExecRecorder{})
+	cr.Spec.Sharding.Enabled = true
+	cr.Spec.Sharding.Mongos = &api.MongosSpec{Size: 1}
+	rs.ClusterRole = api.ClusterRoleShardSvr
+
+	podName := cr.Name + "-" + rs.Name + "-0"
+	members := map[string]api.ReplsetMemberStatus{
+		podName: {Name: podName, State: mongo.MemberStatePrimary},
+	}
+	cr.Status.Replsets[rs.Name] = api.ReplsetStatus{Initialized: true, Members: members}
+
+	state, got, err := r.reconcileCluster(ctx, cr, rs, nil)
+	require.NoError(t, err)
+	assert.Equal(t, api.AppStateInit, state)
+	assert.Equal(t, members, got)
+}
+
+// PVC shrink keeps the replset status Init until it finishes. A shard that is
+// already added must still reconcile its members meanwhile, or a member that
+// dropped out of the config is never added back and the shrink waits forever.
+func TestReconcileClusterShardMembersDuringPVCShrink(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	tests := map[string]struct {
+		addedAsShard  bool
+		shrinkSts     func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) string
+		wantReconcile bool
+	}{
+		"added shard, mongod shrinking": {
+			addedAsShard:  true,
+			shrinkSts:     naming.MongodStatefulSetName,
+			wantReconcile: true,
+		},
+		"added shard, hidden shrinking": {
+			addedAsShard:  true,
+			shrinkSts:     naming.HiddenStatefulSetName,
+			wantReconcile: true,
+		},
+		"added shard, non-voting shrinking": {
+			addedAsShard:  true,
+			shrinkSts:     naming.NonVotingStatefulSetName,
+			wantReconcile: true,
+		},
+		"added shard, no shrink": {
+			addedAsShard: true,
+		},
+		"shard not added yet, mongod shrinking": {
+			shrinkSts: naming.MongodStatefulSetName,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			provider := &initMongoClientProvider{rsClient: mongoFake.NewClientWithConfig(mongo.RSConfig{Version: 1})}
+			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			cr.Spec.Sharding.Enabled = true
+			cr.Spec.Sharding.Mongos = &api.MongosSpec{Size: 1}
+			rs.ClusterRole = api.ClusterRoleShardSvr
+			cr.Status.Replsets[rs.Name] = api.ReplsetStatus{
+				Initialized:  true,
+				Status:       api.AppStateInit,
+				AddedAsShard: new(tt.addedAsShard),
+			}
+			if tt.shrinkSts != nil {
+				cr.SetPVCShrinkState(tt.shrinkSts(cr, rs), api.PVCShrinkState{Phase: "secondaries"})
+			}
+
+			state, _, err := r.reconcileCluster(ctx, cr, rs, nil)
+			require.NoError(t, err)
+
+			config, err := provider.rsClient.ReadConfig(ctx)
+			require.NoError(t, err)
+			if !tt.wantReconcile {
+				assert.Equal(t, api.AppStateInit, state)
+				assert.Empty(t, config.Members, "recorded members must be kept")
+				return
+			}
+			require.Len(t, config.Members, 1)
+			assert.Equal(t, cr.Name+"-"+rs.Name+"-0", config.Members[0].Tags["podName"])
+		})
+	}
+}
+
+// Enabling servicePerPod adds per-pod mongos hostnames that the certificate mongos runs doesn't
+// cover until it restarts. Nothing may dial mongos in that window.
+func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	tests := map[string]struct {
+		perPodSAN bool
+		wantDial  bool
+	}{
+		"mongos certificate lacks its per-pod hostname":  {},
+		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{
+				mongosErr: errors.New("mongos dialed"),
+				rsClient:  mongoFake.NewClientWithConfig(mongo.RSConfig{Version: 1}),
+			}
+			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			rs.ClusterRole = api.ClusterRoleShardSvr
+			cr.Status.Replsets[rs.Name] = api.ReplsetStatus{
+				Initialized:  true,
+				Status:       api.AppStateReady,
+				AddedAsShard: new(true),
+			}
+			cr.Status.Mongos = &api.MongosStatus{Status: api.AppStateReady}
+			pod := setupMongosCert(t, r, cr, tt.perPodSAN)
+
+			_, _, err := r.reconcileCluster(t.Context(), cr, rs, []corev1.Pod{pod})
+			if tt.wantDial {
+				require.ErrorContains(t, err, "mongos dialed")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestDisableBalancerWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	tests := map[string]struct {
+		perPodSAN bool
+		wantDial  bool
+	}{
+		"mongos certificate lacks its per-pod hostname":  {},
+		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{mongosErr: errors.New("mongos dialed")}
+			r, cr, _ := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			setupMongosCert(t, r, cr, tt.perPodSAN)
+			cr.Spec.Sharding.Balancer.Enabled = new(false)
+			sts := psmdb.MongosStatefulset(cr)
+			sts.Spec.Replicas = new(int32(1))
+			require.NoError(t, r.client.Create(t.Context(), sts))
+
+			err := r.disableBalancerIfNeeded(t.Context(), cr)
+			if tt.wantDial {
+				require.ErrorContains(t, err, "mongos dialed")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestReconcileCustomUsersWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	tests := map[string]struct {
+		perPodSAN bool
+		wantDial  bool
+	}{
+		"mongos certificate lacks its per-pod hostname":  {},
+		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{mongosErr: errors.New("mongos dialed")}
+			r, cr, _ := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			setupMongosCert(t, r, cr, tt.perPodSAN)
+			cr.Status.State = api.AppStateReady
+			cr.Spec.Users = []api.User{{Name: "user", DB: "admin"}}
+
+			err := r.reconcileCustomUsers(t.Context(), cr)
+			if tt.wantDial {
+				require.ErrorContains(t, err, "mongos dialed")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// setupMongosCert makes cr a requireTLS sharded cluster with one mongos pod behind a per-pod
+// service. The pod runs the current TLS secret, whose certificate covers the pod's per-pod
+// hostname only if perPodSAN is set.
+func setupMongosCert(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB, perPodSAN bool) corev1.Pod {
+	t.Helper()
+
+	cr.Spec.TLS.AllowInvalidCertificates = new(false)
+	cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
+	cr.Spec.Sharding.Enabled = true
+	cr.Spec.Sharding.Mongos = &api.MongosSpec{
+		Size:   1,
+		Expose: api.MongosExpose{ServicePerPod: true},
+	}
+
+	caCert, caKey, err := tls.IssueCA()
+	require.NoError(t, err)
+	podName := cr.Name + "-mongos-0"
+	sans := []string{"*." + cr.Name + "-mongos." + cr.Namespace + ".svc.cluster.local"}
+	if perPodSAN {
+		sans = append(sans, podName+"."+cr.Namespace+".svc.cluster.local")
+	}
+	tlsCert, _, err := tls.IssueWithCA(sans, caCert, caKey)
+	require.NoError(t, err)
+
+	sslSecret := &corev1.Secret{
+		Name:      api.SSLSecretName(cr),
+		Namespace: cr.Namespace,
+		Data:      map[string][]byte{"tls.crt": tlsCert},
+	}
+	pod := corev1.Pod{
+		Name:        podName,
+		Namespace:   cr.Namespace,
+		Labels:      naming.MongosLabels(cr),
+		Annotations: map[string]string{naming.AnnotationSSLHash: secretHash(sslSecret)},
+	}
+	svc := &corev1.Service{
+		Name:      podName,
+		Namespace: cr.Namespace,
+		Spec:      corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "mongos", Port: 27017}}},
+	}
+	for _, obj := range []client.Object{sslSecret, pod.DeepCopy(), svc} {
+		require.NoError(t, r.client.Create(t.Context(), obj))
+	}
+	return pod
 }

@@ -4,15 +4,20 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"testing"
 
+	cmscheme "github.com/cert-manager/cert-manager/pkg/client/clientset/versioned/scheme"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake" // nolint
 	mcs "sigs.k8s.io/mcs-api/pkg/apis/v1alpha1"
@@ -25,9 +30,12 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
-// creates a fake client to mock API calls with the mock objects
-func buildFakeClient(objs ...client.Object) *ReconcilePerconaServerMongoDB {
-	s := scheme.Scheme
+var testScheme = sync.OnceValue(func() *runtime.Scheme {
+	s := runtime.NewScheme()
+
+	if err := scheme.AddToScheme(s); err != nil {
+		panic(err)
+	}
 
 	s.AddKnownTypes(api.SchemeGroupVersion,
 		new(api.PerconaServerMongoDB),
@@ -41,34 +49,49 @@ func buildFakeClient(objs ...client.Object) *ReconcilePerconaServerMongoDB {
 		new(mcs.ServiceImportList),
 	)
 
+	if err := cmscheme.AddToScheme(s); err != nil {
+		panic(err)
+	}
+
+	metav1.AddToGroupVersion(s, api.SchemeGroupVersion)
+
+	return s
+})
+
+// creates a fake client to mock API calls with the mock objects
+func buildFakeClient(objs ...client.Object) *ReconcilePerconaServerMongoDB {
+	s := testScheme()
+
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithStatusSubresource(objs...).Build()
 
 	return &ReconcilePerconaServerMongoDB{
 		client:                 cl,
+		apiReader:              cl,
 		scheme:                 s,
 		lockers:                newLockStore(),
+		recorder:               &events.FakeRecorder{},
 		newPBM:                 fakeBackup.NewPBM,
 		newCertManagerCtrlFunc: faketls.NewCertManagerController,
+		pvcUsageBackoff:        testPVCUsageBackoff,
+		podRestartPoll:         testPodRestartPoll,
 	}
 }
 
 func mockReadyReplsetSts(name, namespace, crName, rsName, component string, replicas int32) *appsv1.StatefulSet {
 	return &appsv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Labels: map[string]string{
-				naming.LabelKubernetesInstance:  crName,
-				naming.LabelKubernetesReplset:   rsName,
-				naming.LabelKubernetesComponent: component,
-			},
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: api.SchemeGroupVersion.String(),
-				Kind:       "PerconaServerMongoDB",
-				Name:       crName,
-				Controller: new(true),
-			}},
+		Name:      name,
+		Namespace: namespace,
+		Labels: map[string]string{
+			naming.LabelKubernetesInstance:  crName,
+			naming.LabelKubernetesReplset:   rsName,
+			naming.LabelKubernetesComponent: component,
 		},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: api.SchemeGroupVersion.String(),
+			Kind:       "PerconaServerMongoDB",
+			Name:       crName,
+			Controller: new(true),
+		}},
 		Status: appsv1.StatefulSetStatus{
 			ReadyReplicas:     replicas,
 			UpdatedReplicas:   replicas,
@@ -80,17 +103,15 @@ func mockReadyReplsetSts(name, namespace, crName, rsName, component string, repl
 
 func mockReadyReplsetPod(name, namespace, crName, rsName, component string) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-			Labels: map[string]string{
-				naming.LabelKubernetesName:      "percona-server-mongodb",
-				naming.LabelKubernetesManagedBy: "percona-server-mongodb-operator",
-				naming.LabelKubernetesPartOf:    "percona-server-mongodb",
-				naming.LabelKubernetesInstance:  crName,
-				naming.LabelKubernetesReplset:   rsName,
-				naming.LabelKubernetesComponent: component,
-			},
+		Name:      name,
+		Namespace: namespace,
+		Labels: map[string]string{
+			naming.LabelKubernetesName:      "percona-server-mongodb",
+			naming.LabelKubernetesManagedBy: "percona-server-mongodb-operator",
+			naming.LabelKubernetesPartOf:    "percona-server-mongodb",
+			naming.LabelKubernetesInstance:  crName,
+			naming.LabelKubernetesReplset:   rsName,
+			naming.LabelKubernetesComponent: component,
 		},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
@@ -105,6 +126,8 @@ func mockReadyReplsetPod(name, namespace, crName, rsName, component string) *cor
 }
 
 func TestUpdateStatus(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name          string
 		cr            *api.PerconaServerMongoDB
@@ -116,10 +139,8 @@ func TestUpdateStatus(t *testing.T) {
 		{
 			name: "single replset-initializing",
 			cr: &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "some-name",
-					Namespace: "some-namespace",
-				},
+				Name:      "some-name",
+				Namespace: "some-namespace",
 				Spec: api.PerconaServerMongoDBSpec{
 					Replsets: []*api.ReplsetSpec{
 						{
@@ -138,10 +159,8 @@ func TestUpdateStatus(t *testing.T) {
 		{
 			name: "single replset-reconcile error",
 			cr: &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "some-name",
-					Namespace: "some-namespace",
-				},
+				Name:      "some-name",
+				Namespace: "some-namespace",
 				Spec: api.PerconaServerMongoDBSpec{
 					Replsets: []*api.ReplsetSpec{
 						{
@@ -161,10 +180,8 @@ func TestUpdateStatus(t *testing.T) {
 		{
 			name: "single replset-ready",
 			cr: &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "some-name",
-					Namespace: "some-namespace",
-				},
+				Name:      "some-name",
+				Namespace: "some-namespace",
 				Spec: api.PerconaServerMongoDBSpec{
 					Replsets: []*api.ReplsetSpec{
 						{
@@ -195,10 +212,8 @@ func TestUpdateStatus(t *testing.T) {
 		{
 			name: "single replset-backup version is empty",
 			cr: &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "some-name",
-					Namespace: "some-namespace",
-				},
+				Name:      "some-name",
+				Namespace: "some-namespace",
 				Spec: api.PerconaServerMongoDBSpec{
 					Replsets: []*api.ReplsetSpec{
 						{
@@ -229,10 +244,8 @@ func TestUpdateStatus(t *testing.T) {
 		{
 			name: "single replset-no storages",
 			cr: &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "some-name",
-					Namespace: "some-namespace",
-				},
+				Name:      "some-name",
+				Namespace: "some-namespace",
 				Spec: api.PerconaServerMongoDBSpec{
 					Replsets: []*api.ReplsetSpec{
 						{
@@ -264,10 +277,8 @@ func TestUpdateStatus(t *testing.T) {
 		{
 			name: "single replset-backup config hash is empty",
 			cr: &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "some-name",
-					Namespace: "some-namespace",
-				},
+				Name:      "some-name",
+				Namespace: "some-namespace",
 				Spec: api.PerconaServerMongoDBSpec{
 					Replsets: []*api.ReplsetSpec{
 						{
@@ -306,10 +317,8 @@ func TestUpdateStatus(t *testing.T) {
 		{
 			name: "single replset-PBM is ready",
 			cr: &api.PerconaServerMongoDB{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "some-name",
-					Namespace: "some-namespace",
-				},
+				Name:      "some-name",
+				Namespace: "some-namespace",
 				Spec: api.PerconaServerMongoDBSpec{
 					Replsets: []*api.ReplsetSpec{
 						{
@@ -359,6 +368,124 @@ func TestUpdateStatus(t *testing.T) {
 	}
 }
 
+func TestWriteStatusRecreatedCR(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "some-name", Namespace: "some-namespace"}
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	stale := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), stale))
+	require.NoError(t, r.client.Delete(ctx, stale.DeepCopy()))
+	require.NoError(t, r.client.Create(ctx, &api.PerconaServerMongoDB{Name: "some-name", Namespace: "some-namespace"}))
+
+	stale.Status.Replsets = map[string]api.ReplsetStatus{"rs0": {Initialized: true}}
+	err := r.writeStatus(ctx, stale)
+	require.True(t, k8serrors.IsConflict(err), "want conflict, got %v", err)
+
+	got := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+	assert.Empty(t, got.Status.Replsets)
+}
+
+// The reconcile keeps using cr after a status write, so its in-memory spec defaults must survive it.
+func TestWriteStatusKeepsInMemorySpec(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	cr := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), cr))
+	readAt := cr.ResourceVersion
+	cr.Spec.Image = "defaulted-image"
+	cr.Status.State = api.AppStateReady
+
+	require.NoError(t, r.writeStatus(ctx, cr))
+
+	assert.Equal(t, "defaulted-image", cr.Spec.Image)
+	assert.NotEqual(t, readAt, cr.ResourceVersion)
+
+	got := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+	assert.Equal(t, api.AppStateReady, got.Status.State)
+	assert.Empty(t, got.Spec.Image)
+	assert.Equal(t, got.ResourceVersion, cr.ResourceVersion)
+}
+
+// A reconcile can start from a cached CR that misses the PVC shrink state
+// written by the previous reconcile. Its status write must fail instead of
+// dropping or rolling back that state.
+func TestWriteStatusKeepsNewerPVCShrinkState(t *testing.T) {
+	t.Parallel()
+
+	rs0Progress := api.PVCShrinkState{TargetSize: "30Gi", Phase: "secondaries", ProcessedPods: []string{"sh-rs0-2"}, PrimaryPod: "sh-rs0-0"}
+	rs1Started := api.PVCShrinkState{TargetSize: "30Gi", Phase: "secondaries", ProcessedPods: []string{}, PrimaryPod: "sh-rs1-0"}
+
+	tests := map[string]struct {
+		staleShrink map[string]api.PVCShrinkState
+	}{
+		"stale copy without shrink state": {
+			staleShrink: nil,
+		},
+		"stale copy with older shrink progress": {
+			staleShrink: map[string]api.PVCShrinkState{
+				"sh-rs0": {TargetSize: "30Gi", Phase: "secondaries", ProcessedPods: []string{}, PrimaryPod: "sh-rs0-0"},
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+			r := buildFakeClient(existing)
+			ctx := t.Context()
+
+			stale := &api.PerconaServerMongoDB{}
+			require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), stale))
+
+			current := stale.DeepCopy()
+			current.Status.PVCShrink = map[string]api.PVCShrinkState{"sh-rs0": rs0Progress, "sh-rs1": rs1Started}
+			require.NoError(t, r.client.Status().Update(ctx, current))
+
+			stale.Status.PVCShrink = tt.staleShrink
+			stale.Status.State = api.AppStateInit
+			err := r.writeStatus(ctx, stale)
+			require.True(t, k8serrors.IsConflict(err), "want conflict, got %v", err)
+
+			got := &api.PerconaServerMongoDB{}
+			require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+			assert.Equal(t, current.Status.PVCShrink, got.Status.PVCShrink)
+		})
+	}
+}
+
+func TestWriteStatusRemovesFinishedPVCShrinkState(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+	existing.Status.PVCShrink = map[string]api.PVCShrinkState{
+		"sh-rs0": {TargetSize: "30Gi", Phase: "primary", PrimaryPod: "sh-rs0-0"},
+		"sh-rs1": {TargetSize: "30Gi", Phase: "secondaries", PrimaryPod: "sh-rs1-0"},
+	}
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	cr := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), cr))
+	cr.ClearPVCShrinkState("sh-rs0")
+
+	require.NoError(t, r.writeStatus(ctx, cr))
+
+	got := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+	assert.Equal(t, map[string]api.PVCShrinkState{"sh-rs1": existing.Status.PVCShrink["sh-rs1"]}, got.Status.PVCShrink)
+}
+
 func fakeVolumeSpec(t *testing.T) *api.VolumeSpec {
 	q, err := resource.ParseQuantity("1Gi")
 	if err != nil {
@@ -378,9 +505,11 @@ func fakeVolumeSpec(t *testing.T) *api.VolumeSpec {
 }
 
 func TestConnectionEndpoint(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	cr := &api.PerconaServerMongoDB{
-		ObjectMeta: metav1.ObjectMeta{Name: "psmdb-mock", Namespace: "psmdb"},
+		Name: "psmdb-mock", Namespace: "psmdb",
 		Spec: api.PerconaServerMongoDBSpec{
 			Image:     "some-image",
 			CRVersion: version.Version(),
@@ -541,10 +670,8 @@ func TestConnectionEndpoint(t *testing.T) {
 					if cr.Spec.MultiCluster.Enabled {
 						for _, svc := range services {
 							obj = append(obj, &mcs.ServiceImport{
-								ObjectMeta: metav1.ObjectMeta{
-									Name:      svc.GetName(),
-									Namespace: svc.GetNamespace(),
-								},
+								Name:      svc.GetName(),
+								Namespace: svc.GetNamespace(),
 							})
 						}
 					}
@@ -588,10 +715,8 @@ func fakeSvc(name, namespace string, svcType corev1.ServiceType, ip, hostname st
 		ingress = nil
 	}
 	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      name,
-			Namespace: namespace,
-		},
+		Name:      name,
+		Namespace: namespace,
 		Spec: corev1.ServiceSpec{
 			Type:      svcType,
 			ClusterIP: clusterIP,
@@ -633,13 +758,13 @@ func groupAtRevision(
 }
 
 func TestIsAwaitingSmartUpdate(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	cr := &api.PerconaServerMongoDB{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       "psmdb-mock",
-			Namespace:  "psmdb",
-			Generation: 1,
-		},
+		Name:       "psmdb-mock",
+		Namespace:  "psmdb",
+		Generation: 1,
 		Spec: api.PerconaServerMongoDBSpec{
 			Backup: api.BackupSpec{
 				Enabled: false,
@@ -803,4 +928,604 @@ func TestIsAwaitingSmartUpdate(t *testing.T) {
 		})
 
 	}
+}
+
+func TestImageUpgradeCondition(t *testing.T) {
+	const (
+		namespace   = "psmdb"
+		clusterName = "psmdb-mock"
+		newImage    = "example/new:1"
+		oldImage    = "example/old:1"
+	)
+
+	cr := &api.PerconaServerMongoDB{
+		Name:      clusterName,
+		Namespace: namespace,
+		Spec: api.PerconaServerMongoDBSpec{
+			Replsets: []*api.ReplsetSpec{{Name: "rs0", Size: new(int32(1))}},
+		},
+	}
+
+	labelsFor := func(component string) map[string]string {
+		return map[string]string{
+			naming.LabelKubernetesInstance:  clusterName,
+			naming.LabelKubernetesComponent: component,
+		}
+	}
+	containers := func(images map[string]string) []corev1.Container {
+		cs := make([]corev1.Container, 0, len(images))
+		for name, image := range images {
+			cs = append(cs, corev1.Container{Name: name, Image: image})
+		}
+		return cs
+	}
+	sts := func(name, component string, images map[string]string, init map[string]string) *appsv1.StatefulSet {
+		ls := labelsFor(component)
+		initContainers := containers(init)
+		return &appsv1.StatefulSet{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    ls,
+			Spec: appsv1.StatefulSetSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: ls},
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: ls},
+					Spec: corev1.PodSpec{
+						InitContainers: initContainers,
+						Containers:     containers(images),
+					},
+				},
+			},
+		}
+	}
+	pod := func(name, component string, images map[string]string, init map[string]string) *corev1.Pod {
+		return &corev1.Pod{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    labelsFor(component),
+			Spec: corev1.PodSpec{
+				InitContainers: containers(init),
+				Containers:     containers(images),
+			},
+		}
+	}
+
+	tests := []struct {
+		name            string
+		objs            []client.Object
+		state           api.AppState
+		priorUpgrade    bool
+		message         string
+		expectCondition bool
+	}{
+		{
+			name: "images match",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+			},
+			state: api.AppStateReady,
+		},
+		{
+			name: "images match, cluster not ready, no prior upgrade",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+			},
+			state: api.AppStateInit,
+		},
+		{
+			name: "images match, cluster not ready, upgrade finishing",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+			},
+			state:           api.AppStateInit,
+			priorUpgrade:    true,
+			expectCondition: true,
+			message:         "Image upgrade is waiting for the cluster to be ready",
+		},
+		{
+			name: "images match, cluster ready, clears prior upgrade",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+			},
+			state:        api.AppStateReady,
+			priorUpgrade: true,
+		},
+		{
+			name: "single container image change",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      oldImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+			},
+			expectCondition: true,
+			message:         "Image upgrade is in progress for container(s) mongod",
+		},
+		{
+			name: "multiple container image changes",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+					"pmm-client":                newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      oldImage,
+					naming.ContainerBackupAgent: oldImage,
+					"pmm-client":                newImage,
+				}, nil),
+			},
+			expectCondition: true,
+			message:         "Image upgrade is in progress for container(s) backup-agent, mongod",
+		},
+		{
+			name: "init container image change",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod: newImage,
+				}, map[string]string{"init": newImage}),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod: newImage,
+				}, map[string]string{"init": oldImage}),
+			},
+			expectCondition: true,
+			message:         "Image upgrade is in progress for container(s) init",
+		},
+		{
+			name: "container added by template",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod: newImage,
+				}, nil),
+			},
+			expectCondition: true,
+			message:         "Image upgrade is in progress for container(s) backup-agent",
+		},
+		{
+			name: "outdated containers are unioned across pods",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      oldImage,
+					naming.ContainerBackupAgent: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-1", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod:      newImage,
+					naming.ContainerBackupAgent: oldImage,
+				}, nil),
+			},
+			expectCondition: true,
+			message:         "Image upgrade is in progress for container(s) backup-agent, mongod",
+		},
+		{
+			name: "replset and mongos changes are combined",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod: oldImage,
+				}, nil),
+				sts("psmdb-mock-mongos", naming.ComponentMongos, map[string]string{
+					naming.ContainerMongos: newImage,
+				}, nil),
+				pod("psmdb-mock-mongos-0", naming.ComponentMongos, map[string]string{
+					naming.ContainerMongos: oldImage,
+				}, nil),
+			},
+			expectCondition: true,
+			message:         "Image upgrade is in progress for container(s) mongod, mongos",
+		},
+		{
+			name: "pods outside the statefulset selector are ignored",
+			objs: []client.Object{
+				sts("psmdb-mock-rs0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod: newImage,
+				}, nil),
+				pod("psmdb-mock-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod: newImage,
+				}, nil),
+				pod("unrelated", "other", map[string]string{
+					naming.ContainerMongod: oldImage,
+				}, nil),
+			},
+			state: api.AppStateReady,
+		},
+		{
+			name: "statefulsets from another cluster are ignored",
+			objs: []client.Object{
+				func() *appsv1.StatefulSet {
+					other := sts("other-rs0", naming.ComponentMongod, map[string]string{
+						naming.ContainerMongod: newImage,
+					}, nil)
+					other.Labels[naming.LabelKubernetesInstance] = "other-cluster"
+					return other
+				}(),
+				pod("other-rs0-0", naming.ComponentMongod, map[string]string{
+					naming.ContainerMongod: oldImage,
+				}, nil),
+			},
+			state: api.AppStateReady,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster := cr.DeepCopy()
+			cluster.Status.State = tt.state
+			if tt.priorUpgrade {
+				cluster.Status.AddCondition(api.ClusterCondition{
+					Type:    api.ConditionTypeImageUpgradeInProgress,
+					Status:  api.ConditionTrue,
+					Reason:  "ImageUpgrade",
+					Message: "stale",
+				})
+			}
+
+			objs := append([]client.Object{cluster}, tt.objs...)
+			r := buildFakeClient(objs...)
+
+			err := r.updateImageUpgradeCondition(t.Context(), cluster)
+			require.NoError(t, err)
+
+			cond := cluster.Status.FindCondition(api.ConditionTypeImageUpgradeInProgress)
+			if !tt.expectCondition {
+				assert.Nil(t, cond)
+				return
+			}
+			require.NotNil(t, cond)
+			assert.Equal(t, api.ConditionTrue, cond.Status)
+			assert.Equal(t, "ImageUpgrade", cond.Reason)
+			assert.Equal(t, tt.message, cond.Message)
+		})
+	}
+}
+
+func TestOutdatedContainerNames(t *testing.T) {
+	pod := func(init, containers []corev1.Container) *corev1.Pod {
+		return &corev1.Pod{Spec: corev1.PodSpec{
+			InitContainers: init,
+			Containers:     containers,
+		}}
+	}
+	container := func(name, image string) corev1.Container {
+		return corev1.Container{Name: name, Image: image}
+	}
+
+	tests := []struct {
+		name    string
+		pod     *corev1.Pod
+		desired map[string]string
+		want    []string
+	}{
+		{
+			name: "matching images",
+			pod: pod(nil, []corev1.Container{
+				container(naming.ContainerMongod, "new"),
+				container(naming.ContainerBackupAgent, "new"),
+			}),
+			desired: map[string]string{
+				naming.ContainerMongod:      "new",
+				naming.ContainerBackupAgent: "new",
+			},
+		},
+		{
+			name: "container image differs",
+			pod: pod(nil, []corev1.Container{
+				container(naming.ContainerMongod, "old"),
+				container(naming.ContainerBackupAgent, "new"),
+			}),
+			desired: map[string]string{
+				naming.ContainerMongod:      "new",
+				naming.ContainerBackupAgent: "new",
+			},
+			want: []string{naming.ContainerMongod},
+		},
+		{
+			name: "init container image differs",
+			pod: pod(
+				[]corev1.Container{container("mongo-init", "old")},
+				[]corev1.Container{container(naming.ContainerMongod, "new")},
+			),
+			desired: map[string]string{
+				"mongo-init":           "new",
+				naming.ContainerMongod: "new",
+			},
+			want: []string{"mongo-init"},
+		},
+		{
+			name: "names are unique and sorted",
+			pod: pod(
+				[]corev1.Container{
+					container(naming.ContainerMongod, "old"),
+					container("mongo-init", "old"),
+				},
+				[]corev1.Container{
+					container(naming.ContainerMongod, "old"),
+					container(naming.ContainerBackupAgent, "old"),
+				},
+			),
+			desired: map[string]string{
+				naming.ContainerMongod:      "new",
+				"mongo-init":                "new",
+				naming.ContainerBackupAgent: "new",
+			},
+			want: []string{naming.ContainerBackupAgent, "mongo-init", naming.ContainerMongod},
+		},
+		{
+			name:    "empty pod image is ignored",
+			pod:     pod(nil, []corev1.Container{container(naming.ContainerMongod, "")}),
+			desired: map[string]string{naming.ContainerMongod: "new"},
+		},
+		{
+			name: "container removed from the template is ignored",
+			pod: pod(nil, []corev1.Container{
+				container(naming.ContainerMongod, "new"),
+				container("pmm-client", "old"),
+			}),
+			desired: map[string]string{naming.ContainerMongod: "new"},
+		},
+		{
+			name: "container added by the template",
+			pod:  pod(nil, []corev1.Container{container(naming.ContainerMongod, "new")}),
+			desired: map[string]string{
+				naming.ContainerMongod:      "new",
+				naming.ContainerBackupAgent: "new",
+			},
+			want: []string{naming.ContainerBackupAgent},
+		},
+		{
+			name:    "missing init container",
+			pod:     pod(nil, []corev1.Container{container(naming.ContainerMongod, "new")}),
+			desired: map[string]string{"mongo-init": "new", naming.ContainerMongod: "new"},
+			want:    []string{"mongo-init"},
+		},
+		{
+			name:    "empty inputs",
+			pod:     pod(nil, nil),
+			desired: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, outdatedContainerNames(tt.pod, tt.desired))
+		})
+	}
+}
+
+// Every CR write in a reconcile keeps cr.ResourceVersion current, otherwise
+// the next writeStatus in that reconcile conflicts.
+func TestCRWritesKeepResourceVersion(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		annotations map[string]string
+		write       func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error
+	}{
+		"writeStatus": {
+			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
+				cr.Status.State = api.AppStateInit
+				return r.writeStatus(ctx, cr)
+			},
+		},
+		"patchCR": {
+			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
+				orig := cr.DeepCopy()
+				cr.Spec.Image = "new-image"
+				return r.patchCR(ctx, cr, orig)
+			},
+		},
+		"setUpdateMongosFirst": {
+			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
+				return r.setUpdateMongosFirst(ctx, cr)
+			},
+		},
+		"unsetUpdateMongosFirst": {
+			annotations: map[string]string{api.AnnotationUpdateMongosFirst: "true"},
+			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
+				return r.unsetUpdateMongosFirst(ctx, cr)
+			},
+		},
+		"deleteStatefulSetForResize": {
+			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
+				sts := &appsv1.StatefulSet{Name: "sh-rs0", Namespace: "ns"}
+				sts.Spec.Template.Annotations = map[string]string{naming.AnnotationKubectlRestartedAt: "2026-11-25T00:00:00Z"}
+				if err := r.client.Create(ctx, sts); err != nil {
+					return err
+				}
+				if err := r.deleteStatefulSetForResize(ctx, cr, sts); err != nil {
+					return err
+				}
+				if cr.Annotations[api.AnnotationPreservedRestartedAt("sh-rs0")] == "" {
+					return fmt.Errorf("restartedAt not preserved: %v", cr.Annotations)
+				}
+				return nil
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns", Annotations: tt.annotations}
+			existing.Spec.Sharding.Enabled = true
+			r := buildFakeClient(existing)
+			ctx := t.Context()
+
+			cr := &api.PerconaServerMongoDB{}
+			require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), cr))
+			before := cr.ResourceVersion
+
+			require.NoError(t, tt.write(ctx, r, cr))
+			require.NotEqual(t, before, cr.ResourceVersion)
+
+			cr.Status.State = api.AppStateReady
+			require.NoError(t, r.writeStatus(ctx, cr))
+		})
+	}
+}
+
+func TestPatchCRStale(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+	existing.Spec.Image = "old-image"
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	stale := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), stale))
+
+	current := stale.DeepCopy()
+	current.Annotations = map[string]string{"foo": "bar"}
+	require.NoError(t, r.client.Update(ctx, current))
+
+	orig := stale.DeepCopy()
+	stale.Spec.Image = "new-image"
+	err := r.patchCR(ctx, stale, orig)
+	require.True(t, k8serrors.IsConflict(err), "want conflict, got %v", err)
+
+	got := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+	assert.Equal(t, "old-image", got.Spec.Image)
+}
+
+func TestWriteStatusDeletedCR(t *testing.T) {
+	t.Parallel()
+
+	r := buildFakeClient()
+	cr := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns", ResourceVersion: "1"}
+
+	assert.NoError(t, r.writeStatus(t.Context(), cr))
+}
+
+func TestPatchCRWithoutChangesSkipsPatch(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	stale := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), stale))
+
+	current := stale.DeepCopy()
+	current.Annotations = map[string]string{"foo": "bar"}
+	require.NoError(t, r.client.Update(ctx, current))
+
+	before := stale.ResourceVersion
+	require.NoError(t, r.patchCR(ctx, stale, stale.DeepCopy()))
+	assert.Equal(t, before, stale.ResourceVersion)
+}
+
+func TestUpdateMongosFirstStaleKeepsAnnotations(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		annotations map[string]string
+		write       func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error
+	}{
+		"setUpdateMongosFirst": {
+			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
+				return r.setUpdateMongosFirst(ctx, cr)
+			},
+		},
+		"unsetUpdateMongosFirst": {
+			annotations: map[string]string{api.AnnotationUpdateMongosFirst: "true"},
+			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
+				return r.unsetUpdateMongosFirst(ctx, cr)
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns", Annotations: tt.annotations}
+			existing.Spec.Sharding.Enabled = true
+			r := buildFakeClient(existing)
+			ctx := t.Context()
+
+			stale := &api.PerconaServerMongoDB{}
+			require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), stale))
+
+			current := stale.DeepCopy()
+			current.Spec.Image = "new-image"
+			require.NoError(t, r.client.Update(ctx, current))
+
+			err := tt.write(ctx, r, stale)
+			require.True(t, k8serrors.IsConflict(err), "want conflict, got %v", err)
+			assert.Equal(t, tt.annotations, stale.Annotations)
+
+			got := &api.PerconaServerMongoDB{}
+			require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+			assert.Equal(t, tt.annotations, got.Annotations)
+		})
+	}
+}
+
+func TestDeleteStatefulSetForResizeStaleCR(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	stale := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), stale))
+	current := stale.DeepCopy()
+	current.Spec.Image = "new-image"
+	require.NoError(t, r.client.Update(ctx, current))
+
+	sts := &appsv1.StatefulSet{Name: "sh-rs0", Namespace: "ns"}
+	sts.Spec.Template.Annotations = map[string]string{naming.AnnotationKubectlRestartedAt: "2026-11-25T00:00:00Z"}
+	require.NoError(t, r.client.Create(ctx, sts))
+
+	err := r.deleteStatefulSetForResize(ctx, stale, sts)
+	require.True(t, k8serrors.IsConflict(err), "want conflict, got %v", err)
+	assert.Empty(t, stale.Annotations, "a failed patch must not leave the annotation in memory")
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}),
+		"statefulset must not be deleted without preserving restartedAt")
 }

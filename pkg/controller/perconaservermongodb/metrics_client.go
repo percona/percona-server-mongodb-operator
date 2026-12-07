@@ -9,12 +9,29 @@ import (
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 )
+
+var defaultPVCUsageBackoff = wait.Backoff{
+	Steps:    5,
+	Duration: 5 * time.Second,
+	Factor:   2.0,
+}
+
+func (r *ReconcilePerconaServerMongoDB) podExecutable(ctx context.Context, pod *corev1.Pod) bool {
+	current := &corev1.Pod{}
+	err := r.client.Get(ctx, client.ObjectKeyFromObject(pod), current)
+	if k8sErrors.IsNotFound(err) {
+		return false
+	}
+	return err != nil || current.DeletionTimestamp == nil
+}
 
 // PVCUsage contains information about PVC disk usage
 type PVCUsage struct {
@@ -29,6 +46,7 @@ func (r *ReconcilePerconaServerMongoDB) getPVCUsageFromMetrics(
 	pod *corev1.Pod,
 	pvcName string,
 	containerName string,
+	mountPath string,
 ) (*PVCUsage, error) {
 	if pod == nil {
 		return nil, errors.New("pod is nil")
@@ -38,27 +56,30 @@ func (r *ReconcilePerconaServerMongoDB) getPVCUsageFromMetrics(
 		containerName = naming.ContainerMongod
 	}
 
-	backoff := wait.Backoff{
-		Steps:    5,
-		Duration: 5 * time.Second,
-		Factor:   2.0,
+	if mountPath == "" {
+		mountPath = config.MongodContainerDataDir
 	}
 
-	// Execute df command in the pod's mongod container to get disk usage
-	// df -B1 /data/db outputs in bytes
+	backoff := r.pvcUsageBackoff
+	if backoff.Steps <= 0 {
+		backoff = defaultPVCUsageBackoff
+	}
+
+	// Execute df command in the container mounting the volume to get disk usage
+	// df -B1 <mount path> outputs in bytes
 	// Example output:
 	// Filesystem       1B-blocks       Used   Available Use% Mounted on
 	// /dev/sdb        3094126592  221798400  2855550976   8% /data/db
 	var stdout, stderr bytes.Buffer
-	command := []string{"df", "-B1", config.MongodContainerDataDir}
+	command := []string{"df", "-B1", mountPath}
 
-	err := retry.OnError(backoff, func(err error) bool { return true }, func() error {
+	err := retry.OnError(backoff, func(error) bool { return r.podExecutable(ctx, pod) }, func() error {
 		stdout.Reset()
 		stderr.Reset()
 
 		err := r.clientcmd.Exec(ctx, pod, containerName, command, nil, &stdout, &stderr, false)
 		if err != nil {
-			return errors.Wrapf(err, "failed to execute df in pod %s container %s: %s", pod.Name, containerName, stderr.String())
+			return errors.Wrapf(err, "failed to execute df on %s in pod %s container %s: %s", mountPath, pod.Name, containerName, stderr.String())
 		}
 		return nil
 	})

@@ -12,7 +12,6 @@ import (
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -34,11 +33,27 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCustomUsers(ctx context.Context
 		return nil
 	}
 
+	rstRunning, err := r.isRestoreRunning(ctx, cr)
+	if err != nil {
+		return errors.Wrap(err, "check running restore")
+	}
+	if rstRunning {
+		return nil
+	}
+
 	log := logf.FromContext(ctx)
 
-	var err error
 	var mongoCli mongo.Client
 	if cr.Spec.Sharding.Enabled {
+		var certOK bool
+		certOK, err = r.mongosCertCoversHosts(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "check mongos certificate")
+		}
+		if !certOK {
+			log.V(1).Info("Waiting for mongos to serve a certificate valid for its hostnames, skipping custom users")
+			return nil
+		}
 		mongoCli, err = r.mongosClientWithRole(ctx, cr, api.RoleUserAdmin)
 	} else {
 		mongoCli, err = r.mongoClientWithRole(ctx, cr, cr.Spec.Replsets[0], api.RoleUserAdmin)
@@ -483,10 +498,8 @@ func getCustomUserSecret(ctx context.Context, cl client.Client, cr *api.PerconaS
 
 	if err != nil && k8serrors.IsNotFound(err) {
 		secret = &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      secretName,
-				Namespace: cr.Namespace,
-			},
+			Name:      secretName,
+			Namespace: cr.Namespace,
 		}
 
 		pass, err := s.GeneratePassword()

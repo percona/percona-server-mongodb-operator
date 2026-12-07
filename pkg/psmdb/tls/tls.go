@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"slices"
 	"time"
 
@@ -112,7 +113,7 @@ func IssueCA() (caCertPEM []byte, caKeyPEM []byte, err error) {
 	caTemplate := x509.Certificate{
 		SerialNumber: serialNumber,
 		Subject: pkix.Name{
-			Organization: []string{"Root CA"},
+			Organization: []string{naming.CertificateOrganizationRootCA},
 		},
 		NotBefore:             time.Now(),
 		NotAfter:              validityNotAfter,
@@ -142,6 +143,15 @@ func IssueCA() (caCertPEM []byte, caKeyPEM []byte, err error) {
 
 // IssueWithCA generates a TLS certificate signed by the given CA and returns the TLS cert and TLS private key in PEM format.
 func IssueWithCA(hosts []string, caCertPEM, caKeyPEM []byte) (tlsCert []byte, tlsKey []byte, err error) {
+	return issueWithCA(hosts, caCertPEM, caKeyPEM, pkix.Name{Organization: []string{naming.CertificateOrganizationPSMDB}}, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth})
+}
+
+// IssuePBMClientWithCA issues a client-only certificate with a distinct PBM subject.
+func IssuePBMClientWithCA(caCertPEM, caKeyPEM []byte) ([]byte, []byte, error) {
+	return issueWithCA(nil, caCertPEM, caKeyPEM, pkix.Name{Organization: []string{naming.CertificateOrganizationPBM}}, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+}
+
+func issueWithCA(hosts []string, caCertPEM, caKeyPEM []byte, subject pkix.Name, usages []x509.ExtKeyUsage) (tlsCert []byte, tlsKey []byte, err error) {
 	caBlock, _ := pem.Decode(caCertPEM)
 	if caBlock == nil {
 		return nil, nil, fmt.Errorf("failed to decode CA certificate PEM")
@@ -168,17 +178,15 @@ func IssueWithCA(hosts []string, caCertPEM, caKeyPEM []byte) (tlsCert []byte, tl
 
 	tlsTemplate := x509.Certificate{
 		SerialNumber: serialNumber,
-		Subject: pkix.Name{
-			Organization: []string{"PSMDB"},
-		},
+		Subject:      subject,
 		Issuer: pkix.Name{
-			Organization: []string{"Root CA"},
+			Organization: []string{naming.CertificateOrganizationRootCA},
 		},
 		NotBefore:             time.Now(),
 		NotAfter:              validityNotAfter,
 		DNSNames:              hosts,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		ExtKeyUsage:           usages,
 		BasicConstraintsValid: true,
 		IsCA:                  false,
 	}
@@ -223,6 +231,32 @@ func Issue(hosts []string) (caCert []byte, tlsCert []byte, tlsKey []byte, err er
 
 // GetDNSNamesFromCert extracts DNS names from the SANs of a PEM-encoded TLS certificate.
 func GetDNSNamesFromCert(tlsCertPEM []byte) ([]string, error) {
+	cert, err := parseCertPEM(tlsCertPEM)
+	if err != nil {
+		return nil, err
+	}
+	return cert.DNSNames, nil
+}
+
+// CertCoversHosts reports whether a PEM-encoded TLS certificate is valid for every host.
+// Hosts may carry a port.
+func CertCoversHosts(tlsCertPEM []byte, hosts []string) (bool, error) {
+	cert, err := parseCertPEM(tlsCertPEM)
+	if err != nil {
+		return false, err
+	}
+	for _, host := range hosts {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if cert.VerifyHostname(host) != nil {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func parseCertPEM(tlsCertPEM []byte) (*x509.Certificate, error) {
 	block, _ := pem.Decode(tlsCertPEM)
 	if block == nil {
 		return nil, fmt.Errorf("failed to decode TLS certificate PEM")
@@ -231,7 +265,7 @@ func GetDNSNamesFromCert(tlsCertPEM []byte) ([]string, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "parse TLS certificate")
 	}
-	return cert.DNSNames, nil
+	return cert, nil
 }
 
 // ManualCASecretName returns the name of the CA secret for manual TLS management.
@@ -259,7 +293,7 @@ func Config(ctx context.Context, k8sclient client.Client, cr *api.PerconaServerM
 	}
 
 	return tls.Config{
-		InsecureSkipVerify: true,
+		InsecureSkipVerify: cr.InvalidCertificatesAllowed(),
 		RootCAs:            pool,
 		Certificates:       []tls.Certificate{cert},
 	}, nil
@@ -299,6 +333,48 @@ func getShardingSans(cr *api.PerconaServerMongoDB) []string {
 		cr.Name + "-" + api.ConfigReplSetName + "." + cr.Namespace + "." + cr.Spec.MultiCluster.DNSSuffix,
 		"*." + cr.Name + "-" + api.ConfigReplSetName + "." + cr.Namespace + "." + cr.Spec.MultiCluster.DNSSuffix,
 	}
+
+	sans = append(sans, mongosPerPodSans(cr)...)
+
+	return sans
+}
+
+// SansToIssue returns the SANs a certificate should be signed with and whether it has to be
+// re-issued. A certificate already covering every required SAN is left untouched, so dropping
+// SANs (on scale-down, for example) doesn't re-issue the cert and roll every pod.
+func SansToIssue(current, desired []string) (sans []string, reissue bool) {
+	for _, san := range desired {
+		if !slices.Contains(current, san) {
+			return desired, true
+		}
+	}
+
+	return current, false
+}
+
+// mongosPerPodSans returns the SAN entries for the per-pod mongos services. These services are
+// siblings of the headless mongos service, so the wildcard SANs don't cover their hostnames.
+func mongosPerPodSans(cr *api.PerconaServerMongoDB) []string {
+	mongos := cr.Spec.Sharding.Mongos
+	if cr.CompareVersion("1.24.0") < 0 || mongos == nil || !mongos.Expose.ServicePerPod {
+		return nil
+	}
+
+	if mongos.Size <= 0 {
+		return nil
+	}
+
+	sans := make([]string, 0, int(mongos.Size)*4)
+	for i := 0; i < int(mongos.Size); i++ {
+		name := naming.MongosPerPodServiceName(cr, i)
+		sans = append(sans,
+			name,
+			name+"."+cr.Namespace,
+			name+"."+cr.Namespace+"."+cr.Spec.ClusterServiceDNSSuffix,
+			name+"."+cr.Namespace+"."+cr.Spec.MultiCluster.DNSSuffix,
+		)
+	}
+
 	return sans
 }
 
@@ -316,7 +392,7 @@ func GetCertificateSans(cr *api.PerconaServerMongoDB) []string {
 			"*." + cr.Name + "-" + replset.Name + "." + cr.Namespace + "." + cr.Spec.MultiCluster.DNSSuffix,
 		}...)
 
-		if cr.CompareVersion("1.22.0") >= 0 && len(replset.Horizons) > 0 {
+		if cr.CompareVersion("1.24.0") >= 0 || (cr.CompareVersion("1.22.0") >= 0 && len(replset.Horizons) > 0) {
 			horizonSans := make(map[string]struct{})
 			for _, podMap := range replset.GetHorizons(false) {
 				for _, domain := range podMap {

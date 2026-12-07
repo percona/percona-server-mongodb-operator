@@ -8,12 +8,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 )
 
 func TestIssueCA(t *testing.T) {
+	t.Parallel()
+
 	caCert, caKey, err := IssueCA()
 	require.NoError(t, err)
 	require.NotEmpty(t, caCert)
@@ -40,6 +41,8 @@ func TestIssueCA(t *testing.T) {
 }
 
 func TestIssueWithCA(t *testing.T) {
+	t.Parallel()
+
 	caCert, caKey, err := IssueCA()
 	require.NoError(t, err)
 
@@ -79,6 +82,8 @@ func TestIssueWithCA(t *testing.T) {
 }
 
 func TestIssueWithCA_ReSigningSameCA(t *testing.T) {
+	t.Parallel()
+
 	caCert, caKey, err := IssueCA()
 	require.NoError(t, err)
 
@@ -127,6 +132,8 @@ func TestIssueWithCA_ReSigningSameCA(t *testing.T) {
 }
 
 func TestIssueWithCA_InvalidInputs(t *testing.T) {
+	t.Parallel()
+
 	caCert, caKey, err := IssueCA()
 	require.NoError(t, err)
 
@@ -147,6 +154,8 @@ func TestIssueWithCA_InvalidInputs(t *testing.T) {
 }
 
 func TestGetDNSNamesFromCert(t *testing.T) {
+	t.Parallel()
+
 	hosts := []string{"localhost", "mongo-0.example.com", "*.mongo.ns"}
 
 	caCert, caKey, err := IssueCA()
@@ -164,6 +173,8 @@ func TestGetDNSNamesFromCert(t *testing.T) {
 }
 
 func TestGetDNSNamesFromCert_InvalidInput(t *testing.T) {
+	t.Parallel()
+
 	_, err := GetDNSNamesFromCert([]byte("not-a-cert"))
 	assert.Error(t, err)
 
@@ -171,7 +182,38 @@ func TestGetDNSNamesFromCert_InvalidInput(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestCertCoversHosts(t *testing.T) {
+	t.Parallel()
+
+	caCert, caKey, err := IssueCA()
+	require.NoError(t, err)
+	tlsCert, _, err := IssueWithCA([]string{"mongos.ns.svc.cluster.local", "*.mongos.ns.svc.cluster.local"}, caCert, caKey)
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		hosts []string
+		want  bool
+	}{
+		"exact name with port":       {hosts: []string{"mongos.ns.svc.cluster.local:27017"}, want: true},
+		"wildcard name without port": {hosts: []string{"mongos-0.mongos.ns.svc.cluster.local"}, want: true},
+		"per-pod service name":       {hosts: []string{"mongos.ns.svc.cluster.local:27017", "mongos-0.ns.svc.cluster.local:27017"}},
+		"no hosts":                   {want: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := CertCoversHosts(tlsCert, tt.hosts)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	_, err = CertCoversHosts([]byte("not-a-cert"), []string{"mongos"})
+	assert.Error(t, err)
+}
+
 func TestIssueBackwardCompat(t *testing.T) {
+	t.Parallel()
+
 	hosts := []string{"localhost", "mongo-0.example.com"}
 
 	caCert, tlsCert, tlsKey, err := Issue(hosts)
@@ -205,10 +247,10 @@ func TestIssueBackwardCompat(t *testing.T) {
 }
 
 func TestManualCASecretName(t *testing.T) {
+	t.Parallel()
+
 	cr := &api.PerconaServerMongoDB{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "my-cluster",
-		},
+		Name: "my-cluster",
 	}
 	assert.Equal(t, "my-cluster-ca-cert", ManualCASecretName(cr))
 }

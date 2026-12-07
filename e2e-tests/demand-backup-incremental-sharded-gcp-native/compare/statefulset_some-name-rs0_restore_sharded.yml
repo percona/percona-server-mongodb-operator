@@ -31,7 +31,8 @@ spec:
   serviceName: some-name-rs0
   template:
     metadata:
-      annotations: {}
+      annotations:
+        percona.com/restore-in-progress: "true"
       labels:
         app.kubernetes.io/component: mongod
         app.kubernetes.io/instance: some-name
@@ -55,7 +56,7 @@ spec:
             - --shardsvr
             - --enableEncryption
             - --encryptionKeyFile=/etc/mongodb-encryption/encryption-key
-            - --wiredTigerCacheSizeGB=0.25
+            - --wiredTigerCacheSizeGB=0.90
             - --wiredTigerIndexPrefixCompression=true
             - --config=/etc/mongodb-config/mongod.conf
             - --quiet
@@ -68,6 +69,8 @@ spec:
               value: "27017"
             - name: MONGODB_REPLSET
               value: rs0
+            - name: PBM_AGENT_TLS_DIR
+              value: /etc/mongodb-pbm
             - name: PBM_AGENT_MONGODB_USERNAME
               valueFrom:
                 secretKeyRef:
@@ -94,7 +97,7 @@ spec:
                   apiVersion: v1
                   fieldPath: metadata.name
             - name: PBM_MONGODB_URI
-              value: mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)/?tls=true&tlsCertificateKeyFile=/tmp/tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true
+              value: mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)/?tls=true&tlsCertificateKeyFile=/tmp/pbm-tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true
           envFrom:
             - secretRef:
                 name: internal-some-name-users
@@ -146,13 +149,31 @@ spec:
           resources:
             limits:
               cpu: 500m
-              memory: 1G
+              memory: 3G
             requests:
               cpu: 100m
               memory: 100M
           securityContext:
             runAsNonRoot: true
             runAsUser: 1001
+          startupProbe:
+            exec:
+              command:
+                - /opt/percona/mongodb-healthcheck
+                - k8s
+                - startup
+                - --component
+                - mongod
+                - --ssl
+                - --sslInsecure
+                - --sslCAFile
+                - /etc/mongodb-ssl/ca.crt
+                - --sslPEMKeyFile
+                - /tmp/tls.pem
+            failureThreshold: 8640
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 10
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File
           volumeMounts:
@@ -178,6 +199,9 @@ spec:
             - mountPath: /etc/pbm/
               name: pbm-config
               readOnly: true
+            - mountPath: /etc/mongodb-pbm
+              name: pbm-tls
+              readOnly: true
           workingDir: /data/db
       dnsPolicy: ClusterFirst
       initContainers:
@@ -188,7 +212,7 @@ spec:
           resources:
             limits:
               cpu: 500m
-              memory: 1G
+              memory: 3G
             requests:
               cpu: 100m
               memory: 100M
@@ -245,6 +269,10 @@ spec:
           secret:
             defaultMode: 420
             secretName: internal-some-name-users
+        - name: pbm-tls
+          secret:
+            defaultMode: 288
+            secretName: some-name-pbm
         - name: pbm-config
           secret:
             defaultMode: 420

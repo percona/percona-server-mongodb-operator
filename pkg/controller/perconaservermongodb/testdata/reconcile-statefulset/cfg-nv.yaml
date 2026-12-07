@@ -93,7 +93,7 @@ spec:
         - configMapRef:
             name: test-configmap-cfg
             optional: true
-        image: perconalab/percona-server-mongodb-operator:main-mongod8.0
+        image: percona/percona-server-mongodb:sometag
         imagePullPolicy: Always
         livenessProbe:
           exec:
@@ -139,9 +139,29 @@ spec:
         securityContext:
           runAsNonRoot: true
           runAsUser: 1001
+        startupProbe:
+          exec:
+            command:
+            - /opt/percona/mongodb-healthcheck
+            - k8s
+            - startup
+            - --component
+            - mongod
+            - --ssl
+            - --sslInsecure
+            - --sslCAFile
+            - /etc/mongodb-ssl/ca.crt
+            - --sslPEMKeyFile
+            - /tmp/tls.pem
+          failureThreshold: 8640
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 10
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -185,15 +205,17 @@ spec:
           value: "5"
         - name: SHARDED
           value: "TRUE"
+        - name: PBM_AGENT_TLS_DIR
+          value: /etc/mongodb-pbm
         - name: POD_NAME
           valueFrom:
             fieldRef:
               fieldPath: metadata.name
         - name: PBM_MONGODB_URI
-          value: mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)/?tls=true&tlsCertificateKeyFile=/tmp/tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true
+          value: mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)/?tls=true&tlsCertificateKeyFile=/tmp/pbm-tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true
         - name: PBM_AGENT_TLS_ENABLED
           value: "true"
-        image: perconalab/percona-server-mongodb-operator:main-backup
+        image: percona/percona-backup-mongodb:sometag
         imagePullPolicy: Always
         name: backup-agent
         resources: {}
@@ -209,6 +231,9 @@ spec:
           readOnly: true
         - mountPath: /data/db
           name: mongod-data
+        - mountPath: /etc/mongodb-pbm
+          name: pbm-tls
+          readOnly: true
       - args:
         - fluent-bit
         command:
@@ -224,15 +249,15 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.name
-        image: perconalab/fluentbit:main-logcollector
+        image: percona/fluentbit:sometag
         name: logs
         resources:
           requests:
             cpu: 200m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /opt/percona
           name: bin
         - mountPath: /opt/percona/logcollector/fluentbit/custom
@@ -258,21 +283,31 @@ spec:
               key: MONGODB_CLUSTER_ADMIN_PASSWORD_ESCAPED
               name: internal-reconcile-statefulset-cr-users
               optional: false
-        image: perconalab/fluentbit:main-logcollector
+        - name: MONGODB_TLS_ENABLED
+          value: "true"
+        - name: MONGODB_TLS_INSECURE
+          value: "true"
+        image: percona/fluentbit:sometag
         name: logrotate
         resources:
           requests:
             cpu: 200m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /opt/percona
           name: bin
+        - mountPath: /etc/users-secret
+          name: users-secret-file
+          readOnly: true
+        - mountPath: /etc/mongodb-ssl
+          name: ssl
+          readOnly: true
       initContainers:
       - command:
         - /init-entrypoint.sh
-        image: perconalab/percona-server-mongodb-operator:main
+        image: percona/percona-server-mongodb-operator:sometag
         imagePullPolicy: Always
         name: mongo-init
         resources: {}
@@ -311,6 +346,10 @@ spec:
       - name: users-secret-file
         secret:
           secretName: internal-reconcile-statefulset-cr-users
+      - name: pbm-tls
+        secret:
+          defaultMode: 288
+          secretName: reconcile-statefulset-cr-pbm
   updateStrategy:
     type: OnDelete
   volumeClaimTemplates:
@@ -325,6 +364,16 @@ spec:
       resources:
         requests:
           storage: 3Gi
+    status: {}
+  - metadata:
+      name: mongod-logs
+      namespace: reconcile-statefulset
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 2Gi
     status: {}
 status:
   availableReplicas: 0

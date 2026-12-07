@@ -69,10 +69,19 @@ type InstanceSpec struct {
 	Configuration            MongoConfiguration         `json:"configuration,omitempty"`
 	ReadinessProbe           *corev1.Probe              `json:"readinessProbe,omitempty"`
 	LivenessProbe            *LivenessProbeExtended     `json:"livenessProbe,omitempty"`
+	StartupProbe             *corev1.Probe              `json:"startupProbe,omitempty"`
 	PodSecurityContext       *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	ContainerSecurityContext *corev1.SecurityContext    `json:"containerSecurityContext,omitempty"`
 	Env                      []corev1.EnvVar            `json:"env,omitempty"`
 	EnvFrom                  []corev1.EnvFromSource     `json:"envFrom,omitempty"`
+
+	// JournalStorage moves the WiredTiger journal to its own PVC at /data/db/journal.
+	// Enabling it on running pods needs SmartUpdate and rolls members one at a time; disabling is rejected. Only the size can change later.
+	JournalStorage *StorageSpec `json:"journalStorage,omitempty"`
+
+	// LogStorage moves mongod logs to their own PVC at /data/db/logs. Needs the log collector.
+	// Toggling it on running pods needs SmartUpdate and recreates the statefulset; data PVCs are kept.
+	LogStorage *StorageSpec `json:"logStorage,omitempty"`
 }
 
 // MemberConfigSpec exposes the subset of MongoDB replica set member document fields a group controls.
@@ -182,6 +191,10 @@ func (i *InstanceSpec) SetDefaults(cr *PerconaServerMongoDB, rs *ReplsetSpec) er
 		i.ReadinessProbe = rs.ReadinessProbe.DeepCopy()
 	} else {
 		i.ReadinessProbe = defaultReadinessProbe(cr, i.ReadinessProbe, rs.Name, int(rs.GetPort()))
+	}
+
+	if cr.CompareVersion("1.24.0") >= 0 {
+		i.StartupProbe = startupProbeWithDefaults(i.StartupProbe, rs.StartupProbe)
 	}
 
 	i.Configuration = i.resolveConfiguration(rs)
@@ -319,7 +332,7 @@ func (i InstanceSpec) IsPrimaryEligible() bool {
 func (i InstanceSpec) IsDataBearing() bool { return !i.IsArbiterOnly() }
 
 // UseImplicitVotePolicy reports whether this replica set keeps the historical vote
-// algorithm (mongo.ConfigMembers.SetVotes). True for a legacy topology, and for
+// algorithm (mongo.ConfigMembers.UpdateVotes). True for a legacy topology, and for
 // an instances[] topology whose groups are all reserved names with no rsConfig
 // at all: such input carries no explicit member intent, so the reserved names
 // still mean what they always meant. Any custom group, or any rsConfig on any

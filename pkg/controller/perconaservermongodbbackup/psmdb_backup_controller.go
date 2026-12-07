@@ -14,9 +14,9 @@ import (
 	coordv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -43,12 +43,13 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/util"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
 // Add creates a new PerconaServerMongoDBBackup Controller and adds it to the Manager. The Manager will set fields on the Controller
 // and Start it when the Manager is Started.
-func Add(mgr manager.Manager) error {
+func Add(ctx context.Context, mgr manager.Manager) error {
 	r, err := newReconciler(mgr)
 	if err != nil {
 		return err
@@ -64,12 +65,13 @@ func newReconciler(mgr manager.Manager) (reconcile.Reconciler, error) {
 	}
 
 	return &ReconcilePerconaServerMongoDBBackup{
-		client:     mgr.GetClient(),
-		apiReader:  mgr.GetAPIReader(),
-		scheme:     mgr.GetScheme(),
-		newPBMFunc: backup.NewPBM,
-		clientcmd:  cli,
-		recorder:   mgr.GetEventRecorderFor("psmdbbackup-controller"),
+		client:      mgr.GetClient(),
+		apiReader:   mgr.GetAPIReader(),
+		scheme:      mgr.GetScheme(),
+		newPBMFunc:  backup.NewPBM,
+		clientcmd:   cli,
+		recorder:    mgr.GetEventRecorderFor("psmdbbackup-controller"),
+		reconcileIn: util.ReconcileInterval(logf.Log.WithName("psmdbbackup-controller"), "BACKUP_RECONCILE_INTERVAL"),
 	}, nil
 }
 
@@ -102,7 +104,8 @@ type ReconcilePerconaServerMongoDBBackup struct {
 	clientcmd clientcmd.Client
 	recorder  record.EventRecorder
 
-	newPBMFunc backup.NewPBMFunc
+	newPBMFunc  backup.NewPBMFunc
+	reconcileIn time.Duration
 }
 
 // Reconcile reads that state of the cluster for a PerconaServerMongoDBBackup object and makes changes based on the state read
@@ -117,7 +120,7 @@ func (r *ReconcilePerconaServerMongoDBBackup) Reconcile(ctx context.Context, req
 	defer log.V(1).Info("Reconcile finished")
 
 	rr := reconcile.Result{
-		RequeueAfter: time.Second * 5,
+		RequeueAfter: r.reconcileIn,
 	}
 	// Fetch the PerconaServerMongoDBBackup instance
 	cr := &psmdbv1.PerconaServerMongoDBBackup{}
@@ -142,29 +145,42 @@ func (r *ReconcilePerconaServerMongoDBBackup) Reconcile(ctx context.Context, req
 
 	log.V(1).Info("Got object from API server", "state", cr.Status.State)
 
-	if (cr.Status.State == psmdbv1.BackupStateReady || cr.Status.State == psmdbv1.BackupStateError) &&
-		cr.ObjectMeta.DeletionTimestamp == nil {
+	// Finish cancellation before running deletion finalizers
+	if !backupStateTerminal(cr.Status.State) && cancellationRequested(cr) {
+		return r.reconcileCancellation(ctx, cr)
+	}
+	if backupStateTerminal(cr.Status.State) && cr.DeletionTimestamp == nil {
+		if err := r.runReleaseLockFinalizer(ctx, cr); err != nil {
+			return rr, err
+		}
 		return reconcile.Result{}, nil
+	}
+	if cr.DeletionTimestamp != nil {
+		return r.reconcileDelete(ctx, cr)
 	}
 
 	status := cr.Status
 
 	defer func() {
 		if err != nil {
-			status.State = psmdbv1.BackupStateError
+			if status.State != psmdbv1.BackupStateCanceling {
+				status.State = psmdbv1.BackupStateError
+			}
 			status.Error = err.Error()
 			log.Error(err, "failed to make backup", "backup", cr.Name)
 		}
-		if cr.Status.State != status.State || cr.Status.Error != status.Error {
+		if cr.Status.State != status.State || cr.Status.Error != status.Error || cr.Status.WaitingReason != status.WaitingReason ||
+			!slices.Equal(cr.Status.Snapshots, status.Snapshots) {
 			log.Info("Backup state changed", "previous", cr.Status.State, "current", status.State)
 			cr.Status = status
 			uerr := r.updateStatus(ctx, cr)
 			if uerr != nil {
 				log.Error(uerr, "failed to update backup status", "backup", cr.Name)
+				return
 			}
 
 			switch cr.Status.State {
-			case psmdbv1.BackupStateReady, psmdbv1.BackupStateError:
+			case psmdbv1.BackupStateReady, psmdbv1.BackupStateError, psmdbv1.BackupStateCanceled:
 				log.Info("Releasing backup lock", "lease", naming.BackupLeaseName(cr.Spec.ClusterName))
 
 				err := k8s.ReleaseLease(ctx, r.client, naming.BackupLeaseName(cr.Spec.ClusterName), cr.Namespace, naming.BackupHolderId(cr))
@@ -195,7 +211,7 @@ func (r *ReconcilePerconaServerMongoDBBackup) Reconcile(ctx context.Context, req
 
 	if cluster != nil {
 		var svr *version.ServerVersion
-		svr, err = version.Server(r.clientcmd)
+		svr, err = version.Server(ctx, r.clientcmd)
 		if err != nil {
 			return rr, errors.Wrapf(err, "fetch server version")
 		}
@@ -209,37 +225,18 @@ func (r *ReconcilePerconaServerMongoDBBackup) Reconcile(ctx context.Context, req
 	var bcp backupExecutor
 	if err = retry.OnError(defaultBackoff, func(err error) bool { return err != nil }, func() error {
 		var err error
-		switch {
-		case cr.Spec.Type == defs.ExternalBackup &&
-			cr.Spec.VolumeSnapshotClass != nil && *cr.Spec.VolumeSnapshotClass != "":
-			bcp, err = r.newSnapshotBackups(ctx, cluster)
-			if err != nil {
-				return errors.Wrap(err, "create snapshot backup object")
-			}
-		default:
-			bcp, err = r.newManagedBackups(ctx, cluster)
-			if err != nil {
-				return errors.Wrap(err, "create backup object")
-			}
-		}
-		return nil
+		bcp, err = r.newBackupExecutor(ctx, cluster, cr)
+		return err
 	}); err != nil {
 		return rr, err
 	}
 
-	defer func() {
-		if err := bcp.PBM().Close(ctx); err != nil {
-			log.Error(err, "failed to close pbm")
-		}
-	}()
-
-	err = r.checkFinalizers(ctx, cr, cluster, bcp)
-	if err != nil {
-		return rr, errors.Wrap(err, "failed to run finalizer")
-	}
-
-	if cr.ObjectMeta.DeletionTimestamp != nil {
-		return rr, nil
+	if pbm := bcp.PBM(); pbm != nil {
+		defer func() {
+			if err := pbm.Close(ctx); err != nil {
+				log.Error(err, "failed to close pbm")
+			}
+		}()
 	}
 
 	status, err = r.reconcile(ctx, cluster, cr, bcp)
@@ -248,6 +245,65 @@ func (r *ReconcilePerconaServerMongoDBBackup) Reconcile(ctx context.Context, req
 	}
 
 	return rr, nil
+}
+
+func (r *ReconcilePerconaServerMongoDBBackup) reconcileDelete(ctx context.Context, cr *psmdbv1.PerconaServerMongoDBBackup) (reconcile.Result, error) {
+	log := logf.FromContext(ctx)
+	rr := reconcile.Result{RequeueAfter: time.Second * 5}
+
+	cluster := new(psmdbv1.PerconaServerMongoDB)
+	err := r.client.Get(ctx, types.NamespacedName{Name: cr.Spec.GetClusterName(), Namespace: cr.Namespace}, cluster)
+	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			return rr, errors.Wrapf(err, "get cluster %s/%s", cr.Namespace, cr.Spec.GetClusterName())
+		}
+		cluster = nil
+	}
+
+	if cluster != nil && r.clientcmd != nil {
+		svr, err := version.Server(ctx, r.clientcmd)
+		if err != nil {
+			log.Error(err, "failed to fetch server version; continuing with finalizers")
+		} else if err := cluster.CheckNSetDefaults(ctx, svr.Platform); err != nil {
+			log.Error(err, "failed to set cluster defaults; continuing with finalizers")
+		}
+	}
+
+	bcp, err := r.newBackupExecutor(ctx, cluster, cr)
+	if err != nil {
+		log.Error(err, "failed to create backup object; continuing with finalizers")
+		bcp = &managedBackups{}
+	} else if pbm := bcp.PBM(); pbm != nil {
+		defer func() {
+			if err := pbm.Close(ctx); err != nil {
+				log.Error(err, "failed to close pbm")
+			}
+		}()
+	}
+
+	if err := r.checkFinalizers(ctx, cr, cluster, bcp); err != nil {
+		return rr, errors.Wrap(err, "failed to run finalizer")
+	}
+
+	return rr, nil
+}
+
+func (r *ReconcilePerconaServerMongoDBBackup) newBackupExecutor(ctx context.Context, cluster *psmdbv1.PerconaServerMongoDB, cr *psmdbv1.PerconaServerMongoDBBackup) (backupExecutor, error) {
+	switch {
+	case cr.Spec.Type == defs.ExternalBackup &&
+		cr.Spec.VolumeSnapshotClass != nil && *cr.Spec.VolumeSnapshotClass != "":
+		bcp, err := r.newSnapshotBackups(ctx, cluster)
+		if err != nil {
+			return nil, errors.Wrap(err, "create snapshot backup object")
+		}
+		return bcp, nil
+	default:
+		bcp, err := r.newManagedBackups(ctx, cluster)
+		if err != nil {
+			return nil, errors.Wrap(err, "create backup object")
+		}
+		return bcp, nil
+	}
 }
 
 // reconcile backup. firstly we check if there are concurrent jobs running
@@ -277,6 +333,7 @@ func (r *ReconcilePerconaServerMongoDBBackup) reconcile(
 	if cjobs {
 		log.Info("Waiting to finish another backup/restore.")
 		status.State = psmdbv1.BackupStateWaiting
+		status.WaitingReason = psmdbv1.BackupWaitingReasonConcurrentJob
 		return status, nil
 	}
 
@@ -284,8 +341,10 @@ func (r *ReconcilePerconaServerMongoDBBackup) reconcile(
 		return status, err
 	} else if blocked {
 		status.State = psmdbv1.BackupStateWaiting
+		status.WaitingReason = psmdbv1.BackupWaitingReasonClusterSync
 		return status, nil
 	}
+	status.WaitingReason = ""
 
 	acquired, err := r.tryAcquireLease(ctx, cr, cluster)
 	if err != nil {
@@ -293,6 +352,7 @@ func (r *ReconcilePerconaServerMongoDBBackup) reconcile(
 	}
 	if !acquired {
 		status.State = psmdbv1.BackupStateWaiting
+		status.WaitingReason = psmdbv1.BackupWaitingReasonBackupLease
 		return status, nil
 	}
 
@@ -307,9 +367,7 @@ func (r *ReconcilePerconaServerMongoDBBackup) reconcile(
 
 	err = retry.OnError(defaultBackoff, func(err error) bool { return err != nil }, func() error {
 		updatedStatus, err := bcp.Status(ctx, r.client, cluster, cr)
-		if err == nil {
-			status = updatedStatus
-		}
+		status = updatedStatus
 		return err
 	})
 
@@ -334,13 +392,22 @@ func (r *ReconcilePerconaServerMongoDBBackup) checkClusterSyncLease(ctx context.
 		return false, nil
 	}
 	logf.FromContext(ctx).Info("Waiting for ClusterSync to release the cluster.", "lease", csLeaseName)
-	r.recorder.Eventf(cr, corev1.EventTypeNormal, "ClusterSyncActive",
-		"Backup is waiting: ClusterSync is replicating to cluster %q (lease %s). Finalize or delete the ClusterSync CR to allow backups.",
-		cluster.Name, csLeaseName)
+	if cr.Status.WaitingReason != psmdbv1.BackupWaitingReasonClusterSync {
+		r.recorder.Eventf(cr, corev1.EventTypeNormal, "ClusterSyncActive",
+			"Backup is waiting: ClusterSync is replicating to cluster %q (lease %s). Finalize or delete the ClusterSync CR to allow backups.",
+			cluster.Name, csLeaseName)
+	}
 	return true, nil
 }
 
 func (r *ReconcilePerconaServerMongoDBBackup) tryAcquireLease(ctx context.Context, cr *psmdbv1.PerconaServerMongoDBBackup, cluster *psmdbv1.PerconaServerMongoDB) (bool, error) {
+	// The lease is acquired before the backup command is sent, so a backup past
+	// New/Waiting already holds it. Re-acquiring it against a stale cache could
+	// move the backup back to Waiting and send a second backup command.
+	if cr.Status.State != psmdbv1.BackupStateNew && cr.Status.State != psmdbv1.BackupStateWaiting {
+		return true, nil
+	}
+
 	log := logf.FromContext(ctx)
 	leaseName := naming.BackupLeaseName(cluster.Name)
 	holderID := naming.BackupHolderId(cr)
@@ -389,7 +456,7 @@ func (r *ReconcilePerconaServerMongoDBBackup) tryAcquireLease(ctx context.Contex
 }
 
 func backupStateTerminal(state psmdbv1.BackupState) bool {
-	return state == psmdbv1.BackupStateReady || state == psmdbv1.BackupStateError
+	return state == psmdbv1.BackupStateReady || state == psmdbv1.BackupStateError || state == psmdbv1.BackupStateCanceled
 }
 
 func (r *ReconcilePerconaServerMongoDBBackup) ensureReleaseLockFinalizer(
@@ -421,13 +488,22 @@ func (r *ReconcilePerconaServerMongoDBBackup) getPBMStorage(ctx context.Context,
 		if err != nil {
 			return nil, errors.Wrap(err, "get azure credentials secret")
 		}
+		account := string(azureSecret.Data[backup.AzureStorageAccountNameSecretKey])
+		key := string(azureSecret.Data[backup.AzureStorageAccountKeySecretKey])
+
+		if connStr := string(azureSecret.Data[backup.AzureStorageConnectionStringSecretKey]); connStr != "" {
+			account, key, err = backup.ParseAzureConnectionString(connStr)
+			if err != nil {
+				return nil, errors.Wrap(err, "parse azure connection string")
+			}
+		}
 		azureConf := &azure.Config{
-			Account:     string(azureSecret.Data[backup.AzureStorageAccountNameSecretKey]),
+			Account:     account,
 			Container:   cr.Status.Azure.Container,
 			EndpointURL: cr.Status.Azure.EndpointURL,
 			Prefix:      cr.Status.Azure.Prefix,
 			Credentials: azure.Credentials{
-				Key: storage.MaskedString(azureSecret.Data[backup.AzureStorageAccountKeySecretKey]),
+				Key: storage.MaskedString([]byte(key)),
 			},
 		}
 		return azure.New(azureConf, "", nil)
@@ -472,28 +548,6 @@ func (r *ReconcilePerconaServerMongoDBBackup) getPBMStorage(ctx context.Context,
 				AccessKeyID:     storage.MaskedString(s3secret.Data[backup.AWSAccessKeySecretKey]),
 				SecretAccessKey: storage.MaskedString(s3secret.Data[backup.AWSSecretAccessKeySecretKey]),
 			}
-		}
-
-		if strings.Contains(s3Conf.EndpointURL, naming.GCSEndpointURL) {
-			gcsConf := &gcs.Config{
-				Bucket:    cr.Status.S3.Bucket,
-				Prefix:    cr.Status.S3.Prefix,
-				ChunkSize: cr.Status.S3.UploadPartSize,
-			}
-
-			if cr.Status.S3.CredentialsSecret != "" {
-				gcsSecret, err := secret(ctx, r.client, cr.Namespace, cr.Status.S3.CredentialsSecret)
-				if err != nil {
-					return nil, errors.Wrap(err, "get s3 credentials secret")
-				}
-
-				gcsConf.Credentials = gcs.Credentials{
-					HMACAccessKey: storage.MaskedString(gcsSecret.Data[backup.AWSAccessKeySecretKey]),
-					HMACSecret:    storage.MaskedString(gcsSecret.Data[backup.AWSSecretAccessKeySecretKey]),
-				}
-			}
-
-			return gcs.New(gcsConf, "", nil)
 		}
 
 		if len(cr.Status.S3.ServerSideEncryption.SSECustomerAlgorithm) != 0 {
@@ -636,10 +690,8 @@ func (r *ReconcilePerconaServerMongoDBBackup) getPBMStorage(ctx context.Context,
 
 func secret(ctx context.Context, cl client.Client, namespace, secretName string) (*corev1.Secret, error) {
 	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      secretName,
-			Namespace: namespace,
-		},
+		Name:      secretName,
+		Namespace: namespace,
 	}
 	err := cl.Get(ctx, types.NamespacedName{Name: secretName, Namespace: namespace}, secret)
 	return secret, err
@@ -676,7 +728,7 @@ func (r *ReconcilePerconaServerMongoDBBackup) checkFinalizers(ctx context.Contex
 			log.Info("delete-backup finalizer is deprecated and will be deleted in 1.20.0. Use percona.com/delete-backup instead")
 			fallthrough
 		case naming.FinalizerDeleteBackup:
-			if cr.Status.State == psmdbv1.BackupStateReady {
+			if cr.Status.State == psmdbv1.BackupStateReady || cr.Status.State == psmdbv1.BackupStateCanceled {
 				if err := r.deleteBackupFinalizer(ctx, cr, cluster, b); err != nil {
 					log.Error(err, "failed to run finalizer", "finalizer", f)
 					finalizers = append(finalizers, f)
@@ -739,9 +791,27 @@ func (r *ReconcilePerconaServerMongoDBBackup) deleteBackupFinalizer(ctx context.
 			}
 			meta = nil
 		}
+		if cr.Status.State == psmdbv1.BackupStateCanceled {
+			var opID string
+			if meta != nil {
+				opID = meta.OPID
+			}
+			active, err := b.PBM().HasBackupLock(ctx, opID)
+			if err != nil {
+				return errors.Wrap(err, "check PBM backup locks before cleanup")
+			}
+			if active {
+				return errors.New("waiting for PBM backup locks to release before cleanup")
+			}
+		}
+	} else if cr.Status.State == psmdbv1.BackupStateCanceled && cluster != nil &&
+		(!cluster.Spec.Pause || cluster.Status.State != psmdbv1.AppStatePaused) {
+		return errors.New("PBM connection unavailable to check backup locks before cleanup")
 	}
+
+	snapshotBackup := len(cr.Status.Snapshots) > 0 || (cr.Status.State == psmdbv1.BackupStateCanceled && cr.Spec.Type == defs.ExternalBackup)
 	if b.PBM() == nil || meta == nil {
-		if len(cr.Status.Snapshots) > 0 {
+		if snapshotBackup {
 			return r.deleteVolumeSnapshots(ctx, cr)
 		}
 
@@ -779,12 +849,19 @@ func (r *ReconcilePerconaServerMongoDBBackup) deleteBackupFinalizer(ctx context.
 			return errors.Wrap(err, "delete filesystem backup")
 		}
 		return nil
-	case len(cr.Status.Snapshots) > 0:
+	case snapshotBackup:
 		if err := r.deleteVolumeSnapshots(ctx, cr); err != nil {
 			return errors.Wrap(err, "delete volume snapshots")
 		}
 		if err := b.PBM().DeleteBackupMeta(ctx, cr.Status.PBMname); err != nil {
 			return errors.Wrap(err, "delete backup meta")
+		}
+		return nil
+	}
+
+	if cr.Status.State == psmdbv1.BackupStateCanceled {
+		if err := b.PBM().DeleteBackup(ctx, cr.Status.PBMname); err != nil {
+			return errors.Wrap(err, "failed to delete canceled backup")
 		}
 		return nil
 	}
@@ -834,18 +911,18 @@ func (r *ReconcilePerconaServerMongoDBBackup) deleteBackupFinalizer(ctx context.
 func (r *ReconcilePerconaServerMongoDBBackup) deleteVolumeSnapshots(ctx context.Context, cr *psmdbv1.PerconaServerMongoDBBackup) error {
 	log := logf.FromContext(ctx).WithName("deleteVolumeSnapshots").WithValues("backup", cr.Name, "namespace", cr.Namespace, "pbmName", cr.Status.PBMname)
 
-	for _, snapshot := range cr.Status.Snapshots {
-		snapshot := &volumesnapshotv1.VolumeSnapshot{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      snapshot.SnapshotName,
+	for _, info := range cr.Status.Snapshots {
+		for _, name := range info.Names() {
+			snapshot := &volumesnapshotv1.VolumeSnapshot{
+				Name:      name,
 				Namespace: cr.Namespace,
-			},
+			}
+			err := r.client.Delete(ctx, snapshot)
+			if client.IgnoreNotFound(err) != nil {
+				return errors.Wrap(err, "delete volume snapshot")
+			}
+			log.Info("Deleted volume snapshot", "snapshot", snapshot.Name)
 		}
-		err := r.client.Delete(ctx, snapshot)
-		if client.IgnoreNotFound(err) != nil {
-			return errors.Wrap(err, "delete volume snapshot")
-		}
-		log.Info("Deleted volume snapshot", "snapshot", snapshot.Name)
 	}
 	return nil
 }
@@ -915,8 +992,17 @@ func backupAgentPod(
 	return nil, errors.Errorf("no pod running a backup agent in replset %s", rs.Name)
 }
 
+// updateStatusBackoff gives the informer cache time to catch up with our own
+// previous writes, otherwise consecutive status writes keep conflicting.
+var updateStatusBackoff = wait.Backoff{
+	Steps:    6,
+	Duration: 50 * time.Millisecond,
+	Factor:   2.0,
+	Jitter:   0.1,
+}
+
 func (r *ReconcilePerconaServerMongoDBBackup) updateStatus(ctx context.Context, cr *psmdbv1.PerconaServerMongoDBBackup) error {
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err := retry.RetryOnConflict(updateStatusBackoff, func() error {
 		c := &psmdbv1.PerconaServerMongoDBBackup{}
 
 		err := r.client.Get(ctx, types.NamespacedName{Name: cr.Name, Namespace: cr.Namespace}, c)

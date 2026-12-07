@@ -4,12 +4,17 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/pkg/errors"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 )
 
 const WatchNamespaceEnvVar = "WATCH_NAMESPACE"
@@ -62,4 +67,43 @@ func DeleteIfExists(ctx context.Context, c client.Client, obj client.Object) err
 		return errors.Wrapf(err, "failed to delete %T %s/%s", obj, obj.GetNamespace(), obj.GetName())
 	}
 	return nil
+}
+
+// OrphanDeleteStatefulSet deletes sfs but keeps its pods and PVCs, so it can be recreated with new claim templates.
+func OrphanDeleteStatefulSet(ctx context.Context, c client.Client, sfs *appsv1.StatefulSet, opts ...client.DeleteOption) error {
+	opts = append(opts, client.PropagationPolicy(metav1.DeletePropagationOrphan))
+	if err := c.Delete(ctx, sfs, opts...); err != nil {
+		return errors.Wrapf(err, "delete statefulset/%s", sfs.Name)
+	}
+	return nil
+}
+
+func HasVolumeClaimTemplate(sfs *appsv1.StatefulSet, name string) bool {
+	return slices.ContainsFunc(sfs.Spec.VolumeClaimTemplates, func(vct corev1.PersistentVolumeClaim) bool {
+		return vct.Name == name
+	})
+}
+
+func IsStatefulSetStatusStale(sfs *appsv1.StatefulSet) bool {
+	return sfs.Status.ObservedGeneration < sfs.Generation
+}
+
+func HasStatefulSetChanged(sfs *appsv1.StatefulSet, podList *corev1.PodList) bool {
+	if sfs.Status.UpdateRevision == "" {
+		return false
+	}
+
+	if IsStatefulSetStatusStale(sfs) {
+		return true
+	}
+
+	for _, pod := range podList.Items {
+		if pod.Labels[naming.LabelKubernetesComponent] != sfs.Labels[naming.LabelKubernetesComponent] {
+			continue
+		}
+		if pod.Labels["controller-revision-hash"] != sfs.Status.UpdateRevision {
+			return true
+		}
+	}
+	return false
 }

@@ -74,18 +74,35 @@ const (
 	RestoreStateReady     RestoreState = "ready"
 )
 
+type RestoreWaitingReason string
+
+const (
+	RestoreWaitingReasonBackupLease  RestoreWaitingReason = "BackupLease"
+	RestoreWaitingReasonClusterSync  RestoreWaitingReason = "ClusterSync"
+	RestoreWaitingReasonPBMAgent     RestoreWaitingReason = "PBMAgent"
+	RestoreWaitingReasonPBMResync    RestoreWaitingReason = "PBMResync"
+	RestoreWaitingReasonPITR         RestoreWaitingReason = "PITR"
+	RestoreWaitingReasonPreparation  RestoreWaitingReason = "Preparation"
+	RestoreWaitingReasonRestoreLock  RestoreWaitingReason = "RestoreLock"
+	RestoreWaitingReasonStatefulSets RestoreWaitingReason = "StatefulSets"
+	RestoreWaitingReasonMongosPods   RestoreWaitingReason = "MongosPods"
+)
+
 // PerconaServerMongoDBRestoreStatus defines the observed state of PerconaServerMongoDBRestore
 type PerconaServerMongoDBRestoreStatus struct {
-	State          RestoreState       `json:"state,omitempty"`
-	PBMname        string             `json:"pbmName,omitempty"`
-	PITRTarget     string             `json:"pitrTarget,omitempty"`
-	Error          string             `json:"error,omitempty"`
-	CompletedAt    *metav1.Time       `json:"completed,omitempty"`
-	LastTransition *metav1.Time       `json:"lastTransition,omitempty"`
-	Conditions     []metav1.Condition `json:"conditions,omitempty"`
+	State RestoreState `json:"state,omitempty"`
+	// WaitingReason identifies the blocker while State is waiting.
+	WaitingReason  RestoreWaitingReason `json:"waitingReason,omitempty"`
+	PBMname        string               `json:"pbmName,omitempty"`
+	PITRTarget     string               `json:"pitrTarget,omitempty"`
+	Error          string               `json:"error,omitempty"`
+	CompletedAt    *metav1.Time         `json:"completed,omitempty"`
+	LastTransition *metav1.Time         `json:"lastTransition,omitempty"`
+	Conditions     []metav1.Condition   `json:"conditions,omitempty"`
 }
 
 const (
+	ConditionClusterSyncActive               string = "ClusterSyncActive"
 	ConditionPBMAgentConfiguredForSnapshot   string = "PBMAgentConfiguredForSnapshot"
 	ConditionReplsetPVCsRestoredFromSnapshot string = "ReplsetPVCsRestoredFromSnapshot"
 	ConditionPBMAgentAwaitingRestoreFinish   string = "PBMAgentAwaitingRestoreFinish"
@@ -161,6 +178,10 @@ func (r *PerconaServerMongoDBRestore) CheckFields(backupType defs.BackupType) er
 
 		if r.Spec.BackupSource.S3 != nil && !strings.HasPrefix(r.Spec.BackupSource.Destination, "s3://") {
 			return errors.New("backupSource destination should use s3 protocol format")
+		}
+
+		if r.Spec.BackupSource.S3 != nil && strings.Contains(r.Spec.BackupSource.S3.EndpointURL, "storage.googleapis.com") {
+			return errors.New("S3 compatibility for Google Cloud Storage is not supported, use backupSource.gcs instead")
 		}
 
 		if r.Spec.BackupSource.OSS != nil && !strings.HasPrefix(r.Spec.BackupSource.Destination, "oss://") {

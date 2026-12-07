@@ -2,17 +2,19 @@ package perconaservermongodbrestore
 
 import (
 	"context"
-	"strings"
 
 	"github.com/pkg/errors"
+	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	volumesnapshotv1 "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 )
 
 var (
@@ -30,7 +32,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) validate(ctx context.Context, cr 
 	}
 
 	if bcp.Spec.Type == defs.ExternalBackup {
-		if err := r.validateExternalBackup(ctx, bcp); err != nil {
+		if err := r.validateExternalBackup(ctx, cluster, bcp); err != nil {
 			return errors.Wrap(err, "validate external backup")
 		}
 		return nil
@@ -54,17 +56,6 @@ func (r *ReconcilePerconaServerMongoDBRestore) validate(ctx context.Context, cr 
 	cfg, err := backup.GetPBMConfig(ctx, r.client, cluster, storage)
 	if err != nil {
 		return errors.Wrap(err, "get pbm config")
-	}
-
-	// we need to explicitly overwrite storage config for s3-compatible gcs
-	// because new GCS config only used by pbm-agent v2.10+
-	// but here we need to use the new config regardless of pbm-agent version
-	if storage.Type == psmdbv1.BackupStorageS3 && strings.Contains(storage.S3.EndpointURL, naming.GCSEndpointURL) {
-		storageConf, err := backup.GetPBMStorageS3CompatibleGCSConfig(ctx, r.client, cluster, storage)
-		if err != nil {
-			return errors.Wrap(err, "get s3-compatible gcs config")
-		}
-		cfg.Storage = storageConf
 	}
 
 	// The operator pod does not have the custom CA mounted, so it cannot verify
@@ -111,6 +102,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) validate(ctx context.Context, cr 
 
 func (r *ReconcilePerconaServerMongoDBRestore) validateExternalBackup(
 	ctx context.Context,
+	cluster *psmdbv1.PerconaServerMongoDB,
 	bcp *psmdbv1.PerconaServerMongoDBBackup,
 ) error {
 	if bcp.Spec.Type != defs.ExternalBackup {
@@ -118,11 +110,51 @@ func (r *ReconcilePerconaServerMongoDBRestore) validateExternalBackup(
 	}
 
 	if len(bcp.Status.Snapshots) > 0 {
+		for _, rs := range cluster.GetAllReplsets() {
+			if bcp.Status.Snapshots.GetSnapshotInfo(rs.MongoReplsetName()) == nil {
+				return errors.Errorf("no snapshot info found for replset %s", rs.Name)
+			}
+		}
 		if err := r.validateSnapshotExistence(ctx, bcp); err != nil {
 			return errors.Wrap(err, "validate snapshot existence")
 		}
+		if err := r.validateJournalStorage(ctx, cluster, bcp); err != nil {
+			return errors.Wrap(err, "validate journal storage")
+		}
 	}
 
+	return nil
+}
+
+// validateJournalStorage rejects a journal snapshot that the target has no journal volume for.
+// Failing later would be past the point where PBM has already wiped the data directories.
+func (r *ReconcilePerconaServerMongoDBRestore) validateJournalStorage(
+	ctx context.Context,
+	cluster *psmdbv1.PerconaServerMongoDB,
+	bcp *psmdbv1.PerconaServerMongoDBBackup,
+) error {
+	for _, rs := range cluster.GetAllReplsets() {
+		info := bcp.Status.Snapshots.GetSnapshotInfo(rs.MongoReplsetName())
+		if info == nil || info.JournalSnapshotName == "" {
+			continue
+		}
+		statefulsets := []string{naming.MongodStatefulSetName(cluster, rs)}
+		if rs.NonVoting.Enabled {
+			statefulsets = append(statefulsets, naming.NonVotingStatefulSetName(cluster, rs))
+		}
+		if rs.Hidden.Enabled {
+			statefulsets = append(statefulsets, naming.HiddenStatefulSetName(cluster, rs))
+		}
+		for _, name := range statefulsets {
+			sfs := &appsv1.StatefulSet{}
+			if err := r.client.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: name}, sfs); err != nil {
+				return errors.Wrapf(err, "get statefulset %s", name)
+			}
+			if !k8s.HasVolumeClaimTemplate(sfs, config.MongodJournalVolClaimName) {
+				return errors.Errorf("backup has a journal snapshot for replset %s but statefulset %s has no journalStorage", rs.Name, name)
+			}
+		}
+	}
 	return nil
 }
 
@@ -131,12 +163,14 @@ func (r *ReconcilePerconaServerMongoDBRestore) validateSnapshotExistence(
 	bcp *psmdbv1.PerconaServerMongoDBBackup,
 ) error {
 	for _, info := range bcp.Status.Snapshots {
-		volumeSnapshot := &volumesnapshotv1.VolumeSnapshot{}
-		if err := r.client.Get(ctx, types.NamespacedName{
-			Namespace: bcp.Namespace,
-			Name:      info.SnapshotName,
-		}, volumeSnapshot); err != nil {
-			return errors.Wrapf(err, "get volume snapshot %s", info.SnapshotName)
+		for _, name := range info.Names() {
+			volumeSnapshot := &volumesnapshotv1.VolumeSnapshot{}
+			if err := r.client.Get(ctx, types.NamespacedName{
+				Namespace: bcp.Namespace,
+				Name:      name,
+			}, volumeSnapshot); err != nil {
+				return errors.Wrapf(err, "get volume snapshot %s", name)
+			}
 		}
 	}
 	return nil

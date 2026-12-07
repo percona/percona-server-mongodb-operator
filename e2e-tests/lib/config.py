@@ -7,8 +7,9 @@ from typing import Any
 
 import yaml
 
+from .allure_support import step
 from .arch import arch, clean_arch
-from .kubectl import kubectl_bin
+from .kubectl import kubectl_bin, resource_exists
 from .utils import env_bool, render_yaml_diff
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,7 @@ _DELETE_KEYS_ANYWHERE = {
     "percona.com/configuration-hash",
     "percona.com/ssl-hash",
     "percona.com/ssl-internal-hash",
+    "percona.com/pbm-tls-hash",
     "healthCheckNodePort",
     "nodePort",
 }
@@ -100,6 +102,7 @@ def render_cluster_config(config_file: str) -> str:
     return yaml.dump(config)
 
 
+@step("Apply cluster CR {config_file}")
 def apply_cluster(config_file: str) -> None:
     logger.info("Creating PSMDB cluster")
     config_yaml = render_cluster_config(config_file)
@@ -234,6 +237,7 @@ def _assert_yaml_equal(
     assert not message, message
 
 
+@step("Compare {resource} with the expected manifest")
 def compare_kubectl(
     test_dir: str,
     resource: str,
@@ -299,8 +303,12 @@ def compare_metadata(test_dir: str, resource: str, postfix: str = "") -> None:
 
 
 def apply_runtime_class(test_dir: str) -> None:
-    """Create RuntimeClass with the runc handler."""
-    kubectl_bin("delete", "runtimeclass", "container-rc", "--ignore-not-found")
+    """Create the cluster-wide RuntimeClass container-rc with the runc handler.
+
+    Tests that share a cluster may use it at the same time, so an existing one is kept.
+    """
+    if resource_exists("runtimeclass", "container-rc"):
+        return
 
     with open(f"{test_dir}/../conf/container-rc.yaml", "r") as f:
         config = yaml.safe_load(f)
@@ -308,4 +316,7 @@ def apply_runtime_class(test_dir: str) -> None:
     handler = "runc"
     logger.info(f"Create RuntimeClass with handler {handler}")
     config["handler"] = handler
-    kubectl_bin("apply", "-f", "-", input_data=yaml.dump(config))
+    # A test next to this one may create it at the same moment; that is fine.
+    kubectl_bin("apply", "-f", "-", input_data=yaml.dump(config), check=False)
+    if not resource_exists("runtimeclass", "container-rc"):
+        raise RuntimeError("RuntimeClass container-rc was not created")

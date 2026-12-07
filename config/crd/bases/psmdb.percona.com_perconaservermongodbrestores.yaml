@@ -276,6 +276,7 @@ spec:
                       debugLogLevels:
                         type: string
                       endpointUrl:
+                        maxLength: 2048
                         type: string
                       forcePathStyle:
                         type: boolean
@@ -320,6 +321,8 @@ spec:
                   snapshots:
                     items:
                       properties:
+                        journalSnapshotName:
+                          type: string
                         replsetName:
                           type: string
                         snapshotName:
@@ -334,6 +337,8 @@ spec:
                   storageName:
                     type: string
                   type:
+                    type: string
+                  waitingReason:
                     type: string
                 type: object
               clusterName:
@@ -429,6 +434,8 @@ spec:
               pitrTarget:
                 type: string
               state:
+                type: string
+              waitingReason:
                 type: string
             type: object
         type: object

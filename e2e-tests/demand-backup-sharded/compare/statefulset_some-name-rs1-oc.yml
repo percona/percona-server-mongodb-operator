@@ -124,6 +124,24 @@ spec:
               memory: 100M
           securityContext:
             runAsNonRoot: true
+          startupProbe:
+            exec:
+              command:
+                - /opt/percona/mongodb-healthcheck
+                - k8s
+                - startup
+                - --component
+                - mongod
+                - --ssl
+                - --sslInsecure
+                - --sslCAFile
+                - /etc/mongodb-ssl/ca.crt
+                - --sslPEMKeyFile
+                - /tmp/tls.pem
+            failureThreshold: 8640
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 10
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File
           volumeMounts:
@@ -176,13 +194,15 @@ spec:
               value: "5"
             - name: SHARDED
               value: "TRUE"
+            - name: PBM_AGENT_TLS_DIR
+              value: /etc/mongodb-pbm
             - name: POD_NAME
               valueFrom:
                 fieldRef:
                   apiVersion: v1
                   fieldPath: metadata.name
             - name: PBM_MONGODB_URI
-              value: mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)/?tls=true&tlsCertificateKeyFile=/tmp/tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true
+              value: mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)/?tls=true&tlsCertificateKeyFile=/tmp/pbm-tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true
             - name: PBM_AGENT_TLS_ENABLED
               value: "true"
           imagePullPolicy: Always
@@ -202,6 +222,9 @@ spec:
               name: mongod-data
             - mountPath: /opt/percona/pbm-hookscript
               name: pbm-hookscript
+            - mountPath: /etc/mongodb-pbm
+              name: pbm-tls
+              readOnly: true
       dnsPolicy: ClusterFirst
       initContainers:
         - command:
@@ -255,6 +278,10 @@ spec:
           secret:
             defaultMode: 420
             secretName: internal-some-name-users
+        - name: pbm-tls
+          secret:
+            defaultMode: 288
+            secretName: some-name-pbm
         - configMap:
             defaultMode: 420
             name: some-name-pbm-hookscript

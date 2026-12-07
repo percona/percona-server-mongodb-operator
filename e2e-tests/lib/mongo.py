@@ -7,16 +7,66 @@ from typing import Any
 
 from deepdiff import DeepDiff
 
+from .allure_support import step
 from .kubectl import kubectl_bin
 from .utils import render_yaml_diff, retry
 
 logger = logging.getLogger(__name__)
 
+# Certificates mounted by conf/client-70-tls.yml.
+_TLS_FLAGS = (
+    "--tls",
+    "--tlsCAFile",
+    "/etc/mongodb-ssl/ca.crt",
+    "--tlsCertificateKeyFile",
+    "/tmp/tls.pem",
+    "--tlsAllowInvalidHostnames",
+)
+
+
+def service_uri(
+    service: str, namespace: str, user: str = "myApp", password: str = "myPass"
+) -> str:
+    """URI of a replset or mongos service, for example some-name-rs0."""
+    return f"{user}:{password}@{service}.{namespace}"
+
+
+def member_uri(
+    replset: str,
+    index: int | str,
+    namespace: str,
+    user: str = "myApp",
+    password: str = "myPass",
+) -> str:
+    """URI of one replset member pod, for example some-name-rs0-1 or some-name-rs0-nv-0."""
+    return f"{user}:{password}@{replset}-{index}.{replset}.{namespace}"
+
+
+def data_members(cluster: str, replset: str = "rs0") -> list[str]:
+    """Pod suffixes of the data-bearing members of a replset, read from the live CR.
+
+    Regular members are "0", "1", ...; non-voting and hidden ones are "nv-0" and
+    "hidden-0". The arbiter holds no data, so it is left out. Pass each suffix to
+    member_uri.
+    """
+    cr = json.loads(kubectl_bin("get", "psmdb", cluster, "-o", "json"))
+    rs = next((r for r in cr["spec"]["replsets"] if r["name"] == replset), None)
+    assert rs, f"psmdb/{cluster} has no replset {replset}"
+
+    members = [str(i) for i in range(rs["size"])]
+    for kind, prefix in (("nonvoting", "nv"), ("hidden", "hidden")):
+        spec = rs.get(kind) or {}
+        if spec.get("enabled"):
+            members += [f"{prefix}-{i}" for i in range(spec.get("size", 0))]
+    return members
+
 
 class MongoManager:
-    def __init__(self, client: str):
+    def __init__(self, client: str, tls: bool = False):
         self.client = client
+        self.tls = tls
 
+    @step("mongosh {uri}: {command}")
     def run_mongosh(
         self,
         command: str,
@@ -26,9 +76,13 @@ class MongoManager:
         mongo_flag: str = "",
         timeout: int = 30,
         check: bool = True,
+        replica_set: str | None = None,
         direct: bool = False,
     ) -> str:
         """Execute mongosh command in PSMDB client container.
+
+        `replica_set` defaults to the name guessed from the URI; pass "" to drop the
+        parameter entirely, which is what mongos needs.
 
         With direct, the connection is pinned to the host in the URI instead of
         being handed to replica set discovery. Discovery routes reads by the
@@ -36,16 +90,20 @@ class MongoManager:
         particular member holds -- and for a hidden member, which never appears
         in that topology, it does not reach it at all.
         """
+        params = [] if self.tls else ["ssl=false"]
         if direct:
-            connection_string = (
-                f"mongodb://{uri}{suffix}/admin"
-                "?ssl=false&directConnection=true&readPreference=secondaryPreferred"
-            )
+            driver = "mongodb"
+            params += ["directConnection=true", "readPreference=secondaryPreferred"]
         else:
-            replica_set = "cfg" if "cfg" in uri else "rs0"
-            connection_string = (
-                f"{driver}://{uri}{suffix}/admin?ssl=false&replicaSet={replica_set}"
-            )
+            if replica_set is None:
+                replica_set = "cfg" if "cfg" in uri else "rs0"
+            if replica_set:
+                params.append(f"replicaSet={replica_set}")
+        query = f"?{'&'.join(params)}" if params else ""
+        connection_string = f"{driver}://{uri}{suffix}/admin{query}"
+
+        flags = [*_TLS_FLAGS] if self.tls else []
+        flags += mongo_flag.split()
 
         result = kubectl_bin(
             "exec",
@@ -57,7 +115,7 @@ class MongoManager:
             "HOME=/tmp",
             "mongosh",
             connection_string,
-            *mongo_flag.split(),
+            *flags,
             "--eval",
             command,
             "--quiet",
@@ -66,6 +124,7 @@ class MongoManager:
         )
         return result
 
+    @step("Compare permissions of {uri} with role {expected_role}")
     def compare_mongo_user(self, uri: str, expected_role: str, test_dir: str) -> None:
         """Compare MongoDB user permissions"""
 
@@ -75,7 +134,7 @@ class MongoManager:
             base_file = base_path / f"{user}.json"
 
             image_mongod = os.environ.get("IMAGE_MONGOD", "")
-            version_mappings = [("8.0", "-80"), ("7.0", "-70"), ("6.0", "-60")]
+            version_mappings = [("8.3", "-83"), ("8.0", "-80"), ("7.0", "-70")]
 
             for version, suffix in version_mappings:
                 if version in image_mongod:
@@ -100,7 +159,7 @@ class MongoManager:
                     return {
                         k: remove_timestamps(v)
                         for k, v in obj.items()
-                        if k not in {"ok", "$clusterTime", "operationTime"}
+                        if k not in {"ok", "$clusterTime", "operationTime", "uuid"}
                     }
                 elif isinstance(obj, list):
                     return [remove_timestamps(v) for v in obj]
@@ -133,6 +192,7 @@ class MongoManager:
             or diff.pretty()
         )
 
+    @step("Compare result of {command} on {uri}")
     def compare_mongo_cmd(
         self,
         command: str,
@@ -143,6 +203,7 @@ class MongoManager:
         test_file: str = "",
         retries: int = 3,
         retry_delay: int = 10,
+        replica_set: str | None = None,
         direct: bool = False,
     ) -> None:
         """Compare MongoDB command output.
@@ -162,7 +223,11 @@ class MongoManager:
         mongo_expr = f"EJSON.stringify(db.getSiblingDB('{database}').{full_cmd})"
 
         def _compare() -> None:
-            result = json.loads(self.run_mongosh(mongo_expr, uri, "mongodb", direct=direct))
+            result = json.loads(
+                self.run_mongosh(
+                    mongo_expr, uri, "mongodb", replica_set=replica_set, direct=direct
+                )
+            )
             logger.info(f"MongoDB output: {result}")
             diff = DeepDiff(expected, result)
             assert not diff, (
@@ -171,6 +236,7 @@ class MongoManager:
 
         retry(_compare, max_attempts=retries, delay=retry_delay)
 
+    @step("Find the primary of {cluster_name}")
     def get_mongo_primary(self, uri: str, cluster_name: str) -> str:
         """Get current MongoDB primary node"""
         primary_endpoint = self.run_mongosh("EJSON.stringify(db.hello().me)", uri)
