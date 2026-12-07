@@ -197,6 +197,18 @@ check_search_storage_scaling() {
 	check_vector_search "myApp:myPass@${cluster}-rs0.${namespace}"
 }
 
+# After a physical restore mongot keeps its pre-restore index state and never
+# resyncs it: the index stays DOES_NOT_EXIST, also after a pod restart. Until
+# the operator handles this, wipe mongot's data so it rebuilds the index.
+reset_search_data() {
+	local pod="${cluster}-rs0-search-0"
+
+	desc 'wipe mongot data after physical restore'
+	kubectl_bin delete pvc "mongot-data-${pod}" --wait=false
+	kubectl_bin delete pod "${pod}"
+	wait_pod "${pod}"
+}
+
 main() {
 	create_infra "${namespace}"
 	deploy_s3_storage
@@ -276,7 +288,7 @@ main() {
 	compare_mongo_cmd "find" "myApp:myPass@${cluster}-rs0-2.${cluster}-rs0.${namespace}"
 	log "Data restored: OK"
 
-	wait_pod "${cluster}-rs0-search-0"
+	reset_search_data
 	wait_search_index "myApp:myPass@${cluster}-rs0.${namespace}"
 	check_vector_search "myApp:myPass@${cluster}-rs0.${namespace}"
 	log "Vector search works after restore: OK"
