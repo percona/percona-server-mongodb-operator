@@ -480,11 +480,13 @@ tests:
     suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [pitr]
+    ownCluster: true
 
   pitr-physical-backup-source:
     suites: [pr, release, backups]
     operatorModes: [cluster-wide, namespaced]
     groups: [pitr]
+    ownCluster: true
 
   pitr-sharded:
     suites: [pr, release, backups, distro]
