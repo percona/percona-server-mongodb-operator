@@ -11,6 +11,7 @@ import (
 	. "github.com/onsi/gomega"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -94,6 +95,7 @@ func reconciler() *ReconcilePerconaServerMongoDB {
 		crons:                  NewCronRegistry(),
 		lockers:                newLockStore(),
 		clientcmd:              cli,
+		discovery:              discovery.NewDiscoveryClientForConfigOrDie(cfg),
 		restConfig:             cfg,
 		newPBM:                 backup.NewPBM,
 		newCertManagerCtrlFunc: tls.NewCertManagerController,

@@ -12,7 +12,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	k8sversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -64,17 +63,6 @@ func findContainer(containers []corev1.Container, name string) *corev1.Container
 		}
 	}
 	return nil
-}
-
-func (r *ReconcilePerconaServerMongoDB) inPlaceResizeSupported() bool {
-	if r.serverVersion == nil {
-		return false
-	}
-	v, err := k8sversion.ParseGeneric(r.serverVersion.Info.GitVersion)
-	if err != nil {
-		return false
-	}
-	return v.AtLeast(k8sversion.MajorMinor(1, 33))
 }
 
 func (r *ReconcilePerconaServerMongoDB) revisionTemplate(ctx context.Context, namespace, name string) (corev1.PodTemplateSpec, error) {
@@ -156,9 +144,6 @@ func (r *ReconcilePerconaServerMongoDB) planInPlaceResize(
 	if !cr.VPAInPlaceResizeEnabled() {
 		return nil, inPlaceDisabledReason(cr), nil
 	}
-	if !r.inPlaceResizeSupported() {
-		return nil, "Kubernetes server is older than 1.33", nil
-	}
 
 	container := managedContainer(pod.Labels[naming.LabelKubernetesComponent])
 	if container == "" {
@@ -188,6 +173,15 @@ func (r *ReconcilePerconaServerMongoDB) planInPlaceResize(
 	updC := findContainer(upd.Spec.Containers, container)
 	if curC == nil || updC == nil || findContainer(pod.Spec.Containers, container) == nil {
 		return nil, "container not found", nil
+	}
+
+	served, err := r.resizeServed()
+	if err != nil {
+		return nil, "", err
+	}
+	if !served {
+		return nil, "the API server does not serve pods/resize, " +
+			"it needs Kubernetes 1.33+ with the InPlacePodVerticalScaling feature gate on", nil
 	}
 
 	plan := &inPlaceResize{container: container, target: updC.Resources}
@@ -291,6 +285,19 @@ func (r *ReconcilePerconaServerMongoDB) resizePod(ctx context.Context, pod *core
 	orig := pod.DeepCopy()
 	c.Resources = plan.target
 	return r.client.SubResource("resize").Patch(ctx, pod, client.StrategicMergeFrom(orig))
+}
+
+func (r *ReconcilePerconaServerMongoDB) resizeServed() (bool, error) {
+	resources, err := r.discovery.ServerResourcesForGroupVersion("v1")
+	if err != nil {
+		return false, errors.Wrap(err, "discover core v1 resources")
+	}
+	for _, res := range resources.APIResources {
+		if res.Name == "pods/resize" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // waitPodResized polls the pod until the kubelet has applied plan.target.

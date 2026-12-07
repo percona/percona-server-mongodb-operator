@@ -11,6 +11,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/discovery"
+	fakediscovery "k8s.io/client-go/discovery/fake"
+	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
@@ -156,4 +159,74 @@ func TestInPlaceDisabledReasonMentionsTheDeclaredCRVersion(t *testing.T) {
 	reason := inPlaceDisabledReason(cr)
 	assert.Contains(t, reason, "1.23.0", "name the version the cluster actually declares")
 	assert.Contains(t, reason, "1.24.0", "name the version it needs")
+}
+
+// Kubernetes < 1.33, and 1.33+ with InPlacePodVerticalScaling off, do not
+// serve pods/resize; OpenShift is detected the same way.
+func TestPlanInPlaceResizeChecksPodsResize(t *testing.T) {
+	t.Parallel()
+
+	cpu := func(v string) corev1.ResourceRequirements {
+		return corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(v)}}
+	}
+	revision := func(name string, res corev1.ResourceRequirements) *appsv1.ControllerRevision {
+		tmpl := corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: naming.ContainerMongod, Resources: res}}}}
+		raw, err := json.Marshal(map[string]any{"spec": map[string]any{"template": tmpl}})
+		require.NoError(t, err)
+		return &appsv1.ControllerRevision{Name: name, Namespace: "ns", Data: runtime.RawExtension{Raw: raw}}
+	}
+	cr := &api.PerconaServerMongoDB{
+		Name: "c", Namespace: "ns",
+		Spec: api.PerconaServerMongoDBSpec{
+			CRVersion:      "1.24.0",
+			UpdateStrategy: api.SmartUpdateStatefulSetStrategyType,
+			VPA:            &api.VPASpec{Enabled: true, UpdateMode: api.VPAUpdateModeAuto, InPlaceResize: true},
+		},
+	}
+	pod := &corev1.Pod{
+		Name: "c-rs0-0", Namespace: "ns", Labels: map[string]string{
+			naming.LabelKubernetesComponent: naming.ComponentMongod,
+			"controller-revision-hash":      "old",
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: naming.ContainerMongod, Resources: cpu("100m")}}},
+	}
+
+	tests := map[string]struct {
+		discovery  discovery.DiscoveryInterface
+		wantPlan   bool
+		wantReason string
+		wantErr    bool
+	}{
+		"served": {
+			discovery: fakeDiscovery(true),
+			wantPlan:  true,
+		},
+		"not served": {
+			discovery:  fakeDiscovery(false),
+			wantReason: "the API server does not serve pods/resize",
+		},
+		"discovery fails": {
+			discovery: &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{}},
+			wantErr:   true,
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := buildFakeClient()
+			r.apiReader = fake.NewClientBuilder().WithObjects(revision("old", cpu("100m")), revision("new", cpu("200m"))).Build()
+			r.discovery = tt.discovery
+
+			plan, reason, err := r.planInPlaceResize(t.Context(), cr, &api.ReplsetSpec{Name: "rs0"}, "new", pod.DeepCopy())
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, plan)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPlan, plan != nil)
+			assert.Contains(t, reason, tt.wantReason)
+		})
+	}
 }
