@@ -238,6 +238,14 @@ add_arch_to_psmdb() {
 		(select(.kind == "PerconaServerMongoDB" and .spec.sharding != null and .spec.sharding.mongos != null).spec.sharding.mongos) |= (
 			.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
 			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
+		) |
+		(select(.kind == "PerconaServerMongoDB" and .spec.search != null).spec.search) |= (
+			.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
+			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
+		) |
+		(select(.kind == "PerconaServerMongoDB").spec.replsets[]?.search | select(. != null)) |= (
+			.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
+			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
 		)
 	' "$@"
 }

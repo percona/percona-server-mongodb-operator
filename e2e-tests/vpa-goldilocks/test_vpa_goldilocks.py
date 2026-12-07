@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from functools import partial
 
 import pytest
+from lib.arch import helm_arch_set_args
 from lib.cli import helm_bin
 from lib.config import apply_cluster
 from lib.kubectl import kubectl_bin, wait_cluster_consistency, wait_for_running
@@ -111,6 +112,7 @@ def _install_goldilocks() -> None:
         "vpa.enabled=false",
         "--set",
         "dashboard.enabled=false",
+        *helm_arch_set_args(("controller.",)),
         "--wait",
         "--timeout",
         "120s",
