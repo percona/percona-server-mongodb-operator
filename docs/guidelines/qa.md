@@ -26,9 +26,17 @@ both.
   pod it snapshotted, the operator pod included: a replaced pod has a fresh
   `restartCount` and log.
 - A new reconcile branch or CR field has a test for the error path too.
+- A review proves this on its own copy: for each new branch or write in
+  `pkg/`, remove the line or invert the condition and run the package tests.
+  A change that no test catches is a finding; name the mutation in it.
 - A negative check (an object must not exist, a line must not appear) has a
   positive control: the same check finds the object or line when it is
   present.
+- A new e2e check added with its fix needs evidence that it fails without
+  the fix. The review looks for it first: the check's pattern against the
+  error text in the code, the reproduction in the ticket or bug report, CI
+  logs of an earlier commit. When none shows it, the finding is Minor. Never
+  ask the author for a cluster run only to show the failure.
 - A test takes the path a user takes. For an OLM upgrade that is the channel
   the release ships in, a Subscription as a user creates it, and the starting
   CR from the old bundle's `alm-examples`. A step no user performs, such as a

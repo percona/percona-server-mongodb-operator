@@ -1133,8 +1133,8 @@ type StorageScalingSpec struct {
 	// When enabled, the operator skips internal autoscaling and resize operations
 	EnableExternalAutoscaling bool `json:"enableExternalAutoscaling,omitempty"`
 
-	// EnableVolumeScaling allows volume expansion/resizing operations
-	// When disabled, PVC sizes will not be modified even if storage changes in the spec
+	// EnableVolumeScaling allows volume expansion operations
+	// When disabled, PVC sizes will not be scaled up even if storage changes in the spec
 	EnableVolumeScaling bool `json:"enableVolumeScaling,omitempty"`
 
 	// EnableVolumeShrink allows PVC shrink operations by deleting and recreating PVCs
@@ -1192,8 +1192,14 @@ type VaultSpec struct {
 type SyncUsersSpec struct {
 	Role        string `json:"role,omitempty"`
 	TokenSecret string `json:"tokenSecret,omitempty"`
-	MountPath   string `json:"mountPath,omitempty"`
-	KeyPath     string `json:"keyPath,omitempty"`
+	// ServiceAccountName is the service account in the cluster's namespace
+	// that the operator uses for Vault Kubernetes auth when TokenSecret is
+	// empty. The operator requests a short-lived token for it with the
+	// audience "vault", so the Vault role must be bound to this service
+	// account and have audience=vault. Required when TokenSecret is empty.
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	MountPath          string `json:"mountPath,omitempty"`
+	KeyPath            string `json:"keyPath,omitempty"`
 }
 
 func (s *SecretsSpec) GetInternalKey(cr *PerconaServerMongoDB) string {
