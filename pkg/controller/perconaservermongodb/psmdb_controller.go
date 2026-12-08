@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
@@ -108,6 +109,11 @@ func newReconciler(ctx context.Context, mgr manager.Manager) (reconcile.Reconcil
 
 	mgr.GetLogger().Info("server version", "platform", sv.String(), "version", sv.Info)
 
+	dc, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
+	if err != nil {
+		return nil, errors.Wrap(err, "create discovery client")
+	}
+
 	initImage, err := getOperatorPodImage(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get operator pod image")
@@ -134,6 +140,7 @@ func newReconciler(ctx context.Context, mgr manager.Manager) (reconcile.Reconcil
 		initImage: initImage,
 
 		clientcmd: cli,
+		discovery: dc,
 	}, nil
 }
 
@@ -220,6 +227,8 @@ type ReconcilePerconaServerMongoDB struct {
 
 	crons                 CronRegistry
 	clientcmd             ClientCmd
+	discovery             discovery.DiscoveryInterfaceWithContext
+	podsResize            podsResizeCache
 	serverVersion         *version.ServerVersion
 	reconcileIn           time.Duration
 	mongoClientProvider   MongoClientProvider
