@@ -192,10 +192,11 @@ func TestPlanInPlaceResizeChecksPodsResize(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		discovery  discovery.DiscoveryInterface
-		wantPlan   bool
-		wantReason string
-		wantErr    bool
+		discovery   discovery.DiscoveryInterface
+		noRevisions bool
+		wantPlan    bool
+		wantReason  string
+		wantErr     bool
 	}{
 		"served": {
 			discovery: fakeDiscovery(true),
@@ -204,6 +205,11 @@ func TestPlanInPlaceResizeChecksPodsResize(t *testing.T) {
 		"not served": {
 			discovery:  fakeDiscovery(false),
 			wantReason: "the API server does not serve pods/resize",
+		},
+		"not served, checked before revisions": {
+			discovery:   fakeDiscovery(false),
+			noRevisions: true,
+			wantReason:  "the API server does not serve pods/resize",
 		},
 		"discovery fails": {
 			discovery: &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{}},
@@ -215,7 +221,11 @@ func TestPlanInPlaceResizeChecksPodsResize(t *testing.T) {
 			t.Parallel()
 
 			r := buildFakeClient()
-			r.apiReader = fake.NewClientBuilder().WithObjects(revision("old", cpu("100m")), revision("new", cpu("200m"))).Build()
+			b := fake.NewClientBuilder()
+			if !tt.noRevisions {
+				b = b.WithObjects(revision("old", cpu("100m")), revision("new", cpu("200m")))
+			}
+			r.apiReader = b.Build()
 			r.discovery = tt.discovery
 
 			plan, reason, err := r.planInPlaceResize(t.Context(), cr, &api.ReplsetSpec{Name: "rs0"}, "new", pod.DeepCopy())

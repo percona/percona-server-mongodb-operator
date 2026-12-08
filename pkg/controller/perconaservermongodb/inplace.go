@@ -150,6 +150,15 @@ func (r *ReconcilePerconaServerMongoDB) planInPlaceResize(
 		return nil, "component is not managed by VPA", nil
 	}
 
+	served, err := r.resizeServed()
+	if err != nil {
+		return nil, "", err
+	}
+	if !served {
+		return nil, "the API server does not serve pods/resize, " +
+			"it needs Kubernetes 1.33+ with the InPlacePodVerticalScaling feature gate on", nil
+	}
+
 	cur, err := r.revisionTemplate(ctx, pod.Namespace, pod.Labels["controller-revision-hash"])
 	if k8sErrors.IsNotFound(err) {
 		return nil, "pod's controller revision not found", nil
@@ -173,15 +182,6 @@ func (r *ReconcilePerconaServerMongoDB) planInPlaceResize(
 	updC := findContainer(upd.Spec.Containers, container)
 	if curC == nil || updC == nil || findContainer(pod.Spec.Containers, container) == nil {
 		return nil, "container not found", nil
-	}
-
-	served, err := r.resizeServed()
-	if err != nil {
-		return nil, "", err
-	}
-	if !served {
-		return nil, "the API server does not serve pods/resize, " +
-			"it needs Kubernetes 1.33+ with the InPlacePodVerticalScaling feature gate on", nil
 	}
 
 	plan := &inPlaceResize{container: container, target: updC.Resources}
