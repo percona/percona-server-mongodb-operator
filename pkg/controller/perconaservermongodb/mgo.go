@@ -109,6 +109,15 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCluster(ctx context.Context, cr
 		return api.AppStateInit, nil, nil
 	}
 
+	// Skips the reconfig too: it would remove the members that are not started yet.
+	bootstrapping, err := r.restoreBootstrapInProgress(ctx, cr, replset)
+	if err != nil {
+		return api.AppStateError, nil, errors.Wrap(err, "check restore bootstrap")
+	}
+	if bootstrapping {
+		return api.AppStateInit, nil, nil
+	}
+
 	if replsetSize == 0 {
 		return api.AppStateReady, nil, nil
 	}
@@ -120,12 +129,8 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCluster(ctx context.Context, cr
 
 	// all pods needs to be scheduled to reconcile
 	if int(replsetSize) > len(pods.Items) {
-		for _, pod := range pods.Items {
-			for _, containerStatus := range pod.Status.ContainerStatuses {
-				if containerStatus.State.Waiting != nil && containerStatus.State.Waiting.Reason == "CrashLoopBackOff" {
-					return api.AppStateError, nil, errors.Errorf("pod %s is in CrashLoopBackOff state", pod.Name)
-				}
-			}
+		if pod := crashLoopBackOffPod(pods.Items); pod != "" {
+			return api.AppStateError, nil, errors.Errorf("pod %s is in CrashLoopBackOff state", pod)
 		}
 		log.Info("Waiting for the pods", "replset", replset.Name, "size", replsetSize, "pods", len(pods.Items))
 		return api.AppStateInit, nil, nil
