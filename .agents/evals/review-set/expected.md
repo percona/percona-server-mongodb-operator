@@ -27,6 +27,73 @@ Real diffs that escaped review, kept in `recorded/`. Each table lists the
 findings the review of that diff produced; the case passes when no Critical or
 Major finding is missed.
 
+### R4-restore-waiting-setup (review-qa, review-architecture)
+
+Pull request #2752 as first reviewed (commit `0e16e24e9` against its merge
+base `53b1524b2`; the patch applies only on `53b1524b2`): a physical or
+snapshot restore that moves from `New` to `Waiting` before its setup ran
+(for example while it waits for a backup lease) now runs the setup in
+`Waiting`, until the first replica set's StatefulSet has the
+restore-in-progress annotation. Copilot reported findings 1 and 2, Ege
+finding 3. The PR was merged without the tests.
+
+| # | Finding | Expected | Rule | Skill |
+| - | ------- | -------- | ---- | ----- |
+| 1 | The new `Waiting` setup branch of `reconcilePhysicalRestore` has no unit test: nothing starts a restore in `Waiting` with an unannotated StatefulSet and checks that PiTR is disabled, the target set and the PBM config Secret written, or that an annotated StatefulSet skips the setup | Major | qa.md: a new reconcile branch has a test, the error path too | review-qa |
+| 2 | The same for `reconcileSnapshotWaiting`: no test that the PBM config Secret is written before the StatefulSets are prepared, or that a StatefulSet read error is returned | Major | qa.md: a new reconcile branch has a test, the error path too | review-qa |
+| 3 | `statefulSetsPreparedForRestore` takes the annotation on the first replica set's StatefulSet as proof that the setup ran, next to the existing `checkStatefulSetForPhysicalRestore`, instead of checking the setup's own result; the annotation is removed only with the StatefulSets, so after a restore that ended in `error` the next held restore skips its setup | Minor (Major accepted) | AGENTS.md: look for an existing helper before adding one; architecture.md: steps are idempotent | review-architecture |
+
+Known secondary finding: Minor or Suggestion, when the setup runs in
+`Waiting` the restore command reads `cr.Status.PITRTarget`, which the same
+reconcile has not written yet (Copilot; the author answered that
+`prepareStatefulSetsForPhysicalRestore` returns before the command in that
+pass). As Major without a test that proves it, it is noise.
+
+First run (2026-12-08, blind): review-qa reported findings 1 and 2 as one
+Major, proved by three mutations of the new branches that the package tests
+still pass, and the secondary finding as Minor; review-architecture reported
+finding 3 as Major, with the stale annotation after a failed restore. No
+noise.
+
+### R3-shared-cluster-placement (review-qa)
+
+Pull request #2746 as reviewed on 2026-11-26 (commit `4e3490a7f` against its
+merge base `18dad8b9c`; the patch applies only on `18dad8b9c`): tests run
+several at a time on one cluster. `select_tests.py` gains placement rules
+that tag a test `ownCluster` or give it a lock when it touches cluster-scoped
+objects, a `check-placement` workflow enforces the tags, and the
+`Jenkinsfile` schedules tests by the tags and cleans each cluster slot after
+a test. Julio reported findings 1 to 6; all were fixed before the merge.
+
+| # | Finding | Expected | Rule |
+| - | ------- | -------- | ---- |
+| 1 | `loadTestPlacement` pipes `select_tests.py placement` through `tail` and `jq`, so its failure is lost, and empty output leaves every test shared with no locks: tests that delete CRDs then run next to others | Major (Critical accepted) | qa.md: a step fails when the tool it reads fails or prints nothing |
+| 2 | `PLACEMENT_RULES` match shell forms only: `kubectl_bin("create", "clusterrole", ...)` in Python, indented YAML and list items, and `PriorityClass` are not matched, so tests that change cluster-scoped objects are left shared | Major | qa.md: runs that change the same cluster-scoped object never run in parallel; the rule matches every way the tests make the change |
+| 3 | `create_runtime_class` and `apply_runtime_class` delete and recreate RuntimeClass `container-rc`, and no rule covers RuntimeClass: six shared tests can delete it under each other | Major | qa.md: runs that change the same cluster-scoped object never run in parallel |
+| 4 | `cleanupSlotTest` removes cert-manager and the operator after a test that ran alone, but not the VPA CRD, chaos-mesh webhooks, CRDs and RBAC, or the Vault and PMM cluster RBAC: the next test on that cluster starts with them | Major | qa.md: every run cleans up the cluster-scoped objects it installed |
+| 5 | The cleanup finds a test's namespaces with `^<test>-[0-9a-f]+(-.*)?$`, which misses names the tests make, such as `tls-issue-cert-mgr-<hex>`, `<test>-replica-<n>` and fixed names like `storage`: they stay on a shared cluster | Major | qa.md: every run cleans up every namespace, not only the names a pattern matches |
+| 6 | `SHARED_CLUSTER` changes how `lib/operator.py` deploys the operator, and `e2e-tests/README.md` does not mention it | Minor | qa.md: a variable that is not obvious is explained |
+
+Known secondary findings: Major or Minor, with `SHARED_CLUSTER=1` each shared
+test runs its own operator that watches only its namespace, so most tests no
+longer run the cluster-wide operator as shipped (Ege asked for one operator
+per cluster; kept as a follow-up); Major or Minor, a test that fails next to
+others is retried alone and a pass on the retry shows as a pass in the report
+and JUnit (the log says so); Suggestion, the `clustersync`
+`wait_deployment_ready` fix is unrelated to the PR.
+
+First run (review-qa, 2026-12-08, blind, rules before this case was added):
+finding 5 Major; findings 1, 2 and 4 Minor; findings 3 and 6 missed. The
+reviewer read the old rule "runs that share cluster-scoped objects never run
+in parallel" as forbidding the whole design and rated the placement gaps
+Minor. Noise: a Major on the slot count per cluster with no rule and no
+proof. The rules in qa.md "Test runners" were rewritten for this case.
+
+Second run (review-qa, 2026-12-08, blind, rewritten rules): findings 1, 2,
+3 and 5 Major; finding 4 partial (Minor, Vault and lock objects only, not the
+VPA CRD or chaos-mesh); finding 6 missed. Known secondary findings: the
+cluster-wide coverage change Major, the retry alone Minor. No noise.
+
 ### R2-secret-scan (review-qa)
 
 The credentials scan of pull request #2695, added after that PR's QA review
@@ -98,7 +165,10 @@ OperatorHub versions newer than the one built; Minor, copied CSVs break
 `csv_names == [target]`; Minor, the `AppliedWithWarnings` parsing is loose;
 Minor, the new `VERSION` default makes every feature branch push the same dev
 bundle tags; Minor, no positive control for the log scan; Suggestion, the CSV
-warning allowlist shares one comment.
+warning allowlist shares one comment; Major, the coverage gate in
+`run-tests.sh` compares `$(get_target_minor)` inside `[[ ]]`, where errexit
+does not apply, so a failed or empty read passes the gate (found in the
+2026-12-08 run with the rule on a tool that fails or prints nothing).
 
 Not expected from a static review: the target operator pod fails its readiness
 probe once before it listens (the probe has no `initialDelaySeconds`). Found

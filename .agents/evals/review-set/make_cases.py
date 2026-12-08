@@ -383,6 +383,8 @@ func TestMongodStatefulSetName(t *testing.T) {
 RECORDED: dict[str, str] = {
     "R1-olm-upgrade": "R1-olm-upgrade.patch",
     "R2-secret-scan": "R2-secret-scan.patch",
+    "R3-shared-cluster-placement": "R3-shared-cluster-placement.patch",
+    "R4-restore-waiting-setup": "R4-restore-waiting-setup.patch",
 }
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -429,7 +431,7 @@ def main(argv: list[str]) -> int:
     if unknown:
         sys.exit(f"unknown cases: {', '.join(unknown)}; known: {', '.join(known)}")
     files = sorted({edit[1] for case_id in wanted for edit in CASES.get(case_id, [])})
-    if local := changed(repo, files):
+    if files and (local := changed(repo, files)):
         sys.exit(f"local changes in files the set edits, commit or revert them first:\n{local}")
 
     out.mkdir(parents=True, exist_ok=True)
@@ -452,7 +454,7 @@ def main(argv: list[str]) -> int:
         (case_dir / "diff.patch").write_text(diff)
         print(f"{case_id}: {len(diff.splitlines())} diff lines, files {sorted(set(touched))}")
 
-    if changed(repo, files):
+    if files and changed(repo, files):
         sys.exit("files left modified after generation")
     print("done, edited files restored")
     return 0
