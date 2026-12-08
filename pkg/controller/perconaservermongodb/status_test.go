@@ -15,7 +15,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/discovery"
+	fakediscovery "k8s.io/client-go/discovery/fake"
 	"k8s.io/client-go/kubernetes/scheme"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake" // nolint
@@ -72,7 +75,20 @@ func buildFakeClient(objs ...client.Object) *ReconcilePerconaServerMongoDB {
 		newCertManagerCtrlFunc: faketls.NewCertManagerController,
 		pvcUsageBackoff:        testPVCUsageBackoff,
 		podRestartPoll:         testPodRestartPoll,
+		discovery:              fakeDiscovery(true),
 	}
+}
+
+// fakeDiscovery serves core v1 pods, with the pods/resize subresource if resize is true.
+func fakeDiscovery(resize bool) discovery.DiscoveryInterfaceWithContext {
+	resources := []metav1.APIResource{{Name: "pods"}, {Name: "pods/status"}}
+	if resize {
+		resources = append(resources, metav1.APIResource{Name: "pods/resize"})
+	}
+	return &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{Resources: []*metav1.APIResourceList{{
+		GroupVersion: "v1",
+		APIResources: resources,
+	}}}}
 }
 
 func mockReadyReplsetSts(name, namespace, crName, rsName, component string, replicas int32) *appsv1.StatefulSet {

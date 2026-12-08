@@ -34110,6 +34110,8 @@ spec:
                         type: string
                       role:
                         type: string
+                      serviceAccountName:
+                        type: string
                       tokenSecret:
                         type: string
                     type: object
