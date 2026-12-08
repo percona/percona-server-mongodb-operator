@@ -1192,10 +1192,19 @@ compare_kubectl() {
 			del(.metadata.resourceVersion) |
 			del(.spec.template.spec.containers[].env[] | select(.name == "NAMESPACE")) |
 			del(.metadata.selfLink) |
+			del(.metadata.annotations."cloud.google.com/l4-rbs") |
 			del(.metadata.annotations."cloud.google.com/neg") |
+			del(.metadata.annotations."cloud.google.com/neg-status") |
 			del(.metadata.annotations."field.cattle.io/publicEndpoints") |
 			del(.metadata.annotations."metallb.io/ip-allocated-from-pool") |
+			del(.metadata.annotations."networking.gke.io/rbs-defaulted") |
 			del(.metadata.annotations."networking.gke.io/target-pool") |
+			del(.metadata.annotations."service.kubernetes.io/backend-service") |
+			del(.metadata.annotations."service.kubernetes.io/firewall-rule") |
+			del(.metadata.annotations."service.kubernetes.io/firewall-rule-deny") |
+			del(.metadata.annotations."service.kubernetes.io/firewall-rule-for-hc") |
+			del(.metadata.annotations."service.kubernetes.io/healthcheck") |
+			del(.metadata.annotations."service.kubernetes.io/tcp-forwarding-rule") |
 			del(.metadata.annotations."kubectl.kubernetes.io/last-applied-configuration") |
 			del(.. | select(has("image")).image) |
 			del(.. | select(has("clusterIP")).clusterIP) |
