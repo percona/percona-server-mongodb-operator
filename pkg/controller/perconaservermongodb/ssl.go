@@ -14,12 +14,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util"
 )
@@ -251,12 +251,48 @@ func (r *ReconcilePerconaServerMongoDB) updateMongosFirstIfTLSOutdated(ctx conte
 	return nil
 }
 
+// mongosCertCoversHosts reports whether every mongos pod runs a certificate valid for the hostnames
+// the operator dials. The cached secret is enough: pods are stamped with hashes of the same cache,
+// so a stale secret either differs from their hash or lacks the hostnames the spec just added.
+func (r *ReconcilePerconaServerMongoDB) mongosCertCoversHosts(ctx context.Context, cr *api.PerconaServerMongoDB) (bool, error) {
+	if !cr.Spec.Sharding.Enabled || !cr.TLSEnabled() || cr.InvalidCertificatesAllowed() {
+		return true, nil
+	}
+
+	pods, err := r.getMongosPods(ctx, cr)
+	if err != nil {
+		return false, errors.Wrap(err, "get mongos pods")
+	}
+	if len(pods.Items) == 0 {
+		return true, nil
+	}
+
+	secret, err := r.getSecret(ctx, cr, api.SSLSecretName(cr))
+	if err != nil {
+		return false, errors.Wrapf(err, "get secret/%s", api.SSLSecretName(cr))
+	}
+
+	hash := secretHash(secret)
+	for _, pod := range pods.Items {
+		if pod.Annotations[naming.AnnotationSSLHash] != hash {
+			return false, nil
+		}
+	}
+
+	hosts, err := psmdb.GetMongosAddrs(ctx, r.client, cr, true, cr.Spec.Sharding.Mongos.Expose.ServicePerPod)
+	if err != nil {
+		return false, errors.Wrap(err, "get mongos addrs")
+	}
+
+	return tls.CertCoversHosts(secret.Data["tls.crt"], hosts)
+}
+
 func mongosNeedsLatestTLS(cr *api.PerconaServerMongoDB) bool {
 	return cr.Spec.Sharding.Enabled &&
 		cr.Spec.Sharding.Mongos.Size > 0 &&
 		cr.TLSEnabled() &&
 		cr.Spec.UpdateStrategy == api.SmartUpdateStatefulSetStrategyType &&
-		!ptr.Deref(cr.Spec.TLS.AllowInvalidCertificates, api.DefaultAllowInvalidCertificates)
+		!cr.InvalidCertificatesAllowed()
 }
 
 func (r *ReconcilePerconaServerMongoDB) createSSLByCertManager(ctx context.Context, cr *api.PerconaServerMongoDB) error {

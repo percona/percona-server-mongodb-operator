@@ -242,20 +242,6 @@ add_arch_to_psmdb() {
 	' "$@"
 }
 
-add_arch_to_clustersync() {
-	if ! arch_scheduling_enabled; then
-		cat "$@"
-		return
-	fi
-
-	ARCH="${ARCH}" yq eval '
-		(select(.kind == "PerconaServerMongoDBClusterSync")) |= (
-			.spec.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
-			.spec.tolerations = ((.spec.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
-		)
-	' "$@"
-}
-
 arch_run_overrides() {
 	printf '{"spec":{"nodeSelector":{"kubernetes.io/arch":"%s"},"tolerations":[{"key":"kubernetes.io/arch","operator":"Equal","value":"%s","effect":"NoSchedule"}]}}' "${ARCH}" "${ARCH}"
 }
@@ -361,6 +347,15 @@ create_namespace() {
 		desc "create namespace $namespace"
 		kubectl_bin create namespace "$namespace"
 		set_kube_ctx ${namespace}
+	fi
+	label_test_namespace "$namespace"
+}
+
+# E2E_NAMESPACE_OWNER is set by the CI runner when tests share a cluster. The label lets the
+# runner delete every namespace the test created, whatever its name.
+label_test_namespace() {
+	if [[ -n ${E2E_NAMESPACE_OWNER} ]]; then
+		kubectl_bin label namespace "$1" "e2e.percona.com/owner=${E2E_NAMESPACE_OWNER}" --overwrite >/dev/null
 	fi
 }
 
@@ -711,12 +706,32 @@ wait_restore() {
 	fi
 }
 
+# SHARED_CLUSTER=1 means other tests run on the same cluster at the same time. A cluster-wide
+# operator then gets a ClusterRole and ClusterRoleBinding named after OPERATOR_NS and watches
+# only the test namespace, so each test has its own operator.
+shared_cluster_rbac() {
+	if [[ ${SHARED_CLUSTER} != 1 || -z ${OPERATOR_NS} ]]; then
+		cat
+		return
+	fi
+	yq eval '
+		(select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding") | .metadata.name) |= . + "-'"${OPERATOR_NS}"'" |
+		(select(.kind == "ClusterRoleBinding") | .roleRef.name) |= . + "-'"${OPERATOR_NS}"'"' -
+}
+
+operator_watch_namespace() {
+	if [[ ${SHARED_CLUSTER} == 1 ]]; then
+		echo "${namespace}"
+	fi
+}
+
 apply_rbac() {
 	local operator_namespace=${OPERATOR_NS:-'psmdb-operator'}
 	local rbac=${1:-'rbac'}
 
 	cat ${src_dir}/deploy/${rbac}.yaml \
 		| sed -e "s^namespace: .*^namespace: $operator_namespace^" \
+		| shared_cluster_rbac \
 		| kubectl_bin apply ${OPERATOR_NS:+-n $OPERATOR_NS} -f -
 }
 
@@ -736,7 +751,8 @@ deploy_operator() {
 		yq eval '
 			(.spec.template.spec.containers[].image = "'${IMAGE}'") |
 			((.. | select(.[] == "DISABLE_TELEMETRY")) |= .value="true") |
-			((.. | select(.[] == "LOG_LEVEL")) |= .value="DEBUG")' ${src_dir}/deploy/cw-operator.yaml \
+			((.. | select(.[] == "LOG_LEVEL")) |= .value="DEBUG") |
+			((.. | select(.[] == "WATCH_NAMESPACE")) |= .value="'"$(operator_watch_namespace)"'")' ${src_dir}/deploy/cw-operator.yaml \
 			| add_arch_to_podspecs - \
 			| kubectl_bin apply ${OPERATOR_NS:+-n $OPERATOR_NS} -f -
 	else
@@ -2104,10 +2120,7 @@ apply_cluster() {
 			| kubectl_bin apply -f -
 	else
 		cat_config "$1" \
-			| yq eval '
-				del(.spec.backup.tasks.[1]) |
-				del(.spec.backup.tasks.[1]) |
-				del(.spec.backup.tasks.[1])' - \
+			| yq eval 'del(.spec.backup.tasks[] | select(key > 0))' - \
 			| kubectl_bin apply -f -
 	fi
 }
@@ -3536,8 +3549,12 @@ get_volume_snapshot_class() {
 	kubectl_bin get volumesnapshotclass -o jsonpath='{.items[0].metadata.name}' 2>/dev/null
 }
 
+# create_runtime_class creates the cluster-wide RuntimeClass container-rc. Tests that share a
+# cluster may use it at the same time, so an existing one is kept.
 create_runtime_class() {
-	kubectl_bin delete runtimeclass container-rc --ignore-not-found
+	if kubectl get runtimeclass container-rc >/dev/null 2>&1; then
+		return 0
+	fi
 
 	local handler="runc"
 	desc "Create RuntimeClass with handler $handler"
