@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -287,17 +288,35 @@ func (r *ReconcilePerconaServerMongoDB) resizePod(ctx context.Context, pod *core
 	return r.client.SubResource("resize").Patch(ctx, pod, client.StrategicMergeFrom(orig))
 }
 
+// podsResizeCache remembers whether the API server serves pods/resize. Only a
+// successful lookup is kept, so a failed one is retried on the next call. An
+// operator restart picks up a change after a cluster upgrade.
+type podsResizeCache struct {
+	mu     sync.Mutex
+	served *bool
+}
+
 func (r *ReconcilePerconaServerMongoDB) resizeServed() (bool, error) {
+	r.podsResize.mu.Lock()
+	defer r.podsResize.mu.Unlock()
+
+	if r.podsResize.served != nil {
+		return *r.podsResize.served, nil
+	}
+
 	resources, err := r.discovery.ServerResourcesForGroupVersion("v1")
 	if err != nil {
 		return false, errors.Wrap(err, "discover core v1 resources")
 	}
+	served := false
 	for _, res := range resources.APIResources {
 		if res.Name == "pods/resize" {
-			return true, nil
+			served = true
+			break
 		}
 	}
-	return false, nil
+	r.podsResize.served = &served
+	return served, nil
 }
 
 // waitPodResized polls the pod until the kubelet has applied plan.target.

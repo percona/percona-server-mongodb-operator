@@ -240,3 +240,22 @@ func TestPlanInPlaceResizeChecksPodsResize(t *testing.T) {
 		})
 	}
 }
+
+func TestResizeServedCachesOnlySuccess(t *testing.T) {
+	t.Parallel()
+
+	d := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{}}
+	r := buildFakeClient()
+	r.discovery = d
+
+	_, err := r.resizeServed()
+	require.Error(t, err)
+
+	d.Resources = fakeDiscovery(true).(*fakediscovery.FakeDiscovery).Resources
+	for range 2 {
+		served, err := r.resizeServed()
+		require.NoError(t, err)
+		assert.True(t, served)
+	}
+	assert.Len(t, d.Actions(), 2, "the error is retried, the success is cached")
+}
