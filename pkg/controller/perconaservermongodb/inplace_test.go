@@ -192,7 +192,7 @@ func TestPlanInPlaceResizeChecksPodsResize(t *testing.T) {
 	}
 
 	tests := map[string]struct {
-		discovery   discovery.DiscoveryInterface
+		discovery   discovery.DiscoveryInterfaceWithContext
 		noRevisions bool
 		wantPlan    bool
 		wantReason  string
@@ -248,12 +248,12 @@ func TestResizeServedCachesOnlySuccess(t *testing.T) {
 	r := buildFakeClient()
 	r.discovery = d
 
-	_, err := r.resizeServed()
+	_, err := r.resizeServed(t.Context())
 	require.Error(t, err)
 
 	d.Resources = fakeDiscovery(true).(*fakediscovery.FakeDiscovery).Resources
 	for range 2 {
-		served, err := r.resizeServed()
+		served, err := r.resizeServed(t.Context())
 		require.NoError(t, err)
 		assert.True(t, served)
 	}

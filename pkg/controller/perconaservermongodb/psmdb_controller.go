@@ -227,7 +227,7 @@ type ReconcilePerconaServerMongoDB struct {
 
 	crons                 CronRegistry
 	clientcmd             ClientCmd
-	discovery             discovery.DiscoveryInterface
+	discovery             discovery.DiscoveryInterfaceWithContext
 	podsResize            podsResizeCache
 	serverVersion         *version.ServerVersion
 	reconcileIn           time.Duration

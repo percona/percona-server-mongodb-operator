@@ -80,7 +80,7 @@ func buildFakeClient(objs ...client.Object) *ReconcilePerconaServerMongoDB {
 }
 
 // fakeDiscovery serves core v1 pods, with the pods/resize subresource if resize is true.
-func fakeDiscovery(resize bool) discovery.DiscoveryInterface {
+func fakeDiscovery(resize bool) discovery.DiscoveryInterfaceWithContext {
 	resources := []metav1.APIResource{{Name: "pods"}, {Name: "pods/status"}}
 	if resize {
 		resources = append(resources, metav1.APIResource{Name: "pods/resize"})

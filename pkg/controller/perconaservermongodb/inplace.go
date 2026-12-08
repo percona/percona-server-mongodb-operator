@@ -151,7 +151,7 @@ func (r *ReconcilePerconaServerMongoDB) planInPlaceResize(
 		return nil, "component is not managed by VPA", nil
 	}
 
-	served, err := r.resizeServed()
+	served, err := r.resizeServed(ctx)
 	if err != nil {
 		return nil, "", err
 	}
@@ -296,7 +296,7 @@ type podsResizeCache struct {
 	served *bool
 }
 
-func (r *ReconcilePerconaServerMongoDB) resizeServed() (bool, error) {
+func (r *ReconcilePerconaServerMongoDB) resizeServed(ctx context.Context) (bool, error) {
 	r.podsResize.mu.Lock()
 	defer r.podsResize.mu.Unlock()
 
@@ -304,7 +304,7 @@ func (r *ReconcilePerconaServerMongoDB) resizeServed() (bool, error) {
 		return *r.podsResize.served, nil
 	}
 
-	resources, err := r.discovery.ServerResourcesForGroupVersion("v1")
+	resources, err := r.discovery.ServerResourcesForGroupVersionWithContext(ctx, "v1")
 	if err != nil {
 		return false, errors.Wrap(err, "discover core v1 resources")
 	}
