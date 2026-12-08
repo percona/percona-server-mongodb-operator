@@ -87,6 +87,8 @@ func reconciler() *ReconcilePerconaServerMongoDB {
 	if err != nil {
 		Expect(err).ToNot(HaveOccurred())
 	}
+	dc, err := discovery.NewDiscoveryClientForConfig(cfg)
+	Expect(err).ToNot(HaveOccurred())
 
 	return (&ReconcilePerconaServerMongoDB{
 		client:                 k8sClient,
@@ -95,7 +97,7 @@ func reconciler() *ReconcilePerconaServerMongoDB {
 		crons:                  NewCronRegistry(),
 		lockers:                newLockStore(),
 		clientcmd:              cli,
-		discovery:              discovery.NewDiscoveryClientForConfigOrDie(cfg),
+		discovery:              dc,
 		restConfig:             cfg,
 		newPBM:                 backup.NewPBM,
 		newCertManagerCtrlFunc: tls.NewCertManagerController,

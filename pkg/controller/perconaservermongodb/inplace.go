@@ -155,8 +155,8 @@ func (r *ReconcilePerconaServerMongoDB) planInPlaceResize(
 		return nil, "", err
 	}
 	if !served {
-		return nil, "the API server does not serve pods/resize, " +
-			"it needs Kubernetes 1.33+ with the InPlacePodVerticalScaling feature gate on", nil
+		return nil, "the API server does not serve pods/resize; in-place resize usually needs " +
+			"Kubernetes 1.33+, or 1.32 with the InPlacePodVerticalScaling feature gate on", nil
 	}
 
 	cur, err := r.revisionTemplate(ctx, pod.Namespace, pod.Labels["controller-revision-hash"])
