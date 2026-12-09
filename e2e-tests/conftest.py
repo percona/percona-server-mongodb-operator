@@ -274,7 +274,7 @@ def init_env() -> list[str]:
         "IMAGE_LOGCOLLECTOR": "perconalab/fluentbit:main-logcollector",
         "IMAGE_CLUSTERSYNC": "percona/percona-clustersync-mongodb:1.0.0",
         "IMAGE_AWS_CLI": "docker.io/amazon/aws-cli:2.34.60",
-        "CERT_MANAGER_VER": "1.21.0",
+        "CERT_MANAGER_VER": "1.21.3",
         "CHAOS_MESH_VER": "2.7.1",
         "SEAWEEDFS_VER": "4.47.0",
         "PMM_SERVER_VER": "9.9.9",
