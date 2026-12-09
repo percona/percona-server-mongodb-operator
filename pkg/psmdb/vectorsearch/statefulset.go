@@ -202,6 +202,13 @@ func mongotContainer(cr *api.PerconaServerMongoDB, search *api.SearchSpec) corev
 		})
 	}
 
+	// mongot-entrypoint.sh writes /tmp/tls.pem and the password file to /tmp,
+	// so mongot needs a writable /tmp when the root filesystem is read-only.
+	// podVolumes adds the matching emptyDir volume.
+	if tmpVolumeRequired(cr, search) {
+		mounts = append(mounts, config.TmpVolumeMount())
+	}
+
 	mongotCmd := []string{
 		"mongot", "--config=" + configMountPath + "/" + configFileName,
 	}
@@ -303,6 +310,10 @@ func podVolumes(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, search *api.S
 		})
 	}
 
+	if tmpVolumeRequired(cr, search) {
+		volumes = config.AddTmpVolume(volumes)
+	}
+
 	switch {
 	case search.Storage != nil && search.Storage.PersistentVolumeClaim.PersistentVolumeClaimSpec != nil:
 		return volumes
@@ -320,6 +331,12 @@ func podVolumes(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, search *api.S
 	}
 
 	return volumes
+}
+
+// tmpVolumeRequired reports whether mongot runs with a read-only root
+// filesystem and so needs the writable /tmp emptyDir.
+func tmpVolumeRequired(cr *api.PerconaServerMongoDB, search *api.SearchSpec) bool {
+	return cr.CompareVersion("1.24.0") >= 0 && config.ReadOnlyRootFilesystem(search.ContainerSecurityContext)
 }
 
 func persistentVolumeClaim(name, namespace string, spec *api.VolumeSpec) corev1.PersistentVolumeClaim {

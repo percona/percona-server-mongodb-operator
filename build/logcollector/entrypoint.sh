@@ -32,19 +32,50 @@ is_logrotate_config_invalid() {
 	return $?
 }
 
+# logrotate refuses to start when the current UID has no passwd entry. Add one
+# only when it is missing: the runtime may have added it already (CRI-O does on
+# OpenShift).
+ensure_uid_in_passwd() {
+	if id -un >/dev/null 2>&1; then
+		return 0
+	fi
+
+	if [[ -w /etc/passwd ]]; then
+		sed -e "s^x:1001:^x:$EUID:^" /etc/passwd >/tmp/passwd
+		cat /tmp/passwd >/etc/passwd
+		rm -f /tmp/passwd
+		return 0
+	fi
+
+	# With readOnlyRootFilesystem /etc/passwd can't be written. nss_wrapper
+	# serves passwd and group from files in the writable /tmp instead, for this
+	# process and every child, logrotate included.
+	local nss_wrapper
+	for nss_wrapper in /usr/lib64/libnss_wrapper.so /usr/lib/libnss_wrapper.so; do
+		[[ -e $nss_wrapper ]] || continue
+
+		NSS_WRAPPER_PASSWD=$(mktemp /tmp/passwd.XXXXXX)
+		NSS_WRAPPER_GROUP=$(mktemp /tmp/group.XXXXXX)
+		cat /etc/passwd >"$NSS_WRAPPER_PASSWD"
+		echo "logcollector:x:$EUID:$(id -g):logcollector:/tmp:/sbin/nologin" >>"$NSS_WRAPPER_PASSWD"
+		cat /etc/group >"$NSS_WRAPPER_GROUP"
+		export NSS_WRAPPER_PASSWD NSS_WRAPPER_GROUP
+		export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$nss_wrapper"
+		return 0
+	done
+
+	echo "ERROR: UID $EUID has no entry in /etc/passwd, /etc/passwd is read-only and the image has no nss_wrapper, logrotate can't run." >&2
+	echo "ERROR: Run the container as UID 1001 or let the container runtime add the UID to /etc/passwd." >&2
+	exit 1
+}
+
 run_logrotate() {
 	local logrotate_status_file="/data/db/logs/logrotate.status"
 	local logrotate_conf_file="/opt/percona/logcollector/logrotate/logrotate.conf"
 	local logrotate_additional_conf_files=()
 	local conf_d_dir="/opt/percona/logcollector/logrotate/conf.d"
 
-	# Ensure logrotate can run with current UID
-	if [[ $EUID != 1001 ]]; then
-		# logrotate requires UID in /etc/passwd
-		sed -e "s^x:1001:^x:$EUID:^" /etc/passwd >/tmp/passwd
-		cat /tmp/passwd >/etc/passwd
-		rm -rf /tmp/passwd
-	fi
+	ensure_uid_in_passwd
 
 	# Check if mongodb.conf exists and validate it
 	if [ -f "$conf_d_dir/mongodb.conf" ]; then

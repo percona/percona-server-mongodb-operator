@@ -12,6 +12,7 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
@@ -905,4 +906,45 @@ func TestStatefulSet_RevisionHistoryLimit(t *testing.T) {
 		assert.Nil(t, sts.Spec.RevisionHistoryLimit,
 			"revisionHistoryLimit must follow the cluster spec, defaulting to nil when unset")
 	})
+}
+
+func TestStatefulSet_ReadOnlyRootFilesystemTmp(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		crVersion string
+		readOnly  bool
+		wantTmp   bool
+	}{
+		"writable root filesystem":        {crVersion: version.Version(), readOnly: false, wantTmp: false},
+		"read-only root filesystem":       {crVersion: version.Version(), readOnly: true, wantTmp: true},
+		"read-only ignored before 1.24.0": {crVersion: "1.23.1", readOnly: true, wantTmp: false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr := searchCR(&api.SearchSpec{
+				Enabled:                  true,
+				Size:                     1,
+				ContainerSecurityContext: &corev1.SecurityContext{ReadOnlyRootFilesystem: &tt.readOnly},
+			})
+			cr.Spec.CRVersion = tt.crVersion
+
+			sts := StatefulSet(cr, newTestRS(), "percona/init:latest", "", nil)
+
+			vol := volumeByName(sts.Spec.Template.Spec.Volumes, config.TmpVolumeName)
+			mount := mountByName(sts.Spec.Template.Spec.Containers[0].VolumeMounts, config.TmpVolumeName)
+			if !tt.wantTmp {
+				assert.Nil(t, vol)
+				assert.Nil(t, mount)
+				return
+			}
+			require.NotNil(t, vol)
+			assert.NotNil(t, vol.EmptyDir)
+			require.NotNil(t, mount)
+			assert.Equal(t, config.TmpMountPath, mount.MountPath)
+		})
+	}
 }
