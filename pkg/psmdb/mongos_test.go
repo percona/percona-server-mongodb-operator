@@ -153,6 +153,7 @@ func TestMongosContainer(t *testing.T) {
 
 	cr, err := readDefaultCR("test-cr", "test-ns")
 	assert.NoError(t, err)
+	cr.Spec.Image = "test-image"
 
 	err = cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes)
 	assert.NoError(t, err)
@@ -188,7 +189,7 @@ func TestMongosContainer(t *testing.T) {
 
 	// Basic container fields
 	assert.Equal(t, "mongos", container.Name)
-	assert.Equal(t, "percona/percona-server-mongodb:8.3.17-5", container.Image)
+	assert.Equal(t, "test-image", container.Image)
 	assert.Equal(t, corev1.PullAlways, container.ImagePullPolicy)
 	assert.Equal(t, "/data/db", container.WorkingDir)
 
