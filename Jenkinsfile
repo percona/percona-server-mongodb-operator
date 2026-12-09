@@ -1954,7 +1954,6 @@ pipeline {
                         echo ${DOCKER_TAG} > "${docker_tag_file}"
                             sg docker -c "
                                 echo '\$PASS' | docker login -u '\$USER' --password-stdin
-                                export RELEASE=0
                                 export IMAGE=\$DOCKER_TAG
                                 DOCKER_DEFAULT_PLATFORM=linux/amd64,linux/arm64 ./e2e-tests/build
                                 docker logout
