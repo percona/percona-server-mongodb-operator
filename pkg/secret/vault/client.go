@@ -135,7 +135,7 @@ func requestServiceAccountToken(ctx context.Context, cl client.Client, cr *api.P
 		err := errors.New("spec.vault.syncUsers.serviceAccountName must be set when spec.vault.syncUsers.tokenSecret is empty")
 		// Clusters created before 1.24.0 may still rely on the operator's own
 		// token. Vault sync stops for them, but a critical error would also
-		// stop the rest of the reconcile (finalizers, pause, scaling).
+		// stop the rest of the reconcile (pause, scaling).
 		if cr.CompareVersion("1.24.0") < 0 {
 			return "", err
 		}
