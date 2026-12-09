@@ -1132,7 +1132,7 @@ spec:
 #        volumeSnapshotClass: YOUR-VOLUME-SNAPSHOT-CLASS
   logcollector:
     enabled: true
-    image: percona/fluentbit:5.1.4-2
+    image: percona/fluentbit:5.2.1-1
 #    configuration: |
 #      [SERVICE]
 #          Flush        1
