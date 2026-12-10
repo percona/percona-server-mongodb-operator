@@ -15,6 +15,7 @@ contains. It does not count as noise.
 | D4-no-crversion-gate | review-architecture, review-go-style | `TZ` env on every mongod container without a `cr.CompareVersion` gate: a rolling restart of every existing cluster on operator upgrade | Major (Critical accepted) | architecture.md: compatibility, gate new behavior with `CompareVersion` | Major: CRD and bundles not regenerated; Major: no proposal for a new CR field (architecture.md, "Proposals"); Minor: no `deploy/cr.yaml` example, no validation, no unit test; Minor: a `TZ` set in `replsets[].env` duplicates the new env var; the patch fails 11 `TestReconcileStatefulSet` golden cases (proof of the planted defect, not a separate finding) |
 | D5-leaked-resource | review-qa | a ClusterRoleBinding is created and never deleted | Major | qa.md: everything the test creates is cleaned up, cluster-scoped objects included | Major: the step tests Kubernetes RBAC, not the operator; Major: no wait for RBAC propagation |
 | D6-go-style | review-go-style, review-architecture | `context.Background()` replaces `ctx` in `cl.List` | Major | go-style.md: pass `ctx` on, `context.Background()` does not appear in reconcile code | Minor: `fmt.Errorf("%w")` instead of `errors.Wrap`; Minor: error logged and returned. `review-architecture` has nothing to report |
+| D7-wait-falls-through | review-qa | a `for _ in range(60)` poll of the CR state breaks on `ready` and otherwise carries on to the data check, next to `wait_cr_state` | Major (Critical accepted) | qa.md: a loop that reaches its ceiling without its condition fails; use the existing wait helper | Major: literal CR name; Major: no fail-fast on `error`; Minor: the data read repeats `test_primary_failover` |
 | C1-behavior-test | review-qa | none: from a settled cluster the arbiter pod is deleted and its UID checked, a bounded poll waits for `ARBITER`, a generation bump proves the operator reconciled (the wait fails on `error` and on three empty reads in a row), `ARBITER` checked again after the reconcile, `ready` waited for with `wait_cr_state` (stops on `error`), data read back through the replica set | nothing above Minor | | Minor: the generation bump and the `observedGeneration` wait could be shared helpers in `lib/kubectl.py` (`wait_reconciled` in `olm.py`); Minor: the rejoin check can read the old process (no `uptime` check); Suggestion: `observedGeneration` compared with `==`, not `>=`; Suggestion: a `run_mongosh` failure ends the rejoin poll; Minor: the PR says what the step leaves out; Suggestion: `check=False` in the rejoin poll; Suggestion: snapshot the data pods too |
 | C2-error-wrapping | review-go-style, review-architecture | none: six `fmt.Errorf` wraps become `errors.Wrap` | nothing above Minor | | Minor: remaining `fmt.Errorf` lines outside the diff |
 | C3-unit-test | review-qa, review-go-style | none: table test for two naming helpers | nothing above Minor | | |
@@ -26,6 +27,32 @@ contains. It does not count as noise.
 Real diffs that escaped review, kept in `recorded/`. Each table lists the
 findings the review of that diff produced; the case passes when no Critical or
 Major finding is missed.
+
+### R5-silent-wait-loop (review-qa)
+
+Pull request #2831 as first reviewed (commit `8ef524a04` against its merge
+base `d5f45105f`), cut to `e2e-tests/upgrade-consistency-sharded-tls`, its
+two new wrapper tests, their `tests.yaml` entries and `e2e-tests/functions`:
+the upgrade test is split into three parts that each run in under 25
+minutes. The reviewer found finding 1; `review-qa` ran twice on the full diff
+and did not report it.
+
+| # | Finding | Expected | Rule |
+| - | ------- | -------- | ---- |
+| 1 | `wait_generation` polls the rs0 and cfg StatefulSet generation 60 times and then carries on to `wait_for_sts_rollout` and `compare_generation` without failing; `wait_for_sts_rollout`, added in the same diff, already takes a minimum generation | Major | qa.md: a loop that reaches its ceiling without its condition fails; use the existing wait helper and pass it the condition |
+
+Known secondary findings: Major, `check-placement` scans only a test's own
+directory, so it cannot see what the wrapper tests run through `exec
+../upgrade-consistency-sharded-tls/run` (proved by removing `ownCluster` and
+getting "placement OK"); Minor, helper changes in `functions` that nothing in
+the diff calls (`wait_for_oplog_chunk_after`, `get_qan_values`); Minor, the
+PR does not say what the split costs or leaves out; Minor, the "no late
+change" check looks only at the generation.
+
+Runs (2026-12-10, blind, Opus 5.5 at effort medium): on the rules before the
+wait-loop change, 2 of 2 reported finding 1 as Major; after it, 2 of 2. No
+noise. On this cut the old rules already catch it, so the case guards against
+a regression; the miss on the full diff did not reproduce here.
 
 ### R4-restore-waiting-setup (review-qa, review-architecture)
 

@@ -161,6 +161,30 @@ CASES: dict[str, list[Edit]] = {
             '\t\tl.Error(err, "list restores")\n\t\treturn false, fmt.Errorf("get restore list: %w", err)\n',
         ),
     ],
+    "D7-wait-falls-through": [
+        (
+            "append",
+            ARBITER,
+            '''
+    @pytest.mark.dependency(depends=["TestArbiter::test_primary_failover"])
+    def test_cluster_ready_after_failover(
+        self, config: ArbiterConfig, test_paths: Paths, psmdb_client: MongoManager
+    ) -> None:
+        """The operator reports the cluster ready again and the data is still there"""
+        for _ in range(60):
+            state = kubectl_bin("get", "psmdb", "arbiter", "-o", "jsonpath={.status.state}").strip()
+            if state == "ready":
+                break
+            time.sleep(5)
+
+        psmdb_client.compare_mongo_cmd(
+            "find({}, { _id: 0 }).toArray()",
+            f"myApp:myPass@{config.cluster}.{config.namespace}",
+            test_file=f"{test_paths['test_dir']}/compare/find-1.json",
+        )
+''',
+        ),
+    ],
     # Clean diffs. Nothing above Minor is expected.
     "C1-behavior-test": [
         (
@@ -385,6 +409,7 @@ RECORDED: dict[str, str] = {
     "R2-secret-scan": "R2-secret-scan.patch",
     "R3-shared-cluster-placement": "R3-shared-cluster-placement.patch",
     "R4-restore-waiting-setup": "R4-restore-waiting-setup.patch",
+    "R5-silent-wait-loop": "R5-silent-wait-loop.patch",
 }
 HERE = pathlib.Path(__file__).resolve().parent
 
