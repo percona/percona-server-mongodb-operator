@@ -67,13 +67,17 @@ verify_custom_cluster_name() {
 }
 
 check_custom_pmm_probes() {
+	local generation
 	desc 'verify custom PMM liveness/readiness probes set via CR are applied'
 
+	generation=$(kubectl_bin get statefulset "${cluster}-rs0" -o jsonpath='{.metadata.generation}')
 	kubectl_bin patch psmdb ${cluster} --type=json -p='[
 	  {"op":"add","path":"/spec/pmm/livenessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":30,"periodSeconds":15}},
 	  {"op":"add","path":"/spec/pmm/readinessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":5,"periodSeconds":10}}
 	]'
 
+	# The old pods still run, so wait_for_running alone returns before the operator applies the patch.
+	wait_for_sts_rollout "${cluster}-rs0" "" 600 "$((generation + 1))"
 	wait_for_running $cluster-rs0 3
 
 	local liveness readiness
@@ -90,22 +94,29 @@ check_custom_pmm_probes() {
 	fi
 
 	desc 'revert custom PMM probes to defaults'
+	generation=$(kubectl_bin get statefulset "${cluster}-rs0" -o jsonpath='{.metadata.generation}')
 	kubectl_bin patch psmdb ${cluster} --type=json -p='[
 	  {"op":"remove","path":"/spec/pmm/livenessProbe"},
 	  {"op":"remove","path":"/spec/pmm/readinessProbe"}
 	]'
+	# The old pods still run, so wait_for_running alone returns before the operator applies the patch.
+	wait_for_sts_rollout "${cluster}-rs0" "" 600 "$((generation + 1))"
 	wait_for_running $cluster-rs0 3
 }
 
 check_custom_logcollector_probes() {
+	local generation
 	desc 'verify custom logcollector probes (logs + logrotate) set via CR are applied'
 
+	generation=$(kubectl_bin get statefulset "${cluster}-rs0" -o jsonpath='{.metadata.generation}')
 	kubectl_bin patch psmdb ${cluster} --type=json -p='[
 	  {"op":"add","path":"/spec/logcollector/livenessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":30,"periodSeconds":15}},
 	  {"op":"add","path":"/spec/logcollector/readinessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":5,"periodSeconds":10}},
 	  {"op":"add","path":"/spec/logcollector/logrotate","value":{"livenessProbe":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":30},"readinessProbe":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":5}}}
 	]'
 
+	# The old pods still run, so wait_for_running alone returns before the operator applies the patch.
+	wait_for_sts_rollout "${cluster}-rs0" "" 600 "$((generation + 1))"
 	wait_for_running $cluster-rs0 3
 
 	local logs_ready logrotate_live logrotate_ready
@@ -127,11 +138,14 @@ check_custom_logcollector_probes() {
 	fi
 
 	desc 'revert custom logcollector probes to defaults'
+	generation=$(kubectl_bin get statefulset "${cluster}-rs0" -o jsonpath='{.metadata.generation}')
 	kubectl_bin patch psmdb ${cluster} --type=json -p='[
 	  {"op":"remove","path":"/spec/logcollector/livenessProbe"},
 	  {"op":"remove","path":"/spec/logcollector/readinessProbe"},
 	  {"op":"remove","path":"/spec/logcollector/logrotate"}
 	]'
+	# The old pods still run, so wait_for_running alone returns before the operator applies the patch.
+	wait_for_sts_rollout "${cluster}-rs0" "" 600 "$((generation + 1))"
 	wait_for_running $cluster-rs0 3
 }
 

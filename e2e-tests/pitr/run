@@ -55,6 +55,7 @@ check_recovery() {
 	local selective_collection=$7
 	local restore_name="restore-${8:-"$backup_name"}"
 	local restore_file="${9:-"restore.yml"}"
+	# The cluster whose oplog the restore reads, or "none" when that oplog cannot grow any more.
 	local chunk_cluster="${10:-$cluster_name}"
 
 	local cluster
@@ -75,7 +76,9 @@ check_recovery() {
 			"use myApp\n db.$selective_collection.drop()" \
 			"myApp:myPass@$cluster.$namespace"
 	fi
-	wait_for_oplog_chunk_after "$chunk_cluster" "$write_time"
+	if [[ $chunk_cluster != none ]]; then
+		wait_for_oplog_chunk_after "$chunk_cluster" "$write_time"
+	fi
 
 	desc "check restore by $restore_type"
 	if [ -z "$backupSource" ]; then
@@ -246,8 +249,9 @@ restore_from_backup_source() {
 		'db.createUser({user:"myApp",pwd:"myPass",roles:[{db:"myApp",role:"readWrite"}]})' \
 		"userAdmin:userAdmin123456@$second_cluster.$namespace"
 	sleep 2
-	# The restore reads the first cluster's oplog, and the second cluster has no backup yet.
-	check_recovery "${backup_name_local_s3}-4" latest "" "-4th" backupSource "${second_cluster/-rs0/}" "" "${backup_name_local_s3}-4-second-cluster" "restore2.yml" "${cluster/-rs0/}"
+	# The restore reads the first cluster's oplog. PBM stopped slicing it after the restore above
+	# and resumes only after a new backup, so its last chunk is final and there is nothing to wait for.
+	check_recovery "${backup_name_local_s3}-4" latest "" "-4th" backupSource "${second_cluster/-rs0/}" "" "${backup_name_local_s3}-4-second-cluster" "restore2.yml" none
 
 	backup_name_local_s3_2="backup-local-s3-2"
 	run_backup $backup_name_local_s3_2 0
