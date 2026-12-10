@@ -129,7 +129,7 @@ func telemetryEnabled() (bool, error) {
 	}
 	disabled, err := strconv.ParseBool(value)
 	if err != nil {
-		return false, errors.Errorf("invalid DISABLE_TELEMETRY value %q, telemetry is disabled", value)
+		return true, errors.Errorf("invalid DISABLE_TELEMETRY value %q, telemetry is enabled", value)
 	}
 	return !disabled, nil
 }
