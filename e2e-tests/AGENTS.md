@@ -19,6 +19,17 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. These rules cover
   `uv run e2e-tests/select_tests.py list --suite pr`. A test directory that is
   not in `tests.yaml` never runs in CI. Leaving it out is right only for a test
   that needs special infrastructure; say so in the PR.
+- CI can run several tests on one cluster. A test that changes anything outside
+  its own namespaces (CRDs, cert-manager, Vault, ClusterRoles, nodes,
+  StorageClasses) needs `ownCluster: true` or `locks: [...]` in `tests.yaml`;
+  the notes above `tests:` explain both. `uv run e2e-tests/select_tests.py
+  check-placement` prints the tag a test needs, and a PR check runs it.
+- The check finds cluster-wide actions by pattern, including helper names such
+  as `deploy_cert_manager`. A new helper in `functions` or `lib/` that changes
+  anything outside the test namespace needs a matching rule in
+  `PLACEMENT_RULES` (`select_tests.py`) in the same PR.
+- Many tests run at the same time on one CI machine. Write local files into a
+  `mktemp -d` directory, never to a fixed path such as `/tmp/s3-cert.pem`.
 
 ## Running locally
 
@@ -49,12 +60,17 @@ check against that.
   upgrades, failover, networking, and integration with Kubernetes and external
   systems. When an e2e test adds a golden-file check for a new field, add or
   point to the unit test that covers the rendering.
+- **No unit tests for the Python e2e code.** `lib/`, `conftest.py` and the
+  OLM test helpers are test code; the e2e runs exercise them. `make py-check`
+  (ruff, mypy, the fixture check) is the only check they get without a
+  cluster.
 - **Every wait has a ceiling** and fails with what it expected and the last
   value it saw. No unbounded `until` loops.
 - **Fail fast on terminal states.** When the watched object reports `Failed`
   or `Error`, stop with its message instead of waiting out the timeout.
 - **Treat an empty read as unknown.** A `kubectl_bin(..., check=False)` that
-  returns `""` is not a state; retry it or skip that sample.
+  returns `""` is not a state; retry it or skip that sample. When every sample
+  is empty, fail: the object is gone or the API is down.
 - **No sleeps for readiness.** Poll the condition. Sleeps that encode real
   time (a soak, a PITR window, a known upstream bug workaround) stay, with a
   comment saying why.
@@ -97,6 +113,13 @@ check against that.
 
 ## OLM and OpenShift tests
 
+- `installers/olm/e2e-tests/` (the OLM tests) imports `lib/` and
+  `conftest.py` from here, loaded with `-p conftest`. When you rename or
+  remove a fixture or helper, update those tests too. `make py-check`
+  resolves every test's fixtures without a cluster (`make py-setup-plan`) and
+  type-checks both trees, so CI fails on a stale name; a behaviour change is
+  only caught by running the OLM tests on OpenShift (`make -C installers/olm
+  tests`).
 - Use fully qualified OLM resource names (`subscriptions.operators.coreos.com`,
   `installplans.operators.coreos.com`, ...). On OpenShift, `subscription` can
   resolve to Knative's Subscription.
@@ -117,5 +140,6 @@ check against that.
 - Applying the operator CRD makes an InstallPlan emit `AppliedWithWarnings` for the
   deprecated `psmdb.percona.com/v1-x-0` versions. Allow that event only when
   every warning in it is a deprecation notice.
-- Build the starting CR from the old bundle's `alm-examples`, so its
-  `crVersion` and images match the version being upgraded from.
+- Build the starting CR, and the backup and restore objects, from the
+  bundle's `alm-examples`, so `crVersion` and images match the version under
+  test.

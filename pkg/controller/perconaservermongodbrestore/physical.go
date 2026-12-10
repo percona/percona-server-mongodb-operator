@@ -32,6 +32,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	psmdbInit "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/init"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 )
@@ -65,7 +66,19 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcilePhysicalRestore(
 
 	replsets := cluster.GetAllReplsets()
 
-	if cr.Status.State == psmdbv1.RestoreStateNew {
+	// A restore can leave New for Waiting before it gets here, for example
+	// while it waits for a backup lease, so run the setup until the
+	// statefulsets are changed for the restore.
+	needsSetup := cr.Status.State == psmdbv1.RestoreStateNew
+	if cr.Status.State == psmdbv1.RestoreStateWaiting {
+		prepared, err := r.statefulSetsPreparedForRestore(ctx, cluster)
+		if err != nil {
+			return status, errors.Wrap(err, "check if statefulsets are prepared for physical restore")
+		}
+		needsSetup = !prepared
+	}
+
+	if needsSetup {
 		pod, group, err := r.restorePod(ctx, cluster, replsets[0])
 		if err != nil {
 			return status, err
@@ -413,6 +426,11 @@ func (r *ReconcilePerconaServerMongoDBRestore) updateStatefulSetForPhysicalResto
 			return errors.Errorf("container %s not found in statefulset %s", group.ContainerName, sts.Name)
 		}
 
+		// pbm can't remove mount points inside the dbpath, journal-migration moves the restored journal back
+		sts.Spec.Template.Spec.Containers[containerIdx].VolumeMounts = slices.DeleteFunc(sts.Spec.Template.Spec.Containers[containerIdx].VolumeMounts, func(m corev1.VolumeMount) bool {
+			return m.Name == config.MongodJournalVolClaimName || m.Name == config.MongodLogVolClaimName
+		})
+
 		sts.Spec.Template.Spec.Volumes = append(sts.Spec.Template.Spec.Volumes, corev1.Volume{
 			Name: "pbm-config",
 			Secret: &corev1.SecretVolumeSource{
@@ -584,7 +602,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) terminateStatefulSetPods(
 				return nil
 			}
 
-			if !k8s.HasStatefulSetChanged(observed, podList) {
+			if k8s.IsStatefulSetStatusStale(observed) || !k8s.HasStatefulSetChanged(observed, podList) {
 				terminated = false
 				return nil
 			}
@@ -601,6 +619,38 @@ func (r *ReconcilePerconaServerMongoDBRestore) terminateStatefulSetPods(
 	}
 
 	return terminated, nil
+}
+
+// statefulSetsPreparedForRestore reports whether the statefulsets were already changed for the restore.
+// Setup always runs before that change, so the annotation also means setup is done and must not run
+// again: the pods are in restore mode.
+func (r *ReconcilePerconaServerMongoDBRestore) statefulSetsPreparedForRestore(ctx context.Context, cluster *psmdbv1.PerconaServerMongoDB) (bool, error) {
+	rs := cluster.GetAllReplsets()[0]
+
+	set, err := membergroup.Resolve(cluster, rs)
+	if err != nil {
+		return false, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
+	}
+
+	// Any annotated statefulset of the first replset means setup has run.
+	// Groups are not prepared in a fixed order, and with instances[] there may
+	// be no <cluster>-<rs> statefulset at all.
+	for _, name := range set.GetStatefulSetNames() {
+		sts := appsv1.StatefulSet{}
+		nn := types.NamespacedName{Namespace: cluster.Namespace, Name: name}
+		if err := r.client.Get(ctx, nn, &sts); err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return false, errors.Wrapf(err, "get statefulset %s", name)
+		}
+
+		if _, ok := sts.Annotations[psmdbv1.AnnotationRestoreInProgress]; ok {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 func (r *ReconcilePerconaServerMongoDBRestore) prepareStatefulSetsForPhysicalRestore(ctx context.Context, cluster *psmdbv1.PerconaServerMongoDB) (bool, error) {
@@ -1051,11 +1101,13 @@ func isTransientNetworkError(err error) bool {
 
 // isContainerUnavailableError reports exec failures caused by the target
 // container not running, e.g. while pods restart at the end of a restore.
+// Exit code 137 means the exec was killed because the container stopped while it ran.
 func isContainerUnavailableError(err error) bool {
 	for _, s := range []string{
 		"container is not created or running",
 		"container not found",
 		"cannot exec in a stopped container",
+		"command terminated with exit code 137",
 	} {
 		if strings.Contains(err.Error(), s) {
 			return true

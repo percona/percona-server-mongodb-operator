@@ -2,6 +2,7 @@
 
 import base64
 import logging
+import os
 import subprocess
 import time
 from collections.abc import Callable
@@ -10,9 +11,13 @@ from dataclasses import dataclass
 import pytest
 from lib.config import apply_cluster
 from lib.kubectl import kubectl_bin, wait_cluster_consistency, wait_for_running, wait_pod
+from lib.operator import get_operator_pod
 from lib.utils import Paths, retry
+from lib.vpa import pod_identity
 
 logger = logging.getLogger(__name__)
+
+pytestmark = pytest.mark.usefixtures("no_cert_race_workaround")
 
 MONGOS_SIZE = 3
 SSL_HASH_JSONPATH = r"jsonpath={.spec.template.metadata.annotations.percona\.com/ssl-hash}"
@@ -80,6 +85,23 @@ def _pod_creation_times(cluster: str, selector: str) -> list[str]:
         "jsonpath={.items[*].metadata.creationTimestamp}",
     )
     return out.split()
+
+
+OPERATOR_CONTAINER = "percona-server-mongodb-operator"
+
+
+def _operator_identity(pod: str) -> tuple[str, str]:
+    return pod_identity(pod, os.environ.get("OPERATOR_NS"), OPERATOR_CONTAINER)
+
+
+def _operator_log_lines(pod: str) -> list[str]:
+    args = ["logs", pod]
+    operator_ns = os.environ.get("OPERATOR_NS")
+    if operator_ns:
+        args.extend(["-n", operator_ns])
+    lines: list[str] = kubectl_bin(*args).splitlines()
+    assert lines, "operator log is empty"
+    return lines
 
 
 def _cert_sans(cluster: str) -> set[str]:
@@ -200,6 +222,9 @@ class TestTLSServicePerPod:
     ) -> None:
         """Enabling servicePerPod adds the per-pod hostnames to the certificate SANs"""
         cluster, namespace = config.cluster, config.namespace
+        operator_pod = get_operator_pod()
+        operator_before = _operator_identity(operator_pod)
+        log_offset = len(_operator_log_lines(operator_pod))
 
         kubectl_bin(
             "patch",
@@ -237,6 +262,21 @@ class TestTLSServicePerPod:
         cfg_created = _pod_creation_times(cluster, "app.kubernetes.io/replset=cfg")
         assert max(mongos_created) <= min(cfg_created), (
             f"cfg was updated before mongos: mongos={mongos_created} cfg={cfg_created}"
+        )
+
+        # mongos serves the old certificate until it restarts, so the operator must not dial
+        # the per-pod hostnames before that. A restarted operator loses the log of the switch.
+        assert _operator_identity(operator_pod) == operator_before, (
+            f"operator pod {operator_pod} restarted during the switch: "
+            f"before={operator_before} after={_operator_identity(operator_pod)}"
+        )
+        tls_errors = [
+            line
+            for line in _operator_log_lines(operator_pod)[log_offset:]
+            if "failed to verify certificate" in line
+        ]
+        assert not tls_errors, "operator failed TLS verification during the switch:\n" + "\n".join(
+            tls_errors[:5]
         )
 
     @pytest.mark.dependency(depends=["TestTLSServicePerPod::test_enable_service_per_pod"])

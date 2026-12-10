@@ -36,6 +36,18 @@ func (s *Set) GetStatefulSetNames() []string {
 	return names
 }
 
+// GetDataBearingStatefulSetNames returns the StatefulSet names of the groups
+// that hold data, which are the only ones with PVCs.
+func (s *Set) GetDataBearingStatefulSetNames() []string {
+	out := make([]string, 0, len(s.groups))
+	for i := range s.groups {
+		if s.groups[i].DataBearing {
+			out = append(out, s.groups[i].STSName)
+		}
+	}
+	return out
+}
+
 func (s *Set) GetByName(name string) (Group, bool) {
 	i, ok := s.byName[name]
 	if !ok {

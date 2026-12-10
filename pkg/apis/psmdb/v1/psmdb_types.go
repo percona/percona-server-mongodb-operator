@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	k8sversion "k8s.io/apimachinery/pkg/version"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -222,6 +223,13 @@ type TLSSpec struct {
 	// +kubebuilder:default=auto
 	// +kubebuilder:validation:Enum={auto,userProvidedOnly}
 	CertManagementPolicy CertManagementPolicy `json:"certManagementPolicy,omitempty"`
+}
+
+func (cr *PerconaServerMongoDB) InvalidCertificatesAllowed() bool {
+	if cr.CompareVersion("1.24.0") < 0 {
+		return true
+	}
+	return ptr.Deref(cr.Spec.TLS.AllowInvalidCertificates, DefaultAllowInvalidCertificates)
 }
 
 func (spec *PerconaServerMongoDBSpec) Replset(name string) *ReplsetSpec {
@@ -665,10 +673,19 @@ type NonVotingSpec struct {
 	VolumeSpec               *VolumeSpec                `json:"volumeSpec,omitempty"`
 	ReadinessProbe           *corev1.Probe              `json:"readinessProbe,omitempty"`
 	LivenessProbe            *LivenessProbeExtended     `json:"livenessProbe,omitempty"`
+	StartupProbe             *corev1.Probe              `json:"startupProbe,omitempty"`
 	PodSecurityContext       *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	ContainerSecurityContext *corev1.SecurityContext    `json:"containerSecurityContext,omitempty"`
 	Configuration            MongoConfiguration         `json:"configuration,omitempty"`
 	VPA                      *ComponentVPASpec          `json:"vpa,omitempty"`
+
+	// JournalStorage moves the WiredTiger journal to its own PVC at /data/db/journal.
+	// Enabling it on running pods needs SmartUpdate and rolls members one at a time; disabling is rejected. Only the size can change later.
+	JournalStorage *StorageSpec `json:"journalStorage,omitempty"`
+
+	// LogStorage moves mongod logs to their own PVC at /data/db/logs. Needs the log collector.
+	// Toggling it on running pods needs SmartUpdate and recreates the statefulset; data PVCs are kept.
+	LogStorage *StorageSpec `json:"logStorage,omitempty"`
 
 	MultiAZ `json:",inline"`
 
@@ -689,10 +706,19 @@ type HiddenSpec struct {
 	VolumeSpec               *VolumeSpec                `json:"volumeSpec,omitempty"`
 	ReadinessProbe           *corev1.Probe              `json:"readinessProbe,omitempty"`
 	LivenessProbe            *LivenessProbeExtended     `json:"livenessProbe,omitempty"`
+	StartupProbe             *corev1.Probe              `json:"startupProbe,omitempty"`
 	PodSecurityContext       *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	ContainerSecurityContext *corev1.SecurityContext    `json:"containerSecurityContext,omitempty"`
 	Configuration            MongoConfiguration         `json:"configuration,omitempty"`
 	VPA                      *ComponentVPASpec          `json:"vpa,omitempty"`
+
+	// JournalStorage moves the WiredTiger journal to its own PVC at /data/db/journal.
+	// Enabling it on running pods needs SmartUpdate and rolls members one at a time; disabling is rejected. Only the size can change later.
+	JournalStorage *StorageSpec `json:"journalStorage,omitempty"`
+
+	// LogStorage moves mongod logs to their own PVC at /data/db/logs. Needs the log collector.
+	// Toggling it on running pods needs SmartUpdate and recreates the statefulset; data PVCs are kept.
+	LogStorage *StorageSpec `json:"logStorage,omitempty"`
 
 	MultiAZ `json:",inline"`
 
@@ -929,7 +955,7 @@ type PrimaryPreferTagSelectorSpec map[string]string
 // +kubebuilder:validation:XValidation:rule="!has(self.instances) || (!self.?arbiter.?enabled.orValue(false) && self.?arbiter.?size.orValue(0) == 0)",message="arbiter must be absent when instances[] is set: declare an instance with rsConfig.arbiterOnly instead"
 // +kubebuilder:validation:XValidation:rule="!has(self.instances) || (!self.?nonvoting.?enabled.orValue(false) && self.?nonvoting.?size.orValue(0) == 0)",message="nonvoting must be absent when instances[] is set: declare an instance named nonVoting instead"
 // +kubebuilder:validation:XValidation:rule="!has(self.instances) || (!self.?hidden.?enabled.orValue(false) && self.?hidden.?size.orValue(0) == 0)",message="hidden must be absent when instances[] is set: declare an instance named hidden instead"
-// +kubebuilder:validation:XValidation:rule="!has(self.instances) || self.?vpa.?objectName.orValue('') == ''",message="vpa.objectName must be absent when instances[] is set: every instance inherits vpa and one VPA object targets one StatefulSet; set instances[].vpa.objectName instead"
+// +kubebuilder:validation:XValidation:rule="!has(self.instances) || self.?vpa.?objectName.orValue(\"\") == \"\"",message="vpa.objectName must be absent when instances[] is set: every instance inherits vpa and one VPA object targets one StatefulSet; set instances[].vpa.objectName instead"
 type ReplsetSpec struct {
 	MultiAZ `json:",inline"`
 
@@ -956,8 +982,17 @@ type ReplsetSpec struct {
 	PodSecurityContext       *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	ReadinessProbe           *corev1.Probe              `json:"readinessProbe,omitempty"`
 	LivenessProbe            *LivenessProbeExtended     `json:"livenessProbe,omitempty"`
+	StartupProbe             *corev1.Probe              `json:"startupProbe,omitempty"`
 	VolumeSpec               *VolumeSpec                `json:"volumeSpec,omitempty"`
 	VPA                      *ComponentVPASpec          `json:"vpa,omitempty"`
+
+	// JournalStorage moves the WiredTiger journal to its own PVC at /data/db/journal.
+	// Enabling it on running pods needs SmartUpdate and rolls members one at a time; disabling is rejected. Only the size can change later.
+	JournalStorage *StorageSpec `json:"journalStorage,omitempty"`
+
+	// LogStorage moves mongod logs to their own PVC at /data/db/logs. Needs the log collector.
+	// Toggling it on running pods needs SmartUpdate and recreates the statefulset; data PVCs are kept.
+	LogStorage *StorageSpec `json:"logStorage,omitempty"`
 
 	// The following fields will be deprecated in favor of Instances[].
 
@@ -977,6 +1012,16 @@ type ReplsetSpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=50
 	Instances []InstanceSpec `json:"instances,omitempty"`
+}
+
+func (r *ReplsetSpec) SearchStorage(cr *PerconaServerMongoDB) *VolumeSpec {
+	if r != nil && r.Search != nil && r.Search.Storage != nil {
+		return r.Search.Storage
+	}
+	if cr.Spec.Search != nil {
+		return cr.Spec.Search.Storage
+	}
+	return nil
 }
 
 func (r *ReplsetSpec) GetHorizons(withPorts bool) map[string]map[string]string {
@@ -1152,8 +1197,8 @@ type StorageScalingSpec struct {
 	// When enabled, the operator skips internal autoscaling and resize operations
 	EnableExternalAutoscaling bool `json:"enableExternalAutoscaling,omitempty"`
 
-	// EnableVolumeScaling allows volume expansion/resizing operations
-	// When disabled, PVC sizes will not be modified even if storage changes in the spec
+	// EnableVolumeScaling allows volume expansion operations
+	// When disabled, PVC sizes will not be scaled up even if storage changes in the spec
 	EnableVolumeScaling bool `json:"enableVolumeScaling,omitempty"`
 
 	// EnableVolumeShrink allows PVC shrink operations by deleting and recreating PVCs
@@ -1211,8 +1256,14 @@ type VaultSpec struct {
 type SyncUsersSpec struct {
 	Role        string `json:"role,omitempty"`
 	TokenSecret string `json:"tokenSecret,omitempty"`
-	MountPath   string `json:"mountPath,omitempty"`
-	KeyPath     string `json:"keyPath,omitempty"`
+	// ServiceAccountName is the service account in the cluster's namespace
+	// that the operator uses for Vault Kubernetes auth when TokenSecret is
+	// empty. The operator requests a short-lived token for it with the
+	// audience "vault", so the Vault role must be bound to this service
+	// account and have audience=vault. Required when TokenSecret is empty.
+	ServiceAccountName string `json:"serviceAccountName,omitempty"`
+	MountPath          string `json:"mountPath,omitempty"`
+	KeyPath            string `json:"keyPath,omitempty"`
 }
 
 func (s *SecretsSpec) GetInternalKey(cr *PerconaServerMongoDB) string {
@@ -2025,6 +2076,7 @@ const (
 	AnnotationResyncPBM                = "percona.com/resync-pbm"
 	AnnotationResyncInProgress         = "percona.com/resync-in-progress"
 	AnnotationPVCResizeInProgress      = "percona.com/pvc-resize-in-progress"
+	AnnotationPVCResizeClaim           = "percona.com/pvc-resize-claim"
 	annotationPreservedRestartedAtBase = "percona.com/preserved-restarted-at"
 )
 
@@ -2038,6 +2090,7 @@ type PVCShrinkState struct {
 	Phase         string   `json:"phase"`
 	ProcessedPods []string `json:"processedPods"`
 	PrimaryPod    string   `json:"primaryPod"`
+	WaitingFor    string   `json:"waitingFor,omitempty"`
 }
 
 func (cr *PerconaServerMongoDB) IsPVCShrinkInProgress() bool {
@@ -2216,6 +2269,15 @@ type LogCollectorSpec struct {
 	ReadinessProbe *corev1.Probe `json:"readinessProbe,omitempty"`
 }
 
+// StorageSpec defines a dedicated PVC for an extra mongod volume.
+type StorageSpec struct {
+	// PersistentVolumeClaim specifies the PVC backing the volume. When set, the
+	// data is written to a dedicated volume instead of the mongod data volume.
+	//
+	// +kubebuilder:validation:XValidation:rule="has(self.resources) && has(self.resources.requests) && 'storage' in self.resources.requests",message="persistentVolumeClaim.resources.requests.storage must be set"
+	PersistentVolumeClaim *PVCSpec `json:"persistentVolumeClaim,omitempty"`
+}
+
 // LogRotateSpec defines the configuration for the logrotate container.
 type LogRotateSpec struct {
 	// Configuration allows overriding the default logrotate configuration.
@@ -2242,6 +2304,38 @@ type LogRotateSpec struct {
 
 func (cr *PerconaServerMongoDB) IsLogCollectorEnabled() bool {
 	return cr.Spec.LogCollector != nil && cr.Spec.LogCollector.Enabled
+}
+
+// Component label values of replset members, aliased in pkg/naming.
+const (
+	ComponentNonVoting = "nonVoting"
+	ComponentHidden    = "hidden"
+	ComponentArbiter   = "arbiter"
+)
+
+// LogPVC returns the PVC spec for mongod logs, or nil when logs stay on the
+// data volume. It follows the log collector: with it off nothing collects or
+// rotates the logs.
+func LogPVC(cr *PerconaServerMongoDB, storage *StorageSpec) *PVCSpec {
+	if storage == nil || !cr.IsLogCollectorEnabled() {
+		return nil
+	}
+	return storagePVC(cr, storage)
+}
+
+// JournalPVC returns the PVC spec for the WiredTiger journal, or nil when the
+// journal stays on the data volume.
+func JournalPVC(cr *PerconaServerMongoDB, storage *StorageSpec) *PVCSpec {
+	return storagePVC(cr, storage)
+}
+
+func storagePVC(cr *PerconaServerMongoDB, storage *StorageSpec) *PVCSpec {
+	// Check storage first: member groups are resolved for every replset,
+	// including CRs that are not defaulted yet and have no crVersion.
+	if storage == nil || cr.CompareVersion("1.24.0") < 0 {
+		return nil
+	}
+	return storage.PersistentVolumeClaim
 }
 
 func (cr *PerconaServerMongoDB) GetAllReplsets() []*ReplsetSpec {

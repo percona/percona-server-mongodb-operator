@@ -76,17 +76,6 @@ def data_bearing_pods(config: BackupConfig) -> list[str]:
     return [pod for g in groups(config).values() if g.data_bearing for pod in g.pods]
 
 
-def agent_pod(config: BackupConfig) -> str:
-    """A pod to run pbm commands in.
-
-    There is no <cluster>-rs0-0 in this topology, so the pod has to come from
-    whichever data-bearing group exists rather than from a fixed name.
-    """
-    pods = data_bearing_pods(config)
-    assert pods, "no data-bearing pod to run pbm in"
-    return pods[0]
-
-
 def count_documents(psmdb_client: MongoManager, config: BackupConfig) -> int:
     return int(
         psmdb_client.run_mongosh(
@@ -200,7 +189,7 @@ class TestDemandBackupHeterogeneousBasic:
         read_back(psmdb_client, config, test_paths, "find-2.json")
 
         target = backup.now_ts()
-        backup.wait_for_oplog_past(agent_pod(config), target)
+        backup.wait_for_oplog_past(backup.pbm_agent_pod(config.psmdb), target)
         State.pitr_target = backup.format_pitr_date(target)
         logger.info(f"PITR target pinned at {State.pitr_target}")
 
@@ -220,11 +209,10 @@ class TestDemandBackupHeterogeneousBasic:
         psmdb_client.run_mongosh("db.getSiblingDB('myApp').test.deleteMany({})", app_uri(config))
         assert count_documents(psmdb_client, config) == 0
 
-        restore = f"restore-{LOGICAL_BACKUP}"
-        backup.run_restore(
-            restore,
-            config.psmdb,
+        restore = backup.run_restore(
+            test_paths["test_dir"],
             LOGICAL_BACKUP,
+            config.psmdb,
             pitr_type="date",
             pitr_date=State.pitr_target,
         )
@@ -253,15 +241,14 @@ class TestDemandBackupHeterogeneousBasic:
         psmdb_client.run_mongosh("db.getSiblingDB('myApp').test.deleteMany({})", app_uri(config))
         assert count_documents(psmdb_client, config) == 0
 
-        restore = f"restore-{PHYSICAL_BACKUP}"
-        backup.run_restore(
-            restore,
-            config.psmdb,
+        restore = backup.run_restore(
+            test_paths["test_dir"],
             PHYSICAL_BACKUP,
+            config.psmdb,
             pitr_type="date",
             pitr_date=State.pitr_target,
         )
-        backup.wait_restore(restore, config.psmdb, timeout=3600)
+        backup.wait_physical_restore(restore, config.psmdb, timeout=3600)
 
         instances.wait_for_instances_running(config.psmdb)
         read_back(psmdb_client, config, test_paths, "find-2.json")

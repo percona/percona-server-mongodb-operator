@@ -136,7 +136,7 @@ func TestBuildMeta(t *testing.T) {
 								{
 									Name: "analytics", Replicas: 1, VolumeSpec: fakeVolumeSpec(t),
 									RSConfig: &api.MemberConfigSpec{Votes: new(int32(0)), Priority: new(int32(0))},
-									MultiAZ:  api.MultiAZ{Sidecars: []corev1.Container{{Name: "probe", Image: "busybox"}}},
+									Sidecars: []corev1.Container{{Name: "probe", Image: "busybox"}},
 								},
 								{
 									Name: "arb", Replicas: 1,

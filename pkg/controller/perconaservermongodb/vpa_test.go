@@ -1271,7 +1271,7 @@ func TestReconcileVPAPerInstanceGroup(t *testing.T) {
 		Name: "rs0",
 		Instances: []api.InstanceSpec{
 			{Name: "hot", Replicas: 3, VolumeSpec: vol,
-				MultiAZ: api.MultiAZ{Resources: corev1.ResourceRequirements{Requests: rl("1", "1Gi")}}},
+				Resources: corev1.ResourceRequirements{Requests: rl("1", "1Gi")}},
 			{Name: "cold", Replicas: 2, VolumeSpec: vol,
 				RSConfig: &api.MemberConfigSpec{Votes: new(int32(0)), Priority: new(int32(0))},
 				VPA:      &api.ComponentVPASpec{ObjectName: "cold-recommendations"}},

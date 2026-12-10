@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,7 +52,22 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(
 	// recreated with the new VolumeClaimTemplate before pods can be processed.
 	// Ensure the STS exists first, then run the shrink state machine, and skip
 	// smartUpdate/PDB/autoscaling which would conflict with the rolling process.
-	if _, ok := cr.GetPVCShrinkState(sfs.Name); ok {
+	if state, ok := cr.GetPVCShrinkState(sfs.Name); ok {
+		target, err := resource.ParseQuantity(state.TargetSize)
+		if err != nil {
+			return nil, errors.Wrapf(err, "parse shrink target size of %s", sfs.Name)
+		}
+		claimName := dataClaimName(group.Component)
+		pinShrinkTarget(sfs, claimName, target)
+		// The claim template can't be updated, a statefulset still having the old one is recreated.
+		ready, err := r.shrinkClaimTemplateReady(ctx, cr, sfs, claimName, target)
+		if err != nil {
+			return nil, err
+		}
+		if !ready {
+			return sfs, nil
+		}
+
 		err = r.createOrUpdate(ctx, sfs)
 		if err != nil {
 			return nil, errors.Wrapf(err, "update StatefulSet %s", sfs.Name)
@@ -63,8 +81,16 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(
 		return sfs, nil
 	}
 
-	if err := r.reconcileGroupStorageAutoscaling(ctx, cr, sfs, group); err != nil {
-		log.Error(err, "failed to reconcile storage autoscaling", "statefulset", sfs.Name)
+	if err := r.validateJournalStorage(ctx, sfs, group.JournalStorage != nil); err != nil {
+		return nil, err
+	}
+
+	recreated, err := r.recreateStsForStorageIfNeeded(ctx, cr, sfs, group)
+	if err != nil {
+		return nil, errors.Wrapf(err, "recreate StatefulSet %s for storage change", sfs.Name)
+	}
+	if recreated {
+		return sfs, nil
 	}
 
 	if err := r.reconcilePVCs(ctx, cr, sfs, group); err != nil {
@@ -75,12 +101,19 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(
 	// annotation, as it may have been set during reconcilePVCs and the local
 	// sfs object would be stale.
 	currentSts := new(appsv1.StatefulSet)
-	if err := r.client.Get(ctx, types.NamespacedName{Name: sfs.Name, Namespace: sfs.Namespace}, currentSts); err == nil {
+	err = r.client.Get(ctx, types.NamespacedName{Name: sfs.Name, Namespace: sfs.Namespace}, currentSts)
+	switch {
+	case err == nil:
 		if _, ok := currentSts.Annotations[api.AnnotationPVCResizeInProgress]; ok {
 			log.V(1).Info("PVC resize in progress, skipping reconciliation of statefulset", "name", sfs.Name)
 			return sfs, nil
 		}
+	case k8sErrors.IsNotFound(err) && sfs.ResourceVersion != "":
+		log.V(1).Info("statefulset deleted for PVC resize, recreating it on the next reconcile", "name", sfs.Name)
+		return sfs, nil
 	}
+
+	delete(sfs.Annotations, api.AnnotationPVCResizeInProgress)
 
 	err = r.createOrUpdate(ctx, sfs)
 	if err != nil {
@@ -92,6 +125,110 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(
 	}
 
 	return sfs, nil
+}
+
+var errJournalStorageDisable = errors.New("journalStorage can't be disabled on a running statefulset")
+
+func (r *ReconcilePerconaServerMongoDB) validateJournalStorage(ctx context.Context, sfs *appsv1.StatefulSet, wantJournal bool) error {
+	if wantJournal {
+		return nil
+	}
+
+	current := new(appsv1.StatefulSet)
+	err := r.client.Get(ctx, types.NamespacedName{Name: sfs.Name, Namespace: sfs.Namespace}, current)
+	if client.IgnoreNotFound(err) != nil {
+		return errors.Wrapf(err, "get statefulset %s", sfs.Name)
+	}
+
+	var hasJournal bool
+	if err == nil {
+		hasJournal = k8s.HasVolumeClaimTemplate(current, psmdbconfig.MongodJournalVolClaimName)
+	} else {
+		// the journal moved off the data PVC, so retained journal PVCs still hold it
+		hasJournal, err = r.hasJournalPVCs(ctx, sfs)
+		if err != nil {
+			return err
+		}
+	}
+	if !hasJournal {
+		return nil
+	}
+
+	return errors.Wrapf(errJournalStorageDisable, "statefulset %s", sfs.Name)
+}
+
+func (r *ReconcilePerconaServerMongoDB) hasJournalPVCs(ctx context.Context, sfs *appsv1.StatefulSet) (bool, error) {
+	pvcList := new(corev1.PersistentVolumeClaimList)
+	if err := r.client.List(ctx, pvcList, client.InNamespace(sfs.Namespace)); err != nil {
+		return false, errors.Wrap(err, "list PVCs")
+	}
+
+	return slices.ContainsFunc(pvcList.Items, func(pvc corev1.PersistentVolumeClaim) bool {
+		_, ok := pvcPodName(psmdbconfig.MongodJournalVolClaimName, pvc.Name, sfs)
+		return ok
+	}), nil
+}
+
+var errStorageChangeNeedsSmartUpdate = errors.New("adding or removing log or journal storage on running pods requires updateStrategy SmartUpdate")
+
+func (r *ReconcilePerconaServerMongoDB) recreateStsForStorageIfNeeded(
+	ctx context.Context,
+	cr *api.PerconaServerMongoDB,
+	sfs *appsv1.StatefulSet,
+	group membergroup.Group,
+) (bool, error) {
+	if cr.CompareVersion("1.24.0") < 0 {
+		return false, nil
+	}
+
+	if !group.DataBearing {
+		return false, nil
+	}
+
+	current := new(appsv1.StatefulSet)
+	if err := r.client.Get(ctx, types.NamespacedName{Name: sfs.Name, Namespace: sfs.Namespace}, current); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+
+	return r.recreateStsForClaims(ctx, cr, current, map[string]bool{
+		psmdbconfig.MongodLogVolClaimName:     group.LogStorage != nil,
+		psmdbconfig.MongodJournalVolClaimName: group.JournalStorage != nil,
+	})
+}
+
+// recreateStsForClaims orphan-deletes current when a claim template has to be added or removed.
+func (r *ReconcilePerconaServerMongoDB) recreateStsForClaims(ctx context.Context, cr *api.PerconaServerMongoDB, current *appsv1.StatefulSet, wantClaims map[string]bool) (bool, error) {
+	// orphan deletion keeps the object until its finalizer is processed
+	if current.DeletionTimestamp != nil {
+		return true, nil
+	}
+
+	var changed []string
+	for claim, want := range wantClaims {
+		if k8s.HasVolumeClaimTemplate(current, claim) != want {
+			changed = append(changed, claim)
+		}
+	}
+	if len(changed) == 0 {
+		return false, nil
+	}
+	slices.Sort(changed)
+
+	// only SmartUpdate recreates pods that miss a new claim, the statefulset controller can't add volumes to them
+	if cr.Spec.UpdateStrategy != api.SmartUpdateStatefulSetStrategyType && current.Status.Replicas > 0 {
+		return false, errStorageChangeNeedsSmartUpdate
+	}
+
+	if err := k8s.OrphanDeleteStatefulSet(ctx, r.client, current, client.Preconditions{UID: &current.UID}); err != nil {
+		if k8sErrors.IsNotFound(err) || k8sErrors.IsConflict(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	logf.FromContext(ctx).Info("Recreating statefulset to change storage", "statefulset", current.Name, "claims", changed)
+
+	return true, nil
 }
 
 // cleanupStalePDBs deletes any per-component PDBs that the operator used to create (this was a bug).

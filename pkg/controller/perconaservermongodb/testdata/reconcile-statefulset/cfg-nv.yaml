@@ -139,9 +139,29 @@ spec:
         securityContext:
           runAsNonRoot: true
           runAsUser: 1001
+        startupProbe:
+          exec:
+            command:
+            - /opt/percona/mongodb-healthcheck
+            - k8s
+            - startup
+            - --component
+            - mongod
+            - --ssl
+            - --sslInsecure
+            - --sslCAFile
+            - /etc/mongodb-ssl/ca.crt
+            - --sslPEMKeyFile
+            - /tmp/tls.pem
+          failureThreshold: 8640
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 10
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -192,7 +212,7 @@ spec:
             fieldRef:
               fieldPath: metadata.name
         - name: PBM_MONGODB_URI
-          value: mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)/?tls=true&tlsCertificateKeyFile=/tmp/tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true
+          value: mongodb://$(PBM_AGENT_MONGODB_USERNAME):$(PBM_AGENT_MONGODB_PASSWORD)@localhost:$(PBM_MONGODB_PORT)/?tls=true&tlsCertificateKeyFile=/tmp/pbm-tls.pem&tlsCAFile=/etc/mongodb-ssl/ca.crt&tlsInsecure=true
         - name: PBM_AGENT_TLS_ENABLED
           value: "true"
         image: percona/percona-backup-mongodb:sometag
@@ -236,8 +256,8 @@ spec:
             cpu: 200m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /opt/percona
           name: bin
         - mountPath: /opt/percona/logcollector/fluentbit/custom
@@ -274,10 +294,13 @@ spec:
             cpu: 200m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /opt/percona
           name: bin
+        - mountPath: /etc/users-secret
+          name: users-secret-file
+          readOnly: true
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -341,6 +364,16 @@ spec:
       resources:
         requests:
           storage: 3Gi
+    status: {}
+  - metadata:
+      name: mongod-logs
+      namespace: reconcile-statefulset
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 2Gi
     status: {}
 status:
   availableReplicas: 0

@@ -59,6 +59,7 @@ type Group struct {
 	Configuration            api.MongoConfiguration
 	LivenessProbe            *api.LivenessProbeExtended
 	ReadinessProbe           *corev1.Probe
+	StartupProbe             *corev1.Probe
 	PodSecurityContext       *corev1.PodSecurityContext
 	ContainerSecurityContext *corev1.SecurityContext
 	Env                      []corev1.EnvVar
@@ -67,6 +68,12 @@ type Group struct {
 	// VPA is the group's VerticalPodAutoscaler configuration. Always nil for
 	// groups that hold no data.
 	VPA *api.ComponentVPASpec
+
+	// LogStorage and JournalStorage are the group's dedicated log and journal
+	// PVCs, or nil when they stay on the data volume. Always nil for groups
+	// that hold no data.
+	LogStorage     *api.PVCSpec
+	JournalStorage *api.PVCSpec
 
 	// MongoDB configuration
 	Member MemberConfig

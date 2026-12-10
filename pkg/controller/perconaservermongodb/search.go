@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	k8sutils "github.com/percona/percona-server-mongodb-operator/pkg/k8s"
@@ -39,10 +40,6 @@ func (r *ReconcilePerconaServerMongoDB) reconcileSearch(ctx context.Context, cr 
 	if err := r.createOrUpdateConfigMap(ctx, cr, cm); err != nil {
 		return errors.Wrapf(err, "reconcile mongot ConfigMap %s", cm.Name)
 	}
-	configHash, err := psmdbconfig.HashConfigMap(cm)
-	if err != nil {
-		return errors.Wrapf(err, "hash mongot ConfigMap %s", cm.Name)
-	}
 
 	svc := vectorsearch.Service(cr, rs)
 	if err := setControllerReference(cr, svc, r.scheme); err != nil {
@@ -52,28 +49,112 @@ func (r *ReconcilePerconaServerMongoDB) reconcileSearch(ctx context.Context, cr 
 		return errors.Wrapf(err, "reconcile mongot Service %s", svc.Name)
 	}
 
+	return errors.Wrap(r.reconcileSearchStatefulSet(ctx, cr, rs), "reconcile mongot StatefulSet")
+}
+
+// reconcileSearchStatefulSet applies the mongot StatefulSet of rs. mongot is
+// not a replica set member, so none of the member steps (claim templates for
+// logs and journal, PDB, smart update, shrink) apply to it.
+func (r *ReconcilePerconaServerMongoDB) reconcileSearchStatefulSet(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) error {
+	log := logf.FromContext(ctx)
+
+	sts, err := r.getSearchStatefulSet(ctx, cr, rs)
+	if err != nil {
+		return errors.Wrapf(err, "get mongot StatefulSet for replset %s", rs.Name)
+	}
+
+	if _, ok := sts.Annotations[api.AnnotationRestoreInProgress]; ok {
+		log.V(1).Info("Restore in progress, skipping reconciliation of statefulset", "name", sts.Name)
+		return nil
+	}
+
+	if err := r.reconcileSearchPVCs(ctx, cr, sts, rs); err != nil {
+		return errors.Wrapf(err, "reconcile PVCs for %s", sts.Name)
+	}
+
+	// reconcilePVCs may have set the resize annotation, which the local object doesn't have
+	current := new(appsv1.StatefulSet)
+	err = r.client.Get(ctx, types.NamespacedName{Name: sts.Name, Namespace: sts.Namespace}, current)
+	switch {
+	case err == nil:
+		if _, ok := current.Annotations[api.AnnotationPVCResizeInProgress]; ok {
+			log.V(1).Info("PVC resize in progress, skipping reconciliation of statefulset", "name", sts.Name)
+			return nil
+		}
+	case k8serrors.IsNotFound(err) && sts.ResourceVersion != "":
+		log.V(1).Info("statefulset deleted for PVC resize, recreating it on the next reconcile", "name", sts.Name)
+		return nil
+	}
+
+	delete(sts.Annotations, api.AnnotationPVCResizeInProgress)
+
+	return errors.Wrapf(r.createOrUpdate(ctx, sts), "update StatefulSet %s", sts.Name)
+}
+
+// reconcileSearchPVCs keeps the mongot data PVCs of rs in line with the search storage spec.
+func (r *ReconcilePerconaServerMongoDB) reconcileSearchPVCs(ctx context.Context, cr *api.PerconaServerMongoDB, sts *appsv1.StatefulSet, rs *api.ReplsetSpec) error {
+	storage := rs.SearchStorage(cr)
+	if storage == nil || storage.PersistentVolumeClaim.PersistentVolumeClaimSpec == nil {
+		return nil
+	}
+
+	// A copy: autoscaling mirrors the new size into the spec it is handed, and
+	// the cluster-wide search storage is shared by every replset.
+	pvcSpec := storage.PersistentVolumeClaim.DeepCopy()
+	ls := naming.SearchLabels(cr, rs)
+	claimName := vectorsearch.DataVolumeName
+
+	if err := r.fixVolumeLabels(ctx, sts, ls, claimName, *pvcSpec); err != nil {
+		return errors.Wrap(err, "fix volume labels")
+	}
+
+	if err := r.reconcileStorageAutoscaling(ctx, cr, sts, claimName, pvcSpec, ls,
+		r.searchStorageWriter(cr, rs.Name)); err != nil {
+		logf.FromContext(ctx).Error(err, "failed to reconcile storage autoscaling", "statefulset", sts.Name)
+	}
+
+	volumeClaimTemplates, err := r.resizeVolumesIfNeeded(ctx, cr, sts, ls, claimName, *pvcSpec)
+	if err != nil {
+		return errors.Wrap(err, "resize volumes if needed")
+	}
+	sts.Spec.VolumeClaimTemplates = volumeClaimTemplates
+
+	return nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) getSearchStatefulSet(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) (*appsv1.StatefulSet, error) {
+	cm, err := vectorsearch.ConfigMap(cr, rs)
+	if err != nil {
+		return nil, errors.Wrapf(err, "build mongot ConfigMap for %s", rs.Name)
+	}
+	configHash, err := psmdbconfig.HashConfigMap(cm)
+	if err != nil {
+		return nil, errors.Wrapf(err, "hash mongot ConfigMap %s", cm.Name)
+	}
 	sslAnnotations, err := r.sslAnnotation(ctx, cr.DeepCopy() /* sslAnnotation mutates status conditions */)
 	if err != nil {
-		return errors.Wrap(err, "get ssl annotations")
+		return nil, errors.Wrap(err, "get ssl annotations")
 	}
 
 	sts := vectorsearch.StatefulSet(cr, rs, r.initImage, configHash, sslAnnotations)
-
-	s := new(appsv1.StatefulSet)
-	if err := r.client.Get(ctx, client.ObjectKeyFromObject(sts), s); err == nil {
-		if _, ok := s.Annotations[api.AnnotationRestoreInProgress]; ok {
-			return nil
+	current := new(appsv1.StatefulSet)
+	if err := r.client.Get(ctx, client.ObjectKeyFromObject(sts), current); err == nil {
+		sts.Annotations = current.Annotations
+		if value, ok := current.Spec.Template.Annotations[naming.AnnotationKubectlRestartedAt]; ok {
+			sts.Spec.Template.Annotations[naming.AnnotationKubectlRestartedAt] = value
+		}
+	} else if !k8serrors.IsNotFound(err) {
+		return nil, errors.Wrap(err, "get mongot StatefulSet")
+	}
+	if _, ok := current.Spec.Template.Annotations[naming.AnnotationKubectlRestartedAt]; !ok {
+		if value, ok := cr.Annotations[api.AnnotationPreservedRestartedAt(sts.Name)]; ok {
+			sts.Spec.Template.Annotations[naming.AnnotationKubectlRestartedAt] = value
 		}
 	}
-
 	if err := setControllerReference(cr, sts, r.scheme); err != nil {
-		return errors.Wrapf(err, "set owner ref for StatefulSet %s", sts.Name)
+		return nil, errors.Wrapf(err, "set owner ref for StatefulSet %s", sts.Name)
 	}
-	if err := r.createOrUpdate(ctx, sts); err != nil {
-		return errors.Wrapf(err, "reconcile mongot StatefulSet %s", sts.Name)
-	}
-
-	return nil
+	return sts, nil
 }
 
 // deleteSearch removes any mongot StatefulSet, Service, and ConfigMap

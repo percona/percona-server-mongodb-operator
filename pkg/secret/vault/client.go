@@ -10,6 +10,7 @@ import (
 	vault "github.com/hashicorp/vault/api"
 	auth "github.com/hashicorp/vault/api/auth/kubernetes"
 	"github.com/pkg/errors"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,6 +20,16 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/secret"
+)
+
+const (
+	// serviceAccountTokenAudience is the audience of the tokens the operator
+	// requests for Vault Kubernetes auth. The Vault role must accept this
+	// audience.
+	serviceAccountTokenAudience = "vault"
+	// serviceAccountTokenExpirationSeconds is the shortest lifetime the
+	// TokenRequest API accepts. The token is used only for the login request.
+	serviceAccountTokenExpirationSeconds int64 = 600
 )
 
 type vaultClient struct {
@@ -81,8 +92,13 @@ func newClient(ctx context.Context, cl client.Client, cr *api.PerconaServerMongo
 		}
 		client.SetToken(string(tokenSecret.Data["token"]))
 	} else {
-		var opts []auth.LoginOption
-		k8sAuth, err := auth.NewKubernetesAuth(spec.SyncUsersSpec.Role, opts...)
+		// Log in with a token of the service account set in the CR, not with
+		// the operator's own.
+		saToken, err := requestServiceAccountToken(ctx, cl, cr)
+		if err != nil {
+			return nil, err
+		}
+		k8sAuth, err := auth.NewKubernetesAuth(spec.SyncUsersSpec.Role, auth.WithServiceAccountToken(saToken))
 		if err != nil {
 			return nil, errors.Wrap(err, "unable to initialize Kubernetes auth method")
 		}
@@ -109,6 +125,44 @@ func newClient(ctx context.Context, cl client.Client, cr *api.PerconaServerMongo
 		mountPath: mountPath,
 		c:         &rawClient{c: client},
 	}, nil
+}
+
+// requestServiceAccountToken returns a short-lived token with the Vault
+// audience for spec.vault.syncUsers.serviceAccountName in the CR namespace.
+func requestServiceAccountToken(ctx context.Context, cl client.Client, cr *api.PerconaServerMongoDB) (string, error) {
+	name := cr.Spec.VaultSpec.SyncUsersSpec.ServiceAccountName
+	if name == "" {
+		err := errors.New("spec.vault.syncUsers.serviceAccountName must be set when spec.vault.syncUsers.tokenSecret is empty")
+		// Clusters created before 1.24.0 may still rely on the operator's own
+		// token. Vault sync stops for them, but a critical error would also
+		// stop the rest of the reconcile (pause, scaling).
+		if cr.CompareVersion("1.24.0") < 0 {
+			return "", err
+		}
+		return "", secret.NewCriticalErr(err)
+	}
+
+	sa := &corev1.ServiceAccount{
+		Name:      name,
+		Namespace: cr.Namespace,
+	}
+	tr := &authenticationv1.TokenRequest{
+		Spec: authenticationv1.TokenRequestSpec{
+			Audiences:         []string{serviceAccountTokenAudience},
+			ExpirationSeconds: new(serviceAccountTokenExpirationSeconds),
+		},
+	}
+	if err := cl.SubResource("token").Create(ctx, sa, tr); err != nil {
+		werr := errors.Wrapf(err, "request token for service account %s", name)
+		if k8serrors.IsNotFound(err) {
+			return "", secret.NewCriticalErr(werr)
+		}
+		return "", werr
+	}
+	if tr.Status.Token == "" {
+		return "", errors.Errorf("empty token returned for service account %s", name)
+	}
+	return tr.Status.Token, nil
 }
 
 func (v *vaultClient) FillSecretData(ctx context.Context, cr *api.PerconaServerMongoDB, data map[string][]byte, secretExists bool) (bool, error) {

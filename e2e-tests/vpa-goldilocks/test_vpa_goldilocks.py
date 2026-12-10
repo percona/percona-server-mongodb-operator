@@ -24,10 +24,11 @@ from dataclasses import dataclass
 from functools import partial
 
 import pytest
+from lib.arch import helm_arch_set_args
 from lib.cli import helm_bin
 from lib.config import apply_cluster
 from lib.kubectl import kubectl_bin, wait_cluster_consistency, wait_for_running
-from lib.utils import Paths, retry
+from lib.utils import Paths, env_bool, retry
 from lib.vpa import (
     assert_committed,
     assert_spec_untouched,
@@ -99,21 +100,28 @@ def _install_goldilocks() -> None:
     logger.info("Installing Goldilocks via Helm")
     helm_bin("repo", "add", "fairwinds-stable", "https://charts.fairwinds.com/stable", check=False)
     helm_bin("repo", "update", "fairwinds-stable")
+    args = [
+        "upgrade",
+        "--install",
+        "goldilocks",
+        "fairwinds-stable/goldilocks",
+        "--namespace",
+        GOLDILOCKS_NS,
+        "--create-namespace",
+        "--set",
+        "vpa.enabled=false",
+        "--set",
+        "dashboard.enabled=false",
+        *helm_arch_set_args(("controller.",)),
+        "--wait",
+        "--timeout",
+        "120s",
+    ]
+    if env_bool("OPENSHIFT"):
+        # The chart hardcodes runAsUser: 10324, which OpenShift's restricted-v2 SCC rejects.
+        args += ["--set", "controller.securityContext.runAsUser=null"]
     retry(
-        lambda: helm_bin(
-            "upgrade",
-            "--install",
-            "goldilocks",
-            "fairwinds-stable/goldilocks",
-            "--namespace",
-            GOLDILOCKS_NS,
-            "--create-namespace",
-            "--set",
-            "vpa.enabled=false",
-            "--wait",
-            "--timeout",
-            "120s",
-        ),
+        lambda: helm_bin(*args),
         max_attempts=5,
         delay=30,
     )

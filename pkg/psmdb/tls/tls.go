@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
 	"slices"
 	"time"
 
@@ -20,7 +21,6 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
@@ -231,6 +231,32 @@ func Issue(hosts []string) (caCert []byte, tlsCert []byte, tlsKey []byte, err er
 
 // GetDNSNamesFromCert extracts DNS names from the SANs of a PEM-encoded TLS certificate.
 func GetDNSNamesFromCert(tlsCertPEM []byte) ([]string, error) {
+	cert, err := parseCertPEM(tlsCertPEM)
+	if err != nil {
+		return nil, err
+	}
+	return cert.DNSNames, nil
+}
+
+// CertCoversHosts reports whether a PEM-encoded TLS certificate is valid for every host.
+// Hosts may carry a port.
+func CertCoversHosts(tlsCertPEM []byte, hosts []string) (bool, error) {
+	cert, err := parseCertPEM(tlsCertPEM)
+	if err != nil {
+		return false, err
+	}
+	for _, host := range hosts {
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if cert.VerifyHostname(host) != nil {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func parseCertPEM(tlsCertPEM []byte) (*x509.Certificate, error) {
 	block, _ := pem.Decode(tlsCertPEM)
 	if block == nil {
 		return nil, fmt.Errorf("failed to decode TLS certificate PEM")
@@ -239,7 +265,7 @@ func GetDNSNamesFromCert(tlsCertPEM []byte) ([]string, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "parse TLS certificate")
 	}
-	return cert.DNSNames, nil
+	return cert, nil
 }
 
 // ManualCASecretName returns the name of the CA secret for manual TLS management.
@@ -267,7 +293,7 @@ func Config(ctx context.Context, k8sclient client.Client, cr *api.PerconaServerM
 	}
 
 	return tls.Config{
-		InsecureSkipVerify: ptr.Deref(cr.Spec.TLS.AllowInvalidCertificates, api.DefaultAllowInvalidCertificates),
+		InsecureSkipVerify: cr.InvalidCertificatesAllowed(),
 		RootCAs:            pool,
 		Certificates:       []tls.Certificate{cert},
 	}, nil

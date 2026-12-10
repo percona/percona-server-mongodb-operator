@@ -7,6 +7,7 @@ from typing import Any
 
 from deepdiff import DeepDiff
 
+from .allure_support import step
 from .kubectl import kubectl_bin
 from .utils import render_yaml_diff, retry
 
@@ -23,11 +24,49 @@ _TLS_FLAGS = (
 )
 
 
+def service_uri(
+    service: str, namespace: str, user: str = "myApp", password: str = "myPass"
+) -> str:
+    """URI of a replset or mongos service, for example some-name-rs0."""
+    return f"{user}:{password}@{service}.{namespace}"
+
+
+def member_uri(
+    replset: str,
+    index: int | str,
+    namespace: str,
+    user: str = "myApp",
+    password: str = "myPass",
+) -> str:
+    """URI of one replset member pod, for example some-name-rs0-1 or some-name-rs0-nv-0."""
+    return f"{user}:{password}@{replset}-{index}.{replset}.{namespace}"
+
+
+def data_members(cluster: str, replset: str = "rs0") -> list[str]:
+    """Pod suffixes of the data-bearing members of a replset, read from the live CR.
+
+    Regular members are "0", "1", ...; non-voting and hidden ones are "nv-0" and
+    "hidden-0". The arbiter holds no data, so it is left out. Pass each suffix to
+    member_uri.
+    """
+    cr = json.loads(kubectl_bin("get", "psmdb", cluster, "-o", "json"))
+    rs = next((r for r in cr["spec"]["replsets"] if r["name"] == replset), None)
+    assert rs, f"psmdb/{cluster} has no replset {replset}"
+
+    members = [str(i) for i in range(rs["size"])]
+    for kind, prefix in (("nonvoting", "nv"), ("hidden", "hidden")):
+        spec = rs.get(kind) or {}
+        if spec.get("enabled"):
+            members += [f"{prefix}-{i}" for i in range(spec.get("size", 0))]
+    return members
+
+
 class MongoManager:
     def __init__(self, client: str, tls: bool = False):
         self.client = client
         self.tls = tls
 
+    @step("mongosh {uri}: {command}")
     def run_mongosh(
         self,
         command: str,
@@ -87,6 +126,7 @@ class MongoManager:
         )
         return result
 
+    @step("Compare permissions of {uri} with role {expected_role}")
     def compare_mongo_user(self, uri: str, expected_role: str, test_dir: str) -> None:
         """Compare MongoDB user permissions"""
 
@@ -154,6 +194,7 @@ class MongoManager:
             or diff.pretty()
         )
 
+    @step("Compare result of {command} on {uri}")
     def compare_mongo_cmd(
         self,
         command: str,
@@ -197,6 +238,7 @@ class MongoManager:
 
         retry(_compare, max_attempts=retries, delay=retry_delay)
 
+    @step("Find the primary of {cluster_name}")
     def get_mongo_primary(self, uri: str, cluster_name: str) -> str:
         """Get current MongoDB primary node"""
         primary_endpoint = self.run_mongosh("EJSON.stringify(db.hello().me)", uri)
