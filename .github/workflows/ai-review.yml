@@ -10,7 +10,7 @@ name: AI review
 # AI_REVIEW_MAX_LINES changed lines per pull request (default 3000) and
 # AI_REVIEW_MONTHLY_RUNS reviews per calendar month (default 40).
 # AI_REVIEW_SUBAGENT_MODEL and AI_REVIEW_SUBAGENT_EFFORT set the model and
-# effort of the reviewer subagents (default claude-sonnet-5-5, medium).
+# effort of the reviewer subagents (default claude-opus-5-5, medium).
 on:
   pull_request:
     types: [labeled]
@@ -97,9 +97,9 @@ jobs:
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
         env:
           GH_TOKEN: ${{ github.token }}
-          # The reviewers run as subagents on a cheaper model and effort; the
-          # main session, which merges their findings, stays on Opus.
-          CLAUDE_CODE_SUBAGENT_MODEL: ${{ vars.AI_REVIEW_SUBAGENT_MODEL || 'claude-sonnet-5-5' }}
+          # The reviewers run as subagents at medium effort; Sonnet missed Majors
+          # on the large review-set cases R1 and R3, Opus at medium did not.
+          CLAUDE_CODE_SUBAGENT_MODEL: ${{ vars.AI_REVIEW_SUBAGENT_MODEL || 'claude-opus-5-5' }}
           CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1"
           CLAUDE_CODE_SUBAGENT_EFFORT: ${{ vars.AI_REVIEW_SUBAGENT_EFFORT || 'medium' }}
         with:
