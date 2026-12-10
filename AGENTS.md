@@ -99,6 +99,10 @@ To run a skill in Claude Code, type its name as a command, for example
 `main`." Reviews cost tokens: run them before asking for a human review, not
 after every small commit.
 
+To get the `review-pr` report as a comment on a pull request from a branch of
+this repository, add the `ai-review` label. The workflow removes the label
+when it is done; add it again to review a new head.
+
 ## Commands
 
 - Run without asking: read-only commands (`git status`, `git diff`,
