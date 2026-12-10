@@ -69,6 +69,7 @@ func resolveInstances(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) ([]Grou
 			Configuration:            inst.Configuration,
 			LivenessProbe:            inst.LivenessProbe.DeepCopy(),
 			ReadinessProbe:           inst.ReadinessProbe.DeepCopy(),
+			StartupProbe:             inst.StartupProbe.DeepCopy(),
 			PodSecurityContext:       inst.PodSecurityContext.DeepCopy(),
 			ContainerSecurityContext: inst.ContainerSecurityContext.DeepCopy(),
 			Env:                      copySlice(inst.Env),

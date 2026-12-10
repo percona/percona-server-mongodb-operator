@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
@@ -945,5 +946,46 @@ func TestResolveCarriesVPA(t *testing.T) {
 		a, ok := set.GetByName("arb")
 		require.True(t, ok)
 		assert.Nil(t, a.VPA)
+	})
+}
+
+func TestResolveCarriesStartupProbe(t *testing.T) {
+	probe := func(period int32) *corev1.Probe { return &corev1.Probe{PeriodSeconds: period} }
+
+	t.Run("legacy roles", func(t *testing.T) {
+		rs := legacyRS("rs0", 3)
+		rs.StartupProbe = probe(1)
+		rs.NonVoting = api.NonVotingSpec{Enabled: true, Size: 1, VolumeSpec: vol("1Gi"), StartupProbe: probe(2)}
+		rs.Hidden = api.HiddenSpec{Enabled: true, Size: 1, VolumeSpec: vol("1Gi"), StartupProbe: probe(3)}
+		rs.Arbiter = api.Arbiter{Enabled: true, Size: 1}
+
+		set, err := Resolve(testCR(), rs)
+		require.NoError(t, err)
+		for name, want := range map[string]int32{
+			naming.GroupMongod: 1, naming.GroupArbiter: 1, naming.GroupNonVoting: 2, naming.GroupHidden: 3,
+		} {
+			g, ok := set.GetByName(name)
+			require.True(t, ok, name)
+			require.NotNil(t, g.StartupProbe, name)
+			assert.Equal(t, want, g.StartupProbe.PeriodSeconds, name)
+		}
+	})
+
+	t.Run("instances", func(t *testing.T) {
+		hot := inst("hot", 3, nil)
+		hot.StartupProbe = probe(7)
+		arb := arbiterInst("arb", 1)
+		arb.StartupProbe = probe(8)
+
+		set, err := Resolve(testCR(), instanceRS("rs0", hot, arb))
+		require.NoError(t, err)
+		for name, want := range map[string]int32{"hot": 7, "arb": 8} {
+			g, ok := set.GetByName(name)
+			require.True(t, ok, name)
+			require.NotNil(t, g.StartupProbe, name)
+			assert.Equal(t, want, g.StartupProbe.PeriodSeconds, name)
+		}
+		g, _ := set.GetByName("hot")
+		assert.NotSame(t, hot.StartupProbe, g.StartupProbe, "resolved probe must be a copy")
 	})
 }

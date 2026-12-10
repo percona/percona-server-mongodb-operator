@@ -284,3 +284,44 @@ func TestInstanceSetDefaultsInheritsVPA(t *testing.T) {
 		assert.Nil(t, reserved.VPA, "a reserved arbiter without rsConfig is an arbiter")
 	})
 }
+
+func TestInstanceSetDefaultsStartupProbe(t *testing.T) {
+	cr := testCR(currentCRVersion, TLSModeDisabled)
+	rs := defaultedReplset(t)
+	rs.StartupProbe = &corev1.Probe{PeriodSeconds: 97, FailureThreshold: 30}
+
+	t.Run("inherits a copy of the replica set's probe", func(t *testing.T) {
+		inst := &InstanceSpec{Name: "hot", Replicas: 3, VolumeSpec: testVol("1Gi")}
+		require.NoError(t, inst.SetDefaults(cr, rs))
+
+		require.NotNil(t, inst.StartupProbe)
+		assert.Equal(t, int32(97), inst.StartupProbe.PeriodSeconds)
+
+		inst.StartupProbe.PeriodSeconds = 1
+		assert.Equal(t, int32(97), rs.StartupProbe.PeriodSeconds, "the replica set's probe must not be shared")
+	})
+
+	t.Run("a declared probe wins whole and is defaulted, not merged", func(t *testing.T) {
+		inst := &InstanceSpec{Name: "hot", Replicas: 3, VolumeSpec: testVol("1Gi"),
+			StartupProbe: &corev1.Probe{FailureThreshold: 5}}
+		require.NoError(t, inst.SetDefaults(cr, rs))
+
+		assert.Equal(t, int32(5), inst.StartupProbe.FailureThreshold)
+		assert.Equal(t, defaultStartupProbe(cr).PeriodSeconds, inst.StartupProbe.PeriodSeconds,
+			"unset fields come from the operator defaults, as with liveness and readiness")
+		require.NotNil(t, inst.StartupProbe.Exec)
+	})
+
+	t.Run("arbiters keep the probe", func(t *testing.T) {
+		arb := &InstanceSpec{Name: "arb", Replicas: 1, RSConfig: &MemberConfigSpec{ArbiterOnly: new(true)}}
+		require.NoError(t, arb.SetDefaults(cr, rs))
+		require.NotNil(t, arb.StartupProbe)
+		assert.Equal(t, int32(97), arb.StartupProbe.PeriodSeconds)
+	})
+
+	t.Run("not set before 1.24.0", func(t *testing.T) {
+		inst := &InstanceSpec{Name: "hot", Replicas: 3, VolumeSpec: testVol("1Gi")}
+		require.NoError(t, inst.SetDefaults(testCR("1.23.0", TLSModeDisabled), rs))
+		assert.Nil(t, inst.StartupProbe)
+	})
+}

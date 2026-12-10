@@ -502,11 +502,6 @@ func TestInstanceModeEquivalence(t *testing.T) {
 		spec := *sts.Spec.DeepCopy()
 		delete(spec.Template.Annotations, naming.AnnotationSSLHash)
 		delete(spec.Template.Annotations, naming.AnnotationSSLInternalHash)
-		// TODO(K8SPSMDB-1674): instances[] don't carry startupProbe yet.
-		// Drop this once InstanceSpec.StartupProbe lands.
-		for i := range spec.Template.Spec.Containers {
-			spec.Template.Spec.Containers[i].StartupProbe = nil
-		}
 		return spec
 	}
 

@@ -70,6 +70,7 @@ type InstanceSpec struct {
 	Configuration            MongoConfiguration         `json:"configuration,omitempty"`
 	ReadinessProbe           *corev1.Probe              `json:"readinessProbe,omitempty"`
 	LivenessProbe            *LivenessProbeExtended     `json:"livenessProbe,omitempty"`
+	StartupProbe             *corev1.Probe              `json:"startupProbe,omitempty"`
 	PodSecurityContext       *corev1.PodSecurityContext `json:"podSecurityContext,omitempty"`
 	ContainerSecurityContext *corev1.SecurityContext    `json:"containerSecurityContext,omitempty"`
 	Env                      []corev1.EnvVar            `json:"env,omitempty"`
@@ -188,6 +189,17 @@ func (i *InstanceSpec) SetDefaults(cr *PerconaServerMongoDB, rs *ReplsetSpec) er
 		i.ReadinessProbe = rs.ReadinessProbe.DeepCopy()
 	} else {
 		i.ReadinessProbe = defaultReadinessProbe(cr, i.ReadinessProbe, rs.Name, int(rs.GetPort()))
+	}
+
+	// Like liveness and readiness: the replica set's probe unless the group
+	// declares its own, which then replaces it whole. The arbiter keeps it,
+	// as the legacy arbiter does.
+	if cr.CompareVersion("1.24.0") >= 0 {
+		if i.StartupProbe == nil {
+			i.StartupProbe = rs.StartupProbe.DeepCopy()
+		} else {
+			i.StartupProbe = startupProbeWithDefaults(i.StartupProbe, defaultStartupProbe(cr))
+		}
 	}
 
 	i.Configuration = i.resolveConfiguration(rs)
