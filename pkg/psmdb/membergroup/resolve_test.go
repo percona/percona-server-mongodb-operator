@@ -989,3 +989,38 @@ func TestResolveCarriesStartupProbe(t *testing.T) {
 		assert.NotSame(t, hot.StartupProbe, g.StartupProbe, "resolved probe must be a copy")
 	})
 }
+
+func TestResolveInstanceLogAndJournalStorage(t *testing.T) {
+	storage := func(size string) *api.StorageSpec {
+		return &api.StorageSpec{PersistentVolumeClaim: &vol(size).PersistentVolumeClaim}
+	}
+	cr := testCR()
+	cr.Spec.LogCollector = &api.LogCollectorSpec{Enabled: true}
+
+	hot := inst("hot", 3, nil)
+	hot.LogStorage = storage("2Gi")
+	hot.JournalStorage = storage("1Gi")
+	arb := arbiterInst("arb", 1)
+	arb.LogStorage = storage("2Gi") // rejected by validation; Resolve must still drop it
+
+	set, err := Resolve(cr, instanceRS("rs0", hot, arb))
+	require.NoError(t, err)
+
+	g, ok := set.GetByName("hot")
+	require.True(t, ok)
+	require.NotNil(t, g.LogStorage)
+	require.NotNil(t, g.JournalStorage)
+	assert.NotSame(t, hot.LogStorage.PersistentVolumeClaim, g.LogStorage, "resolved storage must be a copy")
+
+	a, ok := set.GetByName("arb")
+	require.True(t, ok)
+	assert.Nil(t, a.LogStorage)
+	assert.Nil(t, a.JournalStorage)
+
+	cr.Spec.LogCollector.Enabled = false
+	set, err = Resolve(cr, instanceRS("rs0", hot, arb))
+	require.NoError(t, err)
+	g, _ = set.GetByName("hot")
+	assert.Nil(t, g.LogStorage, "log storage follows the log collector")
+	assert.NotNil(t, g.JournalStorage)
+}

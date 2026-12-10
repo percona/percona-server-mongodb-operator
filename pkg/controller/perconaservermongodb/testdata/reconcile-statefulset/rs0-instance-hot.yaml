@@ -165,6 +165,8 @@ spec:
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -259,8 +261,8 @@ spec:
             cpu: 200m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /opt/percona
           name: bin
         - mountPath: /opt/percona/logcollector/fluentbit/custom
@@ -297,8 +299,8 @@ spec:
             cpu: 200m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
+        - mountPath: /data/db/logs
+          name: mongod-logs
         - mountPath: /opt/percona
           name: bin
         - mountPath: /etc/users-secret
@@ -371,6 +373,16 @@ spec:
         requests:
           storage: 42Gi
       storageClassName: fast-nvme
+    status: {}
+  - metadata:
+      name: mongod-logs
+      namespace: reconcile-statefulset
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 2Gi
     status: {}
 status:
   availableReplicas: 0

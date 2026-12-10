@@ -336,9 +336,6 @@ func instanceModeCR(t *testing.T, base *api.PerconaServerMongoDB) *api.PerconaSe
 	rs.Arbiter = api.Arbiter{}
 	rs.NonVoting = api.NonVotingSpec{}
 	rs.Hidden = api.HiddenSpec{}
-	// TODO(K8SPSMDB-1674): instances[] don't support log and journal storage yet.
-	rs.LogStorage = nil
-	rs.JournalStorage = nil
 	rs.Instances = []api.InstanceSpec{
 		{
 			Name: "hot", Replicas: 2,

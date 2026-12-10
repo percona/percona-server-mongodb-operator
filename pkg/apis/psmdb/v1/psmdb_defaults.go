@@ -1532,38 +1532,80 @@ func (rs *ReplsetSpec) storageComponents() []storageComponent {
 
 func (cr *PerconaServerMongoDB) validateStorage(rs *ReplsetSpec) error {
 	if rs.InstanceMode() {
-		if rs.JournalStorage != nil || rs.LogStorage != nil {
-			return errors.New("journalStorage and logStorage are not supported with instances[] yet")
-		}
-		return nil
+		return cr.validateInstanceStorage(rs)
 	}
 
 	for _, c := range rs.storageComponents() {
 		if !c.enabled {
 			continue
 		}
+		if err := cr.validateComponentStorage(rs, c, true); err != nil {
+			return err
+		}
+	}
 
-		if c.log != nil {
-			name := c.prefix + "logStorage"
-			if cr.CompareVersion("1.24.0") < 0 {
-				return errors.Wrap(errStorageCRVersion, name)
+	return nil
+}
+
+// validateInstanceStorage checks log and journal storage of a replset that
+// declares its members through instances[]. It runs after the instances
+// inherited the replset-level values, so every data-bearing instance is
+// checked against its own data volume.
+func (cr *PerconaServerMongoDB) validateInstanceStorage(rs *ReplsetSpec) error {
+	if rs.NonVoting.JournalStorage != nil || rs.NonVoting.LogStorage != nil ||
+		rs.Hidden.JournalStorage != nil || rs.Hidden.LogStorage != nil {
+		return errors.New("nonvoting and hidden journalStorage/logStorage are not used with instances[]: declare them on the instance")
+	}
+
+	// The replset-level values are checked on their own so that an error
+	// names the field the user set; the data volume check needs an instance.
+	replsetLevel := storageComponent{enabled: true, journal: rs.JournalStorage, log: rs.LogStorage}
+	if err := cr.validateComponentStorage(rs, replsetLevel, false); err != nil {
+		return err
+	}
+
+	for i := range rs.Instances {
+		inst := &rs.Instances[i]
+		prefix := fmt.Sprintf("instances[%s].", inst.Name)
+
+		if inst.resolvesToArbiter() {
+			if inst.JournalStorage != nil || inst.LogStorage != nil {
+				return errors.Errorf("%sjournalStorage/logStorage: arbiter groups hold no data", prefix)
 			}
-			if !cr.IsLogCollectorEnabled() {
-				return errors.Wrap(errLogNoCollector, name)
-			}
+			continue
 		}
 
-		if c.journal != nil {
-			name := c.prefix + "journalStorage"
-			if cr.CompareVersion("1.24.0") < 0 {
-				return errors.Wrap(errStorageCRVersion, name)
-			}
-			if rs.Storage != nil && rs.Storage.Engine == StorageEngineInMemory {
-				return errors.Wrap(errJournalInMemory, name)
-			}
-			if c.volume == nil || c.volume.PersistentVolumeClaim.PersistentVolumeClaimSpec == nil {
-				return errors.Wrap(errJournalNoDataPVC, name)
-			}
+		c := storageComponent{prefix: prefix, enabled: true,
+			journal: inst.JournalStorage, log: inst.LogStorage, volume: inst.VolumeSpec}
+		if err := cr.validateComponentStorage(rs, c, true); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (cr *PerconaServerMongoDB) validateComponentStorage(rs *ReplsetSpec, c storageComponent, checkVolume bool) error {
+	if c.log != nil {
+		name := c.prefix + "logStorage"
+		if cr.CompareVersion("1.24.0") < 0 {
+			return errors.Wrap(errStorageCRVersion, name)
+		}
+		if !cr.IsLogCollectorEnabled() {
+			return errors.Wrap(errLogNoCollector, name)
+		}
+	}
+
+	if c.journal != nil {
+		name := c.prefix + "journalStorage"
+		if cr.CompareVersion("1.24.0") < 0 {
+			return errors.Wrap(errStorageCRVersion, name)
+		}
+		if rs.Storage != nil && rs.Storage.Engine == StorageEngineInMemory {
+			return errors.Wrap(errJournalInMemory, name)
+		}
+		if checkVolume && (c.volume == nil || c.volume.PersistentVolumeClaim.PersistentVolumeClaimSpec == nil) {
+			return errors.Wrap(errJournalNoDataPVC, name)
 		}
 	}
 

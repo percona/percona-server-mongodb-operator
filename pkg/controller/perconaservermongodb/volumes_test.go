@@ -845,7 +845,7 @@ func TestWriteGroupStorageRequest(t *testing.T) {
 		r, cr := newFixture(t)
 
 		src := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
-		require.NoError(t, r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("5Gi")))
+		require.NoError(t, r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("5Gi"), storageGrow))
 
 		fresh := new(api.PerconaServerMongoDB)
 		require.NoError(t, r.client.Get(ctx,
@@ -865,7 +865,7 @@ func TestWriteGroupStorageRequest(t *testing.T) {
 		r.client = &conflictOnceClient{Client: r.client}
 
 		src := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
-		require.NoError(t, r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("7Gi")))
+		require.NoError(t, r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("7Gi"), storageGrow))
 
 		fresh := new(api.PerconaServerMongoDB)
 		require.NoError(t, r.client.Get(ctx,
@@ -883,7 +883,7 @@ func TestWriteGroupStorageRequest(t *testing.T) {
 		r := buildFakeClient(cr)
 
 		src := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
-		err := r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("5Gi"))
+		err := r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("5Gi"), storageGrow)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "does not use a PVC")
 	})
@@ -894,7 +894,7 @@ func TestWriteGroupStorageRequest(t *testing.T) {
 
 		err := r.writeGroupStorageRequest(ctx, cr,
 			membergroup.SourceRef{ReplsetName: "gone", InstanceName: "hot"},
-			config.MongodDataVolClaimName, resource.MustParse("5Gi"))
+			config.MongodDataVolClaimName, resource.MustParse("5Gi"), storageGrow)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "replset gone not found")
 	})
@@ -3327,4 +3327,101 @@ func newReplsetShrinkFixture(t *testing.T, specSize resource.Quantity, targetSiz
 	r.client = rejectClaimTemplateUpdates(r.client)
 
 	return replsetShrinkFixture{r: r, cr: cr, rs: rs, ls: ls, sts: sts, pvc: pvc}
+}
+
+// TestWriteGroupStorageRequestInheritedLogStorage covers where a log volume
+// size is written for an instance group that inherits logStorage from its
+// replica set. The stored CR carries no defaults, as on a real cluster, so the
+// instance has no logStorage of its own there.
+func TestWriteGroupStorageRequestInheritedLogStorage(t *testing.T) {
+	t.Parallel()
+
+	storage := func(size string) *api.StorageSpec {
+		return &api.StorageSpec{PersistentVolumeClaim: &api.PVCSpec{
+			PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+				},
+			},
+		}}
+	}
+	sizeOf := func(s *api.StorageSpec) string {
+		if s == nil {
+			return "<nil>"
+		}
+		q := s.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+		return q.String()
+	}
+
+	// newFixture returns a reconciler whose stored CR is the undefaulted
+	// declaration, and the defaulted working copy a reconcile would hold.
+	newFixture := func(t *testing.T, hotLogs *api.StorageSpec) (*ReconcilePerconaServerMongoDB, *api.PerconaServerMongoDB) {
+		t.Helper()
+
+		cr, err := readDefaultCR("logs-cr", "logs")
+		require.NoError(t, err)
+		cr.Spec.Sharding.Enabled = false
+		cr.Spec.Unsafe.ReplsetSize = true
+		cr.Spec.LogCollector.Enabled = true
+
+		rs := cr.Spec.Replsets[0]
+		rs.Size = new(int32(0))
+		rs.VolumeSpec = nil
+		rs.Arbiter = api.Arbiter{}
+		rs.NonVoting = api.NonVotingSpec{}
+		rs.Hidden = api.HiddenSpec{}
+		rs.LogStorage = storage("2Gi")
+		rs.Instances = []api.InstanceSpec{
+			{Name: "hot", Replicas: 1, VolumeSpec: sizedVol("10Gi"), LogStorage: hotLogs},
+			{Name: "cold", Replicas: 1, VolumeSpec: sizedVol("10Gi")},
+		}
+
+		stored := cr.DeepCopy()
+		require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+		return buildFakeClient(stored), cr
+	}
+	stored := func(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) *api.ReplsetSpec {
+		t.Helper()
+		fresh := new(api.PerconaServerMongoDB)
+		require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), fresh))
+		return fresh.Spec.Replsets[0]
+	}
+	hot := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
+
+	t.Run("autoscaling growth gives the instance its own value", func(t *testing.T) {
+		r, cr := newFixture(t, nil)
+
+		require.NoError(t, r.writeGroupStorageRequest(t.Context(), cr, hot,
+			config.MongodLogVolClaimName, resource.MustParse("3Gi"), storageGrow))
+
+		rs := stored(t, r, cr)
+		assert.Equal(t, "3Gi", sizeOf(rs.Instance("hot").LogStorage))
+		assert.Equal(t, "2Gi", sizeOf(rs.LogStorage), "the replica set's value is untouched")
+		assert.Nil(t, rs.Instance("cold").LogStorage, "a sibling keeps inheriting")
+		assert.Equal(t, "3Gi", sizeOf(cr.Spec.Replsets[0].Instance("hot").LogStorage),
+			"the working copy sees the new size")
+	})
+
+	t.Run("a revert of an inherited value goes to the replica set", func(t *testing.T) {
+		r, cr := newFixture(t, nil)
+
+		require.NoError(t, r.writeGroupStorageRequest(t.Context(), cr, hot,
+			config.MongodLogVolClaimName, resource.MustParse("1Gi"), storageRevert))
+
+		rs := stored(t, r, cr)
+		assert.Equal(t, "1Gi", sizeOf(rs.LogStorage), "the field the user edited is reverted")
+		assert.Nil(t, rs.Instance("hot").LogStorage, "the instance keeps inheriting")
+	})
+
+	t.Run("a revert of an instance's own value stays on the instance", func(t *testing.T) {
+		r, cr := newFixture(t, storage("5Gi"))
+
+		require.NoError(t, r.writeGroupStorageRequest(t.Context(), cr, hot,
+			config.MongodLogVolClaimName, resource.MustParse("4Gi"), storageRevert))
+
+		rs := stored(t, r, cr)
+		assert.Equal(t, "4Gi", sizeOf(rs.Instance("hot").LogStorage))
+		assert.Equal(t, "2Gi", sizeOf(rs.LogStorage))
+	})
 }

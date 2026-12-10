@@ -76,6 +76,16 @@ type InstanceSpec struct {
 	Env                      []corev1.EnvVar            `json:"env,omitempty"`
 	EnvFrom                  []corev1.EnvFromSource     `json:"envFrom,omitempty"`
 
+	// JournalStorage moves the group's WiredTiger journal to its own PVC. When
+	// omitted the group inherits the replica set's journalStorage. Not allowed
+	// on arbiter groups, which hold no data.
+	JournalStorage *StorageSpec `json:"journalStorage,omitempty"`
+
+	// LogStorage moves the group's mongod logs to their own PVC. When omitted
+	// the group inherits the replica set's logStorage. Not allowed on arbiter
+	// groups, which hold no data.
+	LogStorage *StorageSpec `json:"logStorage,omitempty"`
+
 	// VPA configures how this group is sized from VerticalPodAutoscaler
 	// recommendations. When omitted the group inherits the replica set's vpa.
 	// The default VPA object name is "<statefulset>-vpa".
@@ -228,10 +238,23 @@ func (i *InstanceSpec) SetDefaults(cr *PerconaServerMongoDB, rs *ReplsetSpec) er
 
 	// objectName is never inherited: CEL rejects it on a replica set with
 	// instances[], since one VPA object targets one StatefulSet.
-	// A reserved arbiter without rsConfig is an arbiter too.
-	isArbiter := i.IsArbiterOnly() || (i.Name == ReservedGroupArbiter && !i.HasMemberConfig())
+	isArbiter := i.resolvesToArbiter()
 	if i.VPA == nil && rs.VPA != nil && !isArbiter {
 		i.VPA = rs.VPA.DeepCopy()
+	}
+
+	// Log and journal storage are inherited like the pod-level fields. A
+	// declared value wins whole. Arbiters hold no data, so they inherit
+	// nothing, and validateStorage rejects a declared value on them.
+	if !isArbiter {
+		if i.JournalStorage == nil && rs.JournalStorage != nil {
+			i.JournalStorage = rs.JournalStorage.DeepCopy()
+		}
+		if i.LogStorage == nil && rs.LogStorage != nil {
+			i.LogStorage = rs.LogStorage.DeepCopy()
+		}
+		setDefaultAccessModes(JournalPVC(cr, i.JournalStorage))
+		setDefaultAccessModes(LogPVC(cr, i.LogStorage))
 	}
 
 	i.inheritMultiAZ(rs)
@@ -340,6 +363,13 @@ func (i InstanceSpec) IsPrimaryEligible() bool {
 
 // IsDataBearing returns true if the instance holds data, i.e., it is not an arbiter.
 func (i InstanceSpec) IsDataBearing() bool { return !i.IsArbiterOnly() }
+
+// resolvesToArbiter reports whether the group runs arbiters: either it says so
+// in rsConfig, or it is the reserved arbiter name with no rsConfig at all,
+// which keeps the legacy arbiter role.
+func (i InstanceSpec) resolvesToArbiter() bool {
+	return i.IsArbiterOnly() || (i.Name == ReservedGroupArbiter && !i.HasMemberConfig())
+}
 
 // UseImplicitVotePolicy reports whether this replica set keeps the historical vote
 // algorithm (mongo.ConfigMembers.UpdateVotes). True for a legacy topology, and for

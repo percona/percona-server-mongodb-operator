@@ -325,3 +325,119 @@ func TestInstanceSetDefaultsStartupProbe(t *testing.T) {
 		assert.Nil(t, inst.StartupProbe)
 	})
 }
+
+func testStorage(size string) *StorageSpec {
+	return &StorageSpec{PersistentVolumeClaim: &testVol(size).PersistentVolumeClaim}
+}
+
+func storageSize(s *StorageSpec) string {
+	q := s.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+	return q.String()
+}
+
+func TestInstanceSetDefaultsInheritsLogAndJournalStorage(t *testing.T) {
+	cr := testCR(currentCRVersion, TLSModeDisabled)
+	cr.Spec.LogCollector = &LogCollectorSpec{Enabled: true}
+	rs := defaultedReplset(t)
+	rs.LogStorage = testStorage("2Gi")
+	rs.JournalStorage = testStorage("1Gi")
+
+	t.Run("a data-bearing instance inherits copies", func(t *testing.T) {
+		inst := &InstanceSpec{Name: "hot", Replicas: 3, VolumeSpec: testVol("10Gi")}
+		require.NoError(t, inst.SetDefaults(cr, rs))
+
+		require.NotNil(t, inst.LogStorage)
+		require.NotNil(t, inst.JournalStorage)
+		assert.Equal(t, "2Gi", storageSize(inst.LogStorage))
+		assert.Equal(t, "1Gi", storageSize(inst.JournalStorage))
+		assert.NotSame(t, rs.LogStorage, inst.LogStorage)
+		assert.Equal(t, []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			inst.LogStorage.PersistentVolumeClaim.AccessModes, "access modes are defaulted")
+	})
+
+	t.Run("a declared value wins whole", func(t *testing.T) {
+		inst := &InstanceSpec{Name: "hot", Replicas: 3, VolumeSpec: testVol("10Gi"), LogStorage: testStorage("5Gi")}
+		require.NoError(t, inst.SetDefaults(cr, rs))
+		assert.Equal(t, "5Gi", storageSize(inst.LogStorage))
+		assert.Equal(t, "1Gi", storageSize(inst.JournalStorage), "the other field is still inherited")
+	})
+
+	t.Run("arbiters inherit nothing", func(t *testing.T) {
+		explicit := &InstanceSpec{Name: "arb", Replicas: 1, RSConfig: &MemberConfigSpec{ArbiterOnly: new(true)}}
+		require.NoError(t, explicit.SetDefaults(cr, rs))
+		assert.Nil(t, explicit.LogStorage)
+		assert.Nil(t, explicit.JournalStorage)
+
+		reserved := &InstanceSpec{Name: ReservedGroupArbiter, Replicas: 1}
+		require.NoError(t, reserved.SetDefaults(cr, rs))
+		assert.Nil(t, reserved.LogStorage)
+		assert.Nil(t, reserved.JournalStorage)
+	})
+}
+
+func TestValidateInstanceStorage(t *testing.T) {
+	emptyDir := &VolumeSpec{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+
+	tests := map[string]struct {
+		mutate  func(cr *PerconaServerMongoDB, rs *ReplsetSpec)
+		wantErr string
+	}{
+		"inherited log and journal storage": {
+			mutate: func(_ *PerconaServerMongoDB, rs *ReplsetSpec) {
+				rs.LogStorage = testStorage("2Gi")
+				rs.JournalStorage = testStorage("1Gi")
+			},
+		},
+		"journal on an instance without a data PVC": {
+			mutate: func(_ *PerconaServerMongoDB, rs *ReplsetSpec) {
+				rs.JournalStorage = testStorage("1Gi")
+				rs.Instances[1].VolumeSpec = emptyDir
+			},
+			wantErr: "instances[cold].journalStorage: " + errJournalNoDataPVC.Error(),
+		},
+		"replset log storage without the log collector": {
+			mutate: func(cr *PerconaServerMongoDB, rs *ReplsetSpec) {
+				cr.Spec.LogCollector.Enabled = false
+				rs.LogStorage = testStorage("2Gi")
+			},
+			wantErr: "logStorage: " + errLogNoCollector.Error(),
+		},
+		"storage declared on an arbiter": {
+			mutate: func(_ *PerconaServerMongoDB, rs *ReplsetSpec) {
+				rs.Instances[2].LogStorage = testStorage("2Gi")
+			},
+			wantErr: "instances[arb].journalStorage/logStorage: arbiter groups hold no data",
+		},
+		"nonvoting storage is not used in instance mode": {
+			mutate: func(_ *PerconaServerMongoDB, rs *ReplsetSpec) {
+				rs.NonVoting.LogStorage = testStorage("2Gi")
+			},
+			wantErr: "nonvoting and hidden journalStorage/logStorage are not used with instances[]",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := testCR(currentCRVersion, TLSModeDisabled)
+			cr.Spec.LogCollector = &LogCollectorSpec{Enabled: true}
+			rs := defaultedReplset(t)
+			rs.Instances = []InstanceSpec{
+				{Name: "hot", Replicas: 3, VolumeSpec: testVol("10Gi")},
+				{Name: "cold", Replicas: 1, VolumeSpec: testVol("10Gi")},
+				{Name: "arb", Replicas: 1, RSConfig: &MemberConfigSpec{ArbiterOnly: new(true)}},
+			}
+			tt.mutate(cr, rs)
+			for i := range rs.Instances {
+				require.NoError(t, rs.Instances[i].SetDefaults(cr, rs))
+			}
+
+			err := cr.validateStorage(rs)
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
+}

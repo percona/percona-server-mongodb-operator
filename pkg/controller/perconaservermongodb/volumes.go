@@ -648,7 +648,7 @@ func (r *ReconcilePerconaServerMongoDB) revertVolumeTemplate(
 
 	// Rollback obeys the same ownership rule as expansion: it writes the
 	// owning group's storage.
-	return r.writeGroupStorageRequest(ctx, cr, group.Source, claimName, originalSize)
+	return r.writeGroupStorageRequest(ctx, cr, group.Source, claimName, originalSize, storageRevert)
 }
 
 type shrinkContext struct {
@@ -1624,6 +1624,21 @@ func (r *ReconcilePerconaServerMongoDB) writeStorageRequest(
 	return nil
 }
 
+// storageWrite says where a size goes when an instance group only inherits
+// its log or journal storage from the replica set.
+type storageWrite int
+
+const (
+	// storageGrow is the operator growing the group's own volume (storage
+	// autoscaling). The new size is written onto the instance, which then
+	// owns the value: the other groups of the replica set must not grow.
+	storageGrow storageWrite = iota
+	// storageRevert puts back the size the volume really has after a rejected
+	// change. It goes to the field the value lives in, the replica set's for
+	// an inherited value, so the field the user edited is the one reverted.
+	storageRevert
+)
+
 // writeGroupStorageRequest sets the requested size of claimName for the group
 // identified by source.
 func (r *ReconcilePerconaServerMongoDB) writeGroupStorageRequest(
@@ -1632,6 +1647,7 @@ func (r *ReconcilePerconaServerMongoDB) writeGroupStorageRequest(
 	source membergroup.SourceRef,
 	claimName string,
 	size resource.Quantity,
+	write storageWrite,
 ) error {
 	what := fmt.Sprintf("%s of group %s of replset %s", claimName, groupLabelFor(source), source.ReplsetName)
 
@@ -1642,7 +1658,7 @@ func (r *ReconcilePerconaServerMongoDB) writeGroupStorageRequest(
 				return nil, errors.Errorf("replset %s not found in cr", source.ReplsetName)
 			}
 
-			return groupClaimTarget(rs, source, claimName)
+			return groupClaimTarget(rs, source, claimName, write)
 		})
 }
 
@@ -1696,10 +1712,10 @@ func (r *ReconcilePerconaServerMongoDB) writeSearchStorageRequest(
 }
 
 // groupClaimTarget returns the claim spec of claimName the group owns.
-func groupClaimTarget(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, claimName string) (*psmdbv1.PVCSpec, error) {
+func groupClaimTarget(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, claimName string, write storageWrite) (*psmdbv1.PVCSpec, error) {
 	switch claimName {
 	case config.MongodLogVolClaimName, config.MongodJournalVolClaimName:
-		storage, err := groupExtraStorage(rs, source, claimName)
+		storage, err := groupExtraStorage(rs, source, claimName, write)
 		if err != nil {
 			return nil, err
 		}
@@ -1717,8 +1733,10 @@ func groupClaimTarget(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, cla
 	return &volumeSpec.PersistentVolumeClaim, nil
 }
 
-// groupExtraStorage returns the log or journal storage the group owns.
-func groupExtraStorage(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, claimName string) (*psmdbv1.StorageSpec, error) {
+// groupExtraStorage returns the log or journal storage the group owns. An
+// instance group that inherits it from the replica set gets its own copy on
+// storageGrow; on storageRevert the replica set's value is returned.
+func groupExtraStorage(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, claimName string, write storageWrite) (*psmdbv1.StorageSpec, error) {
 	pick := func(journal, logs *psmdbv1.StorageSpec) *psmdbv1.StorageSpec {
 		if claimName == config.MongodJournalVolClaimName {
 			return journal
@@ -1727,8 +1745,25 @@ func groupExtraStorage(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, cl
 	}
 
 	if source.InstanceName != "" {
-		return nil, errors.Errorf("%s is not supported for instance %s of replset %s yet",
-			claimName, source.InstanceName, rs.Name)
+		inst := rs.Instance(source.InstanceName)
+		if inst == nil {
+			return nil, errors.Errorf("instance %s not found in replset %s", source.InstanceName, rs.Name)
+		}
+
+		own := &inst.LogStorage
+		if claimName == config.MongodJournalVolClaimName {
+			own = &inst.JournalStorage
+		}
+		if *own != nil {
+			return *own, nil
+		}
+
+		inherited := pick(rs.JournalStorage, rs.LogStorage)
+		if inherited == nil || write == storageRevert {
+			return inherited, nil
+		}
+		*own = inherited.DeepCopy()
+		return *own, nil
 	}
 
 	switch source.LegacyRole {

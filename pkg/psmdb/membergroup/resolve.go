@@ -70,6 +70,8 @@ func resolveInstances(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) ([]Grou
 			LivenessProbe:            inst.LivenessProbe.DeepCopy(),
 			ReadinessProbe:           inst.ReadinessProbe.DeepCopy(),
 			StartupProbe:             inst.StartupProbe.DeepCopy(),
+			LogStorage:               api.LogPVC(cr, inst.LogStorage).DeepCopy(),
+			JournalStorage:           api.JournalPVC(cr, inst.JournalStorage).DeepCopy(),
 			PodSecurityContext:       inst.PodSecurityContext.DeepCopy(),
 			ContainerSecurityContext: inst.ContainerSecurityContext.DeepCopy(),
 			Env:                      copySlice(inst.Env),
@@ -87,6 +89,8 @@ func resolveInstances(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) ([]Grou
 		if !g.DataBearing {
 			g.VolumeSpec = nil
 			g.VPA = nil
+			g.LogStorage = nil
+			g.JournalStorage = nil
 		}
 
 		finishIdentity(cr, rs, &g)

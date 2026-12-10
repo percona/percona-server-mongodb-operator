@@ -905,6 +905,16 @@ func (in *InstanceSpec) DeepCopyInto(out *InstanceSpec) {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
+	if in.JournalStorage != nil {
+		in, out := &in.JournalStorage, &out.JournalStorage
+		*out = new(StorageSpec)
+		(*in).DeepCopyInto(*out)
+	}
+	if in.LogStorage != nil {
+		in, out := &in.LogStorage, &out.LogStorage
+		*out = new(StorageSpec)
+		(*in).DeepCopyInto(*out)
+	}
 	if in.VPA != nil {
 		in, out := &in.VPA, &out.VPA
 		*out = new(ComponentVPASpec)
