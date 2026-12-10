@@ -48,6 +48,11 @@ function apply_resourcequota() {
 		| sed "s/STORAGECLASS/${default_sc}/" \
 		| sed "s/QUOTA/${quota}/" \
 		| kubectl_bin apply -f -
+
+	local escaped_sc="${default_sc//./\\.}"
+	kubectl_bin wait resourcequota/default-storage-quota \
+		--for=jsonpath="{.status.hard.${escaped_sc}\.storageclass\.storage\.k8s\.io/requests\.storage}=${quota}" \
+		--timeout=60s
 }
 
 function wait_cluster_status() {

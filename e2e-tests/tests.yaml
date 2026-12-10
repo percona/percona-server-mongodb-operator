@@ -235,7 +235,7 @@ tests:
     groups: [backup, sharding]
 
   demand-backup-incremental-sharded-s3-compatible:
-    suites: [pr, release, minikube, backups, distro]
+    suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup, sharding]
 
