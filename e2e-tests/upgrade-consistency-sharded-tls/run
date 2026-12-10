@@ -28,17 +28,8 @@ wait_cluster() {
 wait_generation() {
 	local generation=$1
 
-	local rs0_generation cfg_generation
-	for _ in {1..60}; do
-		rs0_generation=$(kubectl_bin get statefulset "${CLUSTER}-rs0" -o jsonpath='{.metadata.generation}')
-		cfg_generation=$(kubectl_bin get statefulset "${CLUSTER}-cfg" -o jsonpath='{.metadata.generation}')
-		if [[ ${rs0_generation} -ge ${generation} && ${cfg_generation} -ge ${generation} ]]; then
-			break
-		fi
-		sleep 2
-	done
-	wait_for_sts_rollout "${CLUSTER}-rs0"
-	wait_for_sts_rollout "${CLUSTER}-cfg"
+	wait_for_sts_rollout "${CLUSTER}-rs0" "" 600 "${generation}"
+	wait_for_sts_rollout "${CLUSTER}-cfg" "" 600 "${generation}"
 	desc 'check if Pod started'
 	wait_cluster
 	compare_generation "${generation}" "statefulset" "${CLUSTER}-rs0"
