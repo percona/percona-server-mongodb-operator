@@ -6,7 +6,15 @@ test_dir=$(realpath "$(dirname "$0")")
 . "${test_dir}/../functions"
 set_debug
 
+# A part started from another directory (E2E_TEST_PART) gets its own namespace name.
+if [[ -n ${E2E_TEST_PART:-} ]]; then
+	namespace="$(basename "$test_dir")-${E2E_TEST_PART}-${RANDOM}"
+fi
+
 CLUSTER='some-name'
+
+# The upgrade path, oldest first. `make update-upgrade-consistency-test` rewrites these versions.
+VERSIONS=(1.22.0 1.23.1 1.24.0)
 
 wait_cluster() {
 	wait_for_running ${CLUSTER}-rs0 3
@@ -15,6 +23,95 @@ wait_cluster() {
 	wait_cluster_consistency ${CLUSTER}
 }
 
+# Waits until the operator has applied a change to both StatefulSets and the pods run it, then
+# checks that the change bumped their generation exactly to the expected one.
+wait_generation() {
+	local generation=$1
+
+	local rs0_generation cfg_generation
+	for _ in {1..60}; do
+		rs0_generation=$(kubectl_bin get statefulset "${CLUSTER}-rs0" -o jsonpath='{.metadata.generation}')
+		cfg_generation=$(kubectl_bin get statefulset "${CLUSTER}-cfg" -o jsonpath='{.metadata.generation}')
+		if [[ ${rs0_generation} -ge ${generation} && ${cfg_generation} -ge ${generation} ]]; then
+			break
+		fi
+		sleep 2
+	done
+	wait_for_sts_rollout "${CLUSTER}-rs0"
+	wait_for_sts_rollout "${CLUSTER}-cfg"
+	desc 'check if Pod started'
+	wait_cluster
+	compare_generation "${generation}" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
+}
+
+# Creates the cluster with the given crVersion and checks that a reconcile without changes does
+# not touch the StatefulSets.
+start_cluster() {
+	local version=$1
+	local cr_dir
+
+	desc "create first PSMDB cluster ${version} $CLUSTER"
+	cr_dir=$(mktemp -d)
+	yq eval ".spec.crVersion = \"${version}\"" "$test_dir/conf/${CLUSTER}.yml" >"${cr_dir}/${CLUSTER}.yml"
+	apply_cluster "${cr_dir}/${CLUSTER}.yml"
+	rm -rf "${cr_dir}"
+
+	desc 'check if Pod started'
+	wait_cluster
+	compare_generation "1" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "1" "statefulset" "${CLUSTER}-cfg"
+
+	# Wait for at least one reconciliation
+	sleep 20
+	wait_cluster
+	compare_generation "1" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "1" "statefulset" "${CLUSTER}-cfg"
+}
+
+upgrade_to() {
+	local version=$1
+	local generation=$2
+
+	desc "test ${version}"
+	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{"spec": {"crVersion": "'"${version}"'"}}'
+	wait_generation "${generation}"
+}
+
+# Each certificate renewal restarts the pods once, so it bumps the generation by one.
+renew_certificates() {
+	local generation=$1
+
+	renew_certificate "some-name-ssl"
+	wait_generation "$((generation + 1))"
+	renew_certificate "some-name-ssl-internal"
+	wait_generation "$((generation + 2))"
+}
+
+check_config() {
+	local version=$1
+	local generation=$2
+	local suffix="-${version//./}"
+
+	desc 'check if service and statefulset created with expected config'
+	compare_kubectl service/${CLUSTER}-rs0 "${suffix}"
+	compare_kubectl service/${CLUSTER}-cfg "${suffix}"
+	# compare_generation checks the generation, so the compare files leave it out.
+	compare_kubectl statefulset/${CLUSTER}-rs0 "${suffix}" 1
+	compare_kubectl statefulset/${CLUSTER}-cfg "${suffix}" 1
+
+	# No late change after the last step.
+	sleep 20
+	compare_generation "${generation}" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
+}
+
+# The test runs in three parts, so that none takes more than 25 minutes in CI. Each part starts a
+# new cluster:
+# - upgrade-consistency-sharded-tls: the oldest version, certificate renewals.
+# - upgrade-consistency-sharded-tls-upgrade-1 (E2E_TEST_PART=upgrade-1): oldest to middle version.
+# - upgrade-consistency-sharded-tls-upgrade-2 (E2E_TEST_PART=upgrade-2): oldest to middle to newest
+#   version, so the newest StatefulSets come from a cluster created at the oldest version.
 main() {
 	create_infra "$namespace"
 	deploy_cert_manager
@@ -24,95 +121,30 @@ main() {
 	kubectl_bin apply -f "$conf_dir/client_with_tls.yml"
 	deploy_cmctl
 
-	desc "create first PSMDB cluster 1.22.0 $CLUSTER"
-	apply_cluster "$test_dir/conf/${CLUSTER}.yml"
-
-	desc 'check if Pod started'
-	wait_cluster
-
-	compare_generation "1" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "1" "statefulset" "${CLUSTER}-cfg"
-
-	# Wait for at least one reconciliation
-	sleep 20
-	desc 'check if Pod started'
-	wait_cluster
-
-	renew_certificate "some-name-ssl"
-	sleep 20
-	wait_cluster
-	compare_generation "2" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "2" "statefulset" "${CLUSTER}-cfg"
-
-	renew_certificate "some-name-ssl-internal"
-	sleep 20
-	wait_cluster
-	compare_generation "3" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "3" "statefulset" "${CLUSTER}-cfg"
-
-	desc 'check if service and statefulset created with expected config'
-	compare_kubectl service/${CLUSTER}-rs0 "-1220"
-	compare_kubectl service/${CLUSTER}-cfg "-1220"
-	compare_kubectl statefulset/${CLUSTER}-rs0 "-1220"
-	compare_kubectl statefulset/${CLUSTER}-cfg "-1220"
-
-	desc 'test 1.23.1'
-	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{
-        "spec": {"crVersion":"1.23.1"}
-    }'
-	# Wait for at least one reconciliation
-	sleep 20
-	desc 'check if Pod started'
-	wait_cluster
-	compare_generation "4" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "4" "statefulset" "${CLUSTER}-cfg"
-
-	renew_certificate "some-name-ssl"
-	sleep 20
-	wait_cluster
-	compare_generation "5" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "5" "statefulset" "${CLUSTER}-cfg"
-
-	renew_certificate "some-name-ssl-internal"
-	sleep 20
-	wait_cluster
-	compare_generation "6" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "6" "statefulset" "${CLUSTER}-cfg"
-
-	desc 'check if service and statefulset created with expected config'
-	compare_kubectl service/${CLUSTER}-rs0 "-1231"
-	compare_kubectl service/${CLUSTER}-cfg "-1231"
-	compare_kubectl statefulset/${CLUSTER}-rs0 "-1231"
-	compare_kubectl statefulset/${CLUSTER}-cfg "-1231"
-
-	desc 'test 1.24.0'
-	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{
-        "spec": {"crVersion":"1.24.0"}
-    }'
-	# Wait for at least one reconciliation
-	sleep 20
-	desc 'check if Pod started'
-	wait_cluster
-	compare_generation "7" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "7" "statefulset" "${CLUSTER}-cfg"
-
-	renew_certificate "some-name-ssl"
-	sleep 20
-	wait_cluster
-	compare_generation "8" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "8" "statefulset" "${CLUSTER}-cfg"
-
-	renew_certificate "some-name-ssl-internal"
-	sleep 20
-	wait_cluster
-	compare_generation "9" "statefulset" "${CLUSTER}-rs0"
-	compare_generation "9" "statefulset" "${CLUSTER}-cfg"
-
-	desc 'check if service and statefulset created with expected config'
-	compare_kubectl service/${CLUSTER}-rs0 "-1240"
-	compare_kubectl service/${CLUSTER}-cfg "-1240"
-	compare_kubectl statefulset/${CLUSTER}-rs0 "-1240"
-	compare_kubectl statefulset/${CLUSTER}-cfg "-1240"
+	case "${E2E_TEST_PART:-oldest}" in
+		oldest)
+			start_cluster "${VERSIONS[0]}"
+			renew_certificates 1
+			check_config "${VERSIONS[0]}" 3
+			;;
+		upgrade-1)
+			start_cluster "${VERSIONS[0]}"
+			upgrade_to "${VERSIONS[1]}" 2
+			renew_certificates 2
+			check_config "${VERSIONS[1]}" 4
+			;;
+		upgrade-2)
+			start_cluster "${VERSIONS[0]}"
+			upgrade_to "${VERSIONS[1]}" 2
+			upgrade_to "${VERSIONS[2]}" 3
+			renew_certificates 3
+			check_config "${VERSIONS[2]}" 5
+			;;
+		*)
+			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected oldest, upgrade-1 or upgrade-2"
+			exit 1
+			;;
+	esac
 
 	destroy "$namespace"
 

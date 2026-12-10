@@ -381,7 +381,9 @@ kubectl_bin patch secret some-users --type merge --patch '{"stringData": {"PMM_S
 
 desc 'check if all 3 Pods started'
 wait_for_running $cluster-rs0 3
-sleep 90
+for component in rs0 cfg mongos; do
+	wait_for_sts_rollout "$cluster-$component" pmm-client
+done
 
 desc 'check if pmm-client container enabled'
 compare_kubectl statefulset/$cluster-rs0
@@ -425,12 +427,10 @@ desc 'check mongos metrics'
 MONGOS_POD_NAME=$(kubectl get pod -l app.kubernetes.io/component=mongos -o jsonpath="{.items[0].metadata.name}")
 get_metric_values node_boot_time_seconds $namespace-$MONGOS_POD_NAME $NEW_TOKEN bearer
 
-#wait for QAN
-sleep 90
-
 desc 'check QAN data'
-get_qan_values mongodb "dev-mongod" $NEW_TOKEN bearer
-get_qan_values mongodb "dev-mongos" $NEW_TOKEN bearer
+# QAN data shows up a minute or two after the clients start, so poll for up to 150 seconds.
+get_qan_values mongodb "dev-mongod" $NEW_TOKEN bearer 75
+get_qan_values mongodb "dev-mongos" $NEW_TOKEN bearer 75
 
 desc 'verify that the custom cluster name is configured'
 verify_custom_cluster_name $custom_cluster_name $NEW_TOKEN ${namespace}-${cluster}-mongos-0 ${namespace}-${cluster}-cfg-0 ${namespace}-${cluster}-rs0-0
@@ -445,17 +445,20 @@ for node_id in "${nodeList_from_pmm[@]}"; do
 done
 
 desc 'patch cluster to switch QAN source to mongolog'
+rs0_generation=$(kubectl_bin get statefulset "$cluster-rs0" -o jsonpath='{.metadata.generation}')
+cfg_generation=$(kubectl_bin get statefulset "$cluster-cfg" -o jsonpath='{.metadata.generation}')
 kubectl_bin patch psmdb $cluster --type=json -p='[
   {"op":"add","path":"/spec/pmm/querySource","value":"mongolog"},
   {"op":"replace","path":"/spec/pmm/mongodParams","value":"--enable-all-collectors --environment=dev-mongod-mongolog"}
 ]'
 
+wait_for_sts_rollout "$cluster-rs0" "" 600 "$((rs0_generation + 1))"
+wait_for_sts_rollout "$cluster-cfg" "" 600 "$((cfg_generation + 1))"
 wait_for_running $cluster-rs0 3
-# wait for QAN data to be collected and pushed from mongolog
-sleep 90
 
 desc 'check mongolog QAN data'
-get_qan_values mongodb "dev-mongod-mongolog" $NEW_TOKEN bearer
+# QAN data from mongolog shows up a minute or two after the restart, so poll for up to 150 seconds.
+get_qan_values mongodb "dev-mongod-mongolog" $NEW_TOKEN bearer 75
 
 kubectl_bin patch psmdb ${cluster} --type json -p='[{"op":"add","path":"/spec/pause","value":true}]'
 wait_for_delete "pod/${cluster}-mongos-0"
