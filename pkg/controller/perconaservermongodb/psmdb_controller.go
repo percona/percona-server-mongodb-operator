@@ -572,7 +572,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcileReplset(ctx context.Context, cr
 		return errors.Wrapf(err, "cleanup stale PDBs")
 	}
 
-	if err := r.reconcilePDB(ctx, cr, replset.PodDisruptionBudget, naming.RSLabels(cr, replset), replset.Name, cr.GetNamespace()); err != nil {
+	// Search (mongot) pods carry the replset labels but are not members: they
+	// must not use up the members' disruption budget.
+	if err := r.reconcilePDB(ctx, cr, replset.PodDisruptionBudget, naming.RSLabels(cr, replset), replset.Name, cr.GetNamespace(), naming.ComponentSearch); err != nil {
 		return errors.Wrapf(err, "reconcile PDB for replset %s", replset.Name)
 	}
 
@@ -2014,13 +2016,14 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePDB(
 	labels map[string]string,
 	nameSuffix string,
 	namespace string,
+	excludeComponents ...string,
 ) error {
 	if spec == nil {
 		return nil
 	}
 
 	name := fmt.Sprintf("%s-%s", cr.GetName(), nameSuffix)
-	pdb := psmdb.PodDisruptionBudget(spec, name, namespace, labels)
+	pdb := psmdb.PodDisruptionBudget(spec, name, namespace, labels, excludeComponents...)
 	if cr.CompareVersion("1.17.0") < 0 {
 		pdb.Labels = nil
 	}

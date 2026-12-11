@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +27,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -1216,4 +1219,30 @@ func TestHandleShardingToggleConditionNotInCache(t *testing.T) {
 		err := r.handleShardingToggle(ctx, c)
 		require.ErrorIs(t, err, errShardingConditionNotInCache)
 	})
+}
+
+// TestReconcilePDBExcludesSearchOnExistingPDB covers a cluster upgraded from a
+// version whose replset PDB also selected search pods: the existing PDB must
+// get the narrower selector in place.
+func TestReconcilePDBExcludesSearchOnExistingPDB(t *testing.T) {
+	t.Parallel()
+
+	cr := legacyCR(t, "pdb-cr", "pdb")
+	rs := cr.Spec.Replsets[0]
+	ls := naming.RSLabels(cr, rs)
+
+	old := psmdb.PodDisruptionBudget(rs.PodDisruptionBudget, "pdb-cr-rs0", cr.Namespace, ls)
+	r := buildFakeClient(cr, old)
+
+	require.NoError(t, r.reconcilePDB(t.Context(), cr, rs.PodDisruptionBudget, ls, rs.Name, cr.Namespace, naming.ComponentSearch))
+
+	got := new(policyv1.PodDisruptionBudget)
+	require.NoError(t, r.client.Get(t.Context(), client.ObjectKey{Namespace: cr.Namespace, Name: "pdb-cr-rs0"}, got))
+	require.Len(t, got.Spec.Selector.MatchExpressions, 1)
+	assert.Equal(t, metav1.LabelSelectorRequirement{
+		Key:      naming.LabelKubernetesComponent,
+		Operator: metav1.LabelSelectorOpNotIn,
+		Values:   []string{naming.ComponentSearch},
+	}, got.Spec.Selector.MatchExpressions[0])
+	assert.Equal(t, ls, got.Spec.Selector.MatchLabels)
 }
