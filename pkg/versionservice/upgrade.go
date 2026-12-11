@@ -3,6 +3,7 @@ package versionservice
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	v "github.com/hashicorp/go-version"
@@ -111,11 +112,26 @@ func majorUpgradeRequested(cr *api.PerconaServerMongoDB, fcv string) (upgradeReq
 }
 
 func TelemetryEnabled() bool {
-	value, ok := os.LookupEnv("DISABLE_TELEMETRY")
-	if ok {
-		return value != "true"
+	enabled, _ := telemetryEnabled()
+	return enabled
+}
+
+// ValidateTelemetryEnv returns an error if DISABLE_TELEMETRY is not a boolean.
+func ValidateTelemetryEnv() error {
+	_, err := telemetryEnabled()
+	return err
+}
+
+func telemetryEnabled() (bool, error) {
+	value := strings.TrimSpace(os.Getenv("DISABLE_TELEMETRY"))
+	if value == "" {
+		return true, nil
 	}
-	return true
+	disabled, err := strconv.ParseBool(value)
+	if err != nil {
+		return true, errors.Errorf("invalid DISABLE_TELEMETRY value %q, telemetry is enabled", value)
+	}
+	return !disabled, nil
 }
 
 func UpgradeEnabled(cr *api.PerconaServerMongoDB) bool {
