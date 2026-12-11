@@ -6,7 +6,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/pkg/errors"
@@ -23,6 +22,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 )
 
 func (r *ReconcilePerconaServerMongoDB) smartUpdate(
@@ -161,7 +161,7 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 			return errors.Wrap(err, "is pod primary")
 		}
 		if isPrimary {
-			if err := r.stepDownPrimary(ctx, cr, replset); err != nil {
+			if err := r.stepDownPrimary(ctx, cr, replset, sfs, pod); err != nil {
 				return err
 			}
 		}
@@ -222,7 +222,7 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 			return errors.Wrap(err, "is pod primary")
 		}
 		if isPrimary && missingClaims && podsMissingClaimVolumes(sfs, []corev1.Pod{pod}) {
-			if err := r.stepDownPrimary(ctx, cr, replset); err != nil {
+			if err := r.stepDownPrimary(ctx, cr, replset, sfs, pod); err != nil {
 				return err
 			}
 		} else if isPrimary {
@@ -256,7 +256,7 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 				return errors.Wrap(err, "wait primary pod ready")
 			}
 		} else {
-			if err := r.stepDownPrimary(ctx, cr, replset); err != nil {
+			if err := r.stepDownPrimary(ctx, cr, replset, sfs, primaryPod); err != nil {
 				return err
 			}
 
@@ -272,11 +272,17 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 	return nil
 }
 
-func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec) error {
+const (
+	maxStepDownLag          = 10 * time.Second
+	replicationStallTimeout = 30 * time.Second
+	secondaryCatchUpTimeout = 2 * time.Minute
+)
+
+func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec, sfs *appsv1.StatefulSet, primaryPod corev1.Pod) error {
 	log := logf.FromContext(ctx)
 
 	forceStepDown := replset.Size == 1
-	log.Info("doing step down...", "force", forceStepDown)
+	sslChanged := isSSLChanged(sfs, &primaryPod)
 
 	client, err := r.mongoClientWithRole(ctx, cr, replset, api.RoleClusterAdmin)
 	if err != nil {
@@ -290,19 +296,36 @@ func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(ctx context.Context, cr 
 		}
 	}()
 
-	err = client.StepDown(ctx, 60, forceStepDown)
-	if err != nil {
-		if strings.Contains(err.Error(), "No electable secondaries caught up") {
-			err = client.StepDown(ctx, 60, true)
-			if err != nil {
-				return errors.Wrap(err, "failed to do forced step down")
-			}
-		} else {
-			return errors.Wrap(err, "failed to do step down")
+	if !forceStepDown {
+		err := client.WaitSecondaryCatchUp(ctx, maxStepDownLag, replicationStallTimeout, secondaryCatchUpTimeout)
+		// a cert change may break replication until the primary is restarted too
+		if sslChanged && errors.Is(err, mongo.ErrReplicationStalled) {
+			log.Info("replication stalled after SSL change, doing forced step down", "reason", err.Error())
+			r.recorder.Eventf(cr, &primaryPod, corev1.EventTypeWarning, "ForcedStepDown", "StepDown",
+				"Replset %s: replication stalled after SSL change, forcing step down of %s: %v", replset.Name, primaryPod.Name, err)
+			forceStepDown = true
+		} else if err != nil {
+			r.recorder.Eventf(cr, &primaryPod, corev1.EventTypeWarning, "SecondaryNotCaughtUp", "StepDown",
+				"Replset %s: smart update postponed, primary %s is not stepped down: %v", replset.Name, primaryPod.Name, err)
+			return errors.Wrap(err, "wait secondary catch up")
 		}
 	}
 
+	log.Info("doing step down...", "force", forceStepDown, "sslChanged", sslChanged)
+	if err := client.StepDown(ctx, 60, forceStepDown); err != nil {
+		return errors.Wrap(err, "failed to do step down")
+	}
+
 	return nil
+}
+
+func isSSLChanged(sfs *appsv1.StatefulSet, pod *corev1.Pod) bool {
+	for _, key := range []string{naming.AnnotationSSLHash, naming.AnnotationSSLInternalHash} {
+		if sfs.Spec.Template.Annotations[key] != pod.Annotations[key] {
+			return true
+		}
+	}
+	return false
 }
 
 // smartUpdateBlocked reports whether a PVC shrink, backup or PBM job forbids restarting pods.
