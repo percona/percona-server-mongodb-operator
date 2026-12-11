@@ -289,64 +289,58 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcilePhysicalRestore(
 	}
 
 	if status.State == psmdbv1.RestoreStateReady {
-		replsets := cluster.Spec.Replsets
-		if cluster.Spec.Sharding.Enabled {
-			replsets = append(replsets, cluster.Spec.Sharding.ConfigsvrReplSet)
+		if err := r.deleteStatefulSetsForPhysicalRestore(ctx, cluster); err != nil {
+			return status, err
 		}
-
-		for _, rs := range replsets {
-			toDelete := []string{naming.MongodStatefulSetName(cluster, rs)}
-
-			if rs.NonVoting.Enabled {
-				toDelete = append(toDelete, naming.NonVotingStatefulSetName(cluster, rs))
-			}
-			if rs.Hidden.Enabled {
-				toDelete = append(toDelete, naming.HiddenStatefulSetName(cluster, rs))
-			}
-			if rs.Arbiter.Enabled {
-				toDelete = append(toDelete, naming.ArbiterStatefulSetName(cluster, rs))
-			}
-			if cluster.IsSearchEnabled() && rs.ClusterRole != api.ClusterRoleConfigSvr {
-				toDelete = append(toDelete, naming.SearchStatefulSetName(cluster, rs))
-			}
-
-			for _, stsName := range toDelete {
-				log.Info("Deleting statefulset", "statefulset", stsName)
-
-				sts := appsv1.StatefulSet{
-					Name:      stsName,
-					Namespace: cluster.Namespace,
-				}
-
-				if err := r.client.Delete(ctx, &sts); err != nil {
-					return status, errors.Wrapf(err, "delete statefulset %s", stsName)
-				}
-			}
+		if err := r.ensureResyncPBMStorage(ctx, cluster); err != nil {
+			return status, err
 		}
-
-		err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-			c := &psmdbv1.PerconaServerMongoDB{}
-			err := r.client.Get(ctx, types.NamespacedName{Name: cluster.Name, Namespace: cluster.Namespace}, c)
-			if err != nil {
-				return err
-			}
-
-			orig := c.DeepCopy()
-
-			if c.Annotations == nil {
-				c.Annotations = make(map[string]string)
-			}
-			c.Annotations[psmdbv1.AnnotationResyncPBM] = "true"
-
-			return r.client.Patch(ctx, c, client.MergeFrom(orig))
-		})
-		if err != nil {
-			return status, errors.Wrapf(err, "annotate psmdb/%s for PBM resync", cluster.Name)
-		}
-
 	}
 
 	return status, nil
+}
+
+// deleteStatefulSetsForPhysicalRestore deletes the statefulsets of the restored
+// cluster so the cluster controller recreates them without the restore containers.
+// It annotates the cluster for the restore bootstrap first.
+func (r *ReconcilePerconaServerMongoDBRestore) deleteStatefulSetsForPhysicalRestore(ctx context.Context, cluster *psmdbv1.PerconaServerMongoDB) error {
+	if err := r.annotateRestoreBootstrap(ctx, cluster); err != nil {
+		return err
+	}
+
+	log := logf.FromContext(ctx)
+
+	for _, rs := range cluster.GetAllReplsets() {
+		toDelete := []string{naming.MongodStatefulSetName(cluster, rs)}
+
+		if rs.NonVoting.Enabled {
+			toDelete = append(toDelete, naming.NonVotingStatefulSetName(cluster, rs))
+		}
+		if rs.Hidden.Enabled {
+			toDelete = append(toDelete, naming.HiddenStatefulSetName(cluster, rs))
+		}
+		if rs.Arbiter.Enabled {
+			toDelete = append(toDelete, naming.ArbiterStatefulSetName(cluster, rs))
+		}
+		if cluster.IsSearchEnabled() && rs.ClusterRole != api.ClusterRoleConfigSvr {
+			toDelete = append(toDelete, naming.SearchStatefulSetName(cluster, rs))
+		}
+
+		for _, stsName := range toDelete {
+			log.Info("Deleting statefulset", "statefulset", stsName)
+
+			sts := appsv1.StatefulSet{
+				Name:      stsName,
+				Namespace: cluster.Namespace,
+			}
+
+			if err := r.client.Delete(ctx, &sts); err != nil {
+				return errors.Wrapf(err, "delete statefulset %s", stsName)
+			}
+		}
+	}
+
+	return nil
 }
 
 // updateStatefulSetForPhysicalRestore updates the StatefulSet to prepare it for a physical restore of PerconaServerMongoDB.
