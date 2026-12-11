@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
@@ -108,6 +109,11 @@ func newReconciler(ctx context.Context, mgr manager.Manager) (reconcile.Reconcil
 
 	mgr.GetLogger().Info("server version", "platform", sv.String(), "version", sv.Info)
 
+	dc, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
+	if err != nil {
+		return nil, errors.Wrap(err, "create discovery client")
+	}
+
 	initImage, err := getOperatorPodImage(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get operator pod image")
@@ -134,6 +140,7 @@ func newReconciler(ctx context.Context, mgr manager.Manager) (reconcile.Reconcil
 		initImage: initImage,
 
 		clientcmd: cli,
+		discovery: dc,
 	}, nil
 }
 
@@ -220,6 +227,8 @@ type ReconcilePerconaServerMongoDB struct {
 
 	crons                 CronRegistry
 	clientcmd             ClientCmd
+	discovery             discovery.DiscoveryInterfaceWithContext
+	podsResize            podsResizeCache
 	serverVersion         *version.ServerVersion
 	reconcileIn           time.Duration
 	mongoClientProvider   MongoClientProvider
@@ -354,7 +363,9 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 	}
 
 	if err := r.secretProviderHandler.Update(ctx, r.client, cr); err != nil {
-		if pkgSecret.IsCriticalErr(err) {
+		// Provider resources (service account, secrets) may already be gone
+		// in a terminating namespace; that must not block the finalizers.
+		if pkgSecret.IsCriticalErr(err) && cr.DeletionTimestamp == nil {
 			return reconcile.Result{}, errors.Wrap(err, "update secret providers")
 		}
 		log.Error(err, "failed update secret providers")
@@ -529,7 +540,7 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 		return reconcile.Result{}, errors.Wrap(err, "schedule telemetry job")
 	}
 
-	err = r.reconcilePBM(ctx, cr)
+	err = r.reconcilePBM(ctx, cr, clusterStatus)
 	if err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "reconcile PBM")
 	}
