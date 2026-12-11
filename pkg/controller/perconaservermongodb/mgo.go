@@ -52,12 +52,35 @@ func defaultRWConcern(cr *api.PerconaServerMongoDB) (string, string, int) {
 	return readConcern, writeConcernW, writeConcernWTimeout
 }
 
-// isUnsafePSA reports whether the topology is a primary-secondary-
-// arbiter: two data-bearing voters and an arbiter, and nothing else.
+// isUnsafePSA reports whether the topology is an unsafe primary-secondary-
+// arbiter, for which votes are left even and the arbiter is dropped while only
+// one data member votes.
+//
+// A replset under the implicit vote policy (legacy, or instances[] made only of
+// reserved names without rsConfig) keeps the rule it always had: two mongod
+// members, one arbiter and no nonVoting group, with hidden members not taken
+// into account. Changing it would reconfigure the votes of an existing cluster
+// on upgrade. Under the explicit policy there is no such history, so the
+// replset is a PSA when it has exactly two data-bearing voters, one arbiter and
+// no non-voting member.
 func isUnsafePSA(cr *api.PerconaServerMongoDB, set *membergroup.Set) bool {
 	if !cr.Spec.Unsafe.ReplsetSize {
 		return false
 	}
+
+	if set.GetPolicy() == membergroup.PolicyImplicit {
+		mongod, ok := set.GetByName(naming.GroupMongod)
+		if !ok || mongod.Replicas != 2 {
+			return false
+		}
+		arbiter, ok := set.GetByName(naming.GroupArbiter)
+		if !ok || arbiter.Replicas != 1 {
+			return false
+		}
+		_, hasNonVoting := set.GetByName(naming.GroupNonVoting)
+		return !hasNonVoting
+	}
+
 	return set.GetDataBearingVoterCount() == 2 &&
 		set.GetArbiterMemberCount() == 1 &&
 		set.GetNonVotingMemberCount() == 0

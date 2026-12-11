@@ -832,11 +832,49 @@ func TestIsUnsafePSA(t *testing.T) {
 			unsafe: true, want: false,
 		},
 		{
-			name: "hidden members take it out of PSA",
+			// As on main: hidden members are not taken into account, so an
+			// existing cluster's votes don't change on upgrade.
+			name: "hidden members don't take a legacy replset out of PSA",
 			legacy: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.Replsets[0].Size = new(int32(2))
 				cr.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
-				cr.Spec.Replsets[0].Hidden = api.HiddenSpec{Enabled: true, Size: 2}
+				cr.Spec.Replsets[0].Hidden = api.HiddenSpec{Enabled: true, Size: 2, VolumeSpec: memberVol()}
+			},
+			unsafe: true, want: true,
+		},
+		{
+			name: "one mongod member, an arbiter and a hidden member is not a PSA",
+			legacy: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].Size = new(int32(1))
+				cr.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
+				cr.Spec.Replsets[0].Hidden = api.HiddenSpec{Enabled: true, Size: 1, VolumeSpec: memberVol()}
+			},
+			unsafe: true, want: false,
+		},
+		{
+			name: "an enabled nonvoting block takes it out of PSA even with no members",
+			legacy: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].Size = new(int32(2))
+				cr.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
+				cr.Spec.Replsets[0].NonVoting = api.NonVotingSpec{Enabled: true, Size: 0, VolumeSpec: memberVol()}
+			},
+			unsafe: true, want: false,
+		},
+		{
+			name: "reserved-name instances with a hidden group match their legacy twin",
+			instances: []api.InstanceSpec{
+				{Name: "mongod", Replicas: 2, VolumeSpec: memberVol()},
+				{Name: "arbiter", Replicas: 1},
+				{Name: "hidden", Replicas: 1, VolumeSpec: memberVol()},
+			},
+			unsafe: true, want: true,
+		},
+		{
+			name: "custom-name instances count a hidden voter",
+			instances: []api.InstanceSpec{
+				data("hot", 2), arbiter("arb", 1),
+				{Name: "backup", Replicas: 1, VolumeSpec: memberVol(),
+					RSConfig: &api.MemberConfigSpec{Hidden: new(true), Votes: new(int32(1)), Priority: new(int32(0))}},
 			},
 			unsafe: true, want: false,
 		},
