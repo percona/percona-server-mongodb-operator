@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -391,7 +392,7 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 		return reconcile.Result{}, err
 	}
 
-	isDownscale, err := r.safeDownscale(ctx, cr)
+	_, err = r.safeDownscale(ctx, cr)
 	if err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "safe downscale")
 	}
@@ -491,12 +492,11 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 		return reconcile.Result{}, errors.Wrap(err, "failed to set FCV")
 	}
 
-	// clean orphan PVCs if downscale
-	if isDownscale {
-		err = r.deleteOrphanPVCs(ctx, cr)
-		if err != nil {
-			return reconcile.Result{}, fmt.Errorf("failed to delete orphan PVCs: %v", err)
-		}
+	// The PVCs of pods a scale-down removed are cleaned up once those pods are
+	// gone, which can be a few reconciles after the scale-down itself.
+	err = r.deleteOrphanPVCs(ctx, cr)
+	if err != nil {
+		return reconcile.Result{}, fmt.Errorf("failed to delete orphan PVCs: %v", err)
 	}
 
 	err = r.reconcileCustomUsers(ctx, cr)
@@ -1110,46 +1110,104 @@ func (r *ReconcilePerconaServerMongoDB) ensureSecurityKey(ctx context.Context, c
 	return created, nil
 }
 
+// deleteOrphanPVCs deletes the PVCs of member pods a scale-down removed, when
+// the CR opts in with the delete-psmdb-pvc finalizer.
+//
+// A PVC is deleted only when nothing can bring its pod back: it belongs to a
+// data-bearing group's StatefulSet, its ordinal is at or above both the
+// group's desired replicas and the StatefulSet's current replicas, and that
+// pod no longer exists. Other groups, other replsets and pods that are only
+// missing for a moment (a restart, an eviction) are never touched. A group
+// whose StatefulSet is gone or being shrunk is skipped: it is being recreated
+// and its pods and PVCs are in flux.
 func (r *ReconcilePerconaServerMongoDB) deleteOrphanPVCs(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	log := logf.FromContext(ctx)
+
+	optedIn := false
 	for _, f := range cr.GetFinalizers() {
 		switch f {
 		case "delete-psmdb-pvc":
-			logf.FromContext(ctx).Info("The value delete-psmdb-pvc is deprecated and will be deleted in 1.20.0. Use percona.com/delete-psmdb-pvc instead")
-			fallthrough
+			log.Info("The value delete-psmdb-pvc is deprecated and will be deleted in 1.20.0. Use percona.com/delete-psmdb-pvc instead")
+			optedIn = true
 		case naming.FinalizerDeletePVC:
-			memberPVCs, err := r.getMemberPVCs(ctx, cr)
-			if err != nil {
-				return err
-			}
-			memberPods, err := r.getMemberPods(ctx, cr)
-			if err != nil {
-				return err
-			}
-			memberPodsMap := make(map[string]bool, len(memberPods.Items))
-			for _, pod := range memberPods.Items {
-				memberPodsMap[pod.Name] = true
-			}
-			for _, pvc := range memberPVCs.Items {
-				for _, claimName := range []string{psmdbconfig.MongodDataVolClaimName, psmdbconfig.MongodLogVolClaimName, psmdbconfig.MongodJournalVolClaimName} {
-					after, ok := strings.CutPrefix(pvc.Name, claimName+"-")
-					if !ok {
-						continue
-					}
+			optedIn = true
+		}
+	}
+	if !optedIn {
+		return nil
+	}
 
-					podName := after
-					if _, ok := memberPodsMap[podName]; !ok {
-						// remove the orphan pvc
-						logf.FromContext(ctx).Info("remove orphan pvc", "pvc", pvc.Name)
-						err := r.client.Delete(ctx, &pvc)
-						if err != nil {
-							return errors.Wrapf(err, "failed to delete PVC %s", pvc.Name)
-						}
-					}
-					break
-				}
+	for _, rs := range cr.GetAllReplsets() {
+		set, err := membergroup.Resolve(cr, rs)
+		if err != nil {
+			return errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
+		}
+
+		for _, group := range set.GetDataBearing() {
+			if err := r.deleteGroupOrphanPVCs(ctx, cr, group); err != nil {
+				return errors.Wrapf(err, "group %s of replset %s", group.Name, rs.Name)
 			}
 		}
 	}
+
+	return nil
+}
+
+func (r *ReconcilePerconaServerMongoDB) deleteGroupOrphanPVCs(ctx context.Context, cr *api.PerconaServerMongoDB, group membergroup.Group) error {
+	log := logf.FromContext(ctx)
+
+	sts := new(appsv1.StatefulSet)
+	if err := r.client.Get(ctx, types.NamespacedName{Name: group.STSName, Namespace: cr.Namespace}, sts); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if sts.Spec.Replicas == nil {
+		return nil
+	}
+	if _, ok := cr.GetPVCShrinkState(sts.Name); ok {
+		return nil
+	}
+
+	floor := max(*sts.Spec.Replicas, group.Replicas)
+
+	pvcs := new(corev1.PersistentVolumeClaimList)
+	if err := r.client.List(ctx, pvcs, &client.ListOptions{
+		Namespace:     cr.Namespace,
+		LabelSelector: labels.SelectorFromSet(group.Labels),
+	}); err != nil {
+		return errors.Wrap(err, "list pvcs")
+	}
+
+	claims := []string{psmdbconfig.MongodDataVolClaimName, psmdbconfig.MongodLogVolClaimName, psmdbconfig.MongodJournalVolClaimName}
+	for i := range pvcs.Items {
+		pvc := &pvcs.Items[i]
+
+		for _, claimName := range claims {
+			podName, ok := pvcPodName(claimName, pvc.Name, sts)
+			if !ok {
+				continue
+			}
+
+			ordinal, err := strconv.Atoi(strings.TrimPrefix(podName, sts.Name+"-"))
+			if err != nil || int32(ordinal) < floor {
+				break
+			}
+
+			err = r.client.Get(ctx, types.NamespacedName{Name: podName, Namespace: cr.Namespace}, new(corev1.Pod))
+			if err == nil {
+				break
+			}
+			if !k8serrors.IsNotFound(err) {
+				return errors.Wrapf(err, "get pod %s", podName)
+			}
+
+			log.Info("remove orphan pvc", "pvc", pvc.Name, "statefulset", sts.Name, "replicas", floor)
+			if err := r.client.Delete(ctx, pvc); client.IgnoreNotFound(err) != nil {
+				return errors.Wrapf(err, "failed to delete PVC %s", pvc.Name)
+			}
+			break
+		}
+	}
+
 	return nil
 }
 

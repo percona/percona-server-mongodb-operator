@@ -39,12 +39,6 @@ func labelledPod(cr *api.PerconaServerMongoDB, name string, ls map[string]string
 	return &corev1.Pod{Name: name, Namespace: cr.Namespace, Labels: ls}
 }
 
-func labelledPVC(cr *api.PerconaServerMongoDB, name string, ls map[string]string) *corev1.PersistentVolumeClaim {
-	return &corev1.PersistentVolumeClaim{
-		Name: name, Namespace: cr.Namespace, Labels: ls,
-	}
-}
-
 func stsNames(list appsv1.StatefulSetList) []string {
 	out := make([]string, 0, len(list.Items))
 	for i := range list.Items {
@@ -54,14 +48,6 @@ func stsNames(list appsv1.StatefulSetList) []string {
 }
 
 func podNames(list corev1.PodList) []string {
-	out := make([]string, 0, len(list.Items))
-	for i := range list.Items {
-		out = append(out, list.Items[i].Name)
-	}
-	return out
-}
-
-func pvcNames(list corev1.PersistentVolumeClaimList) []string {
 	out := make([]string, 0, len(list.Items))
 	for i := range list.Items {
 		out = append(out, list.Items[i].Name)
@@ -238,7 +224,7 @@ func TestIsReadyDataBearingPod(t *testing.T) {
 	})
 }
 
-func TestGetMemberPodsAndPVCs(t *testing.T) {
+func TestGetMemberPods(t *testing.T) {
 	ctx := t.Context()
 
 	cr := legacyCR(t, "gt-cr", "gt", func(c *api.PerconaServerMongoDB) {
@@ -254,10 +240,6 @@ func TestGetMemberPodsAndPVCs(t *testing.T) {
 		labelledPod(cr, "gt-cr-rs0-search-0", naming.SearchLabels(cr, rs)),
 		// cluster label but no replset label: not a member workload
 		labelledPod(cr, "gt-cr-stray", naming.ClusterLabels(cr)),
-
-		labelledPVC(cr, "mongod-data-gt-cr-rs0-0", naming.RSLabels(cr, rs)),
-		labelledPVC(cr, "mongod-data-gt-cr-cfg-0", naming.RSLabels(cr, cfg)),
-		labelledPVC(cr, "data-gt-cr-rs0-search-0", naming.SearchLabels(cr, rs)),
 	}
 
 	r := buildFakeClient(append(objs, cr)...)
@@ -266,8 +248,4 @@ func TestGetMemberPodsAndPVCs(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"gt-cr-rs0-0", "gt-cr-cfg-0"}, podNames(pods))
 
-	pvcs, err := r.getMemberPVCs(ctx, cr)
-	require.NoError(t, err)
-	assert.ElementsMatch(t,
-		[]string{"mongod-data-gt-cr-rs0-0", "mongod-data-gt-cr-cfg-0"}, pvcNames(pvcs))
 }

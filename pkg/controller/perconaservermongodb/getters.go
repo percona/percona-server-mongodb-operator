@@ -178,28 +178,6 @@ func (r *ReconcilePerconaServerMongoDB) getAllPVCs(ctx context.Context, cr *api.
 	return list, err
 }
 
-// getMemberPVCs returns the persistent volume claims of every member group of
-// every replica set the cluster has volumes for.
-func (r *ReconcilePerconaServerMongoDB) getMemberPVCs(ctx context.Context, cr *api.PerconaServerMongoDB) (corev1.PersistentVolumeClaimList, error) {
-	out := corev1.PersistentVolumeClaimList{}
-
-	pvcs := corev1.PersistentVolumeClaimList{}
-	if err := r.client.List(ctx, &pvcs, &client.ListOptions{
-		Namespace:     cr.Namespace,
-		LabelSelector: labels.SelectorFromSet(naming.ClusterLabels(cr)),
-	}); err != nil {
-		return out, errors.Wrap(err, "list pvcs")
-	}
-
-	for i := range pvcs.Items {
-		if isMemberWorkload(pvcs.Items[i].Labels) {
-			out.Items = append(out.Items, pvcs.Items[i])
-		}
-	}
-
-	return out, nil
-}
-
 // getMemberStatefulsets returns every member workload of a replica set: all
 // groups, including retiring ones. mongos and search are excluded — they are
 // not members and must never enter member counts or member cleanup.
