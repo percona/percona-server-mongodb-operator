@@ -1797,6 +1797,38 @@ func TestApplyMemberConfig(t *testing.T) {
 			wantErr: "voting members",
 		},
 		{
+			// h0 is the primary and the only member losing a vote, at the
+			// ceiling. Setting it aside leaves only h7's addition (8 voters),
+			// so it has to be handed over before anything else can move.
+			name: "at the voter ceiling a primary losing its vote is handed over first",
+			live: members8(7),
+			desired: func() mongo.ConfigMembers {
+				d := members8(7)
+				d[0] = dbm(0, "h0", 0, 0)
+				d[7] = dbm(7, "h7", 1, 2)
+				return d
+			}(),
+			primary:      "h0",
+			want:         members8(7),
+			wantPending:  true,
+			wantStepDown: true,
+		},
+		{
+			// Even with the primary included nothing can move: h0 only loses
+			// its priority, and h7's addition would make 8 voters.
+			name: "a request with no legal order still errors when the primary needs a handover",
+			live: members8(7),
+			desired: func() mongo.ConfigMembers {
+				d := members8(7)
+				d[0] = dbm(0, "h0", 1, 0)
+				d[7] = dbm(7, "h7", 1, 2)
+				return d
+			}(),
+			primary: "h0",
+			want:    members8(7),
+			wantErr: "voting members",
+		},
+		{
 			name:        "second pass converges the remaining vote",
 			live:        mongo.ConfigMembers{dbm(0, "h0", 1, 2), dbm(1, "h1", 1, 2), dbm(2, "h2", 1, 2)},
 			desired:     mongo.ConfigMembers{dbm(0, "h0", 1, 2), dbm(1, "h1", 0, 0), dbm(2, "h2", 0, 0)},
@@ -1943,6 +1975,47 @@ func TestApplyMemberConfig(t *testing.T) {
 			assert.Equal(t, c.want, live, "live config after the call")
 		})
 	}
+}
+
+// TestApplyMemberConfigHandsOverPrimaryAtCeiling follows a vote moving from the
+// primary to a non-voting member at the voter ceiling over several passes,
+// with the primary handed over as the operator would do it.
+func TestApplyMemberConfigHandsOverPrimaryAtCeiling(t *testing.T) {
+	t.Parallel()
+
+	live := members8(7)
+	desired := members8(7)
+	desired[0] = dbm(0, "h0", 0, 0)
+	desired[7] = dbm(7, "h7", 1, 2)
+
+	voters := func(m mongo.ConfigMembers) int {
+		n := 0
+		for _, member := range m {
+			if member.Votes > 0 {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Pass 1: h0 is the primary. Nothing changes; it must step down.
+	changed, pending, stepDown, err := live.ApplyMemberConfig(t.Context(), desired, "h0")
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assert.True(t, pending)
+	assert.True(t, stepDown)
+
+	// After the step-down h1 is the primary. Pass 2 removes h0's vote first
+	// (at the ceiling), pass 3 adds h7's.
+	for pass := 2; pass <= 3; pass++ {
+		changed, pending, stepDown, err = live.ApplyMemberConfig(t.Context(), desired, "h1")
+		require.NoError(t, err, "pass %d", pass)
+		assert.True(t, changed, "pass %d", pass)
+		assert.False(t, stepDown, "pass %d", pass)
+		assert.LessOrEqual(t, voters(live), mongo.MaxVotingMembers, "pass %d", pass)
+	}
+	assert.False(t, pending, "converged")
+	assert.Equal(t, desired, live)
 }
 
 func TestConfigAuthSource(t *testing.T) {

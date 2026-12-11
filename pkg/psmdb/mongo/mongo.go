@@ -1489,6 +1489,16 @@ func (m *ConfigMembers) ApplyMemberConfig(
 	}
 
 	voteIdx, voteBlocked := m.nextVoteChange(desired, skipHost)
+	if voteBlocked && skipHost != "" {
+		// Setting the primary aside can be what leaves no legal move: at the
+		// voter ceiling a vote has to be removed first, and the primary may be
+		// the only member losing one. If its own change is a legal next step,
+		// hand the primary over first and apply that change once it is a
+		// secondary, instead of failing every pass without stepping it down.
+		if _, blockedAnyway := m.nextVoteChange(desired, ""); !blockedAnyway {
+			voteIdx, voteBlocked = -1, false
+		}
+	}
 	if voteBlocked {
 		return false, false, false, errors.Errorf(
 			"replset config has %d voting members and the requested votes changes "+
