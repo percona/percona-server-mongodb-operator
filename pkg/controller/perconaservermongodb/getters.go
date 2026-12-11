@@ -253,8 +253,12 @@ func (r *ReconcilePerconaServerMongoDB) getEligibleMemberPod(
 		}
 	}
 
-	return nil, nil, errors.Errorf("no eligible member pod in replset %s", rs.Name)
+	return nil, nil, errors.Wrapf(errNoEligibleMemberPod, "replset %s", rs.Name)
 }
+
+// errNoEligibleMemberPod is returned by getEligibleMemberPod when no pod of
+// the replset passes the check, as opposed to an error reading the pods.
+var errNoEligibleMemberPod = errors.New("no eligible member pod")
 
 func IsReadyDataBearingPod(group membergroup.Group, pod *corev1.Pod) bool {
 	return group.DataBearing &&

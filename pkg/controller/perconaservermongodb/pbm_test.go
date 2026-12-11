@@ -1,6 +1,10 @@
 package perconaservermongodb
 
 import (
+	"context"
+	"fmt"
+	"io"
+	"maps"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -11,16 +15,19 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/storage/gcs"
 	"github.com/percona/percona-backup-mongodb/pbm/storage/mio"
 	"github.com/percona/percona-backup-mongodb/pbm/storage/s3"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
-	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
@@ -788,60 +795,167 @@ func (s *recordingLogSink) WithValues(...any) logr.LogSink { return s }
 
 func (s *recordingLogSink) WithName(string) logr.LogSink { return s }
 
-func TestReconcileBackupVersionNoReadyPods(t *testing.T) {
+func TestReconcileBackupVersion(t *testing.T) {
+	t.Parallel()
+
 	const (
-		ns     = "test-ns"
-		crName = "some-name"
-		rsName = "rs0"
+		ns       = "test-ns"
+		newImage = "percona/percona-backup-mongodb:new"
+		oldImage = "percona/percona-backup-mongodb:old"
 	)
 
-	newCR := func() *psmdbv1.PerconaServerMongoDB {
-		return &psmdbv1.PerconaServerMongoDB{
-			Name: crName, Namespace: ns,
-			Spec: psmdbv1.PerconaServerMongoDBSpec{
-				Backup: psmdbv1.BackupSpec{
-					Enabled: true,
-					Image:   "percona/percona-backup-mongodb:latest",
-				},
-				Replsets: []*psmdbv1.ReplsetSpec{{Name: rsName, Size: new(int32(3))}},
-			},
-			Status: psmdbv1.PerconaServerMongoDBStatus{Ready: 1},
-		}
+	// podState is one member pod: its ordinal, the StatefulSet revision and
+	// backup image it runs, and whether it is ready or terminating.
+	type podState struct {
+		ordinal     int
+		revision    string
+		image       string
+		notReady    bool
+		terminating bool
 	}
+	upToDate := func(ordinal int) podState { return podState{ordinal: ordinal, revision: "new", image: newImage} }
+	stale := func(ordinal int) podState { return podState{ordinal: ordinal, revision: "old", image: oldImage} }
 
 	tests := map[string]struct {
-		pods func(cr *psmdbv1.PerconaServerMongoDB) []client.Object
+		instances []psmdbv1.InstanceSpec
+		pods      map[string][]podState // group name -> pods
+		listErr   bool
+		// wantPod is the pod the version must be read from; empty means
+		// none qualifies and nothing is read.
+		wantPod string
+		wantErr string
 	}{
-		"no pods": {
-			pods: func(*psmdbv1.PerconaServerMongoDB) []client.Object { return nil },
+		"no pods": {},
+		"a pod that is not ready": {
+			pods: map[string][]podState{naming.GroupMongod: {{ordinal: 0, revision: "new", image: newImage, notReady: true}}},
 		},
-		"pod is not ready": {
-			pods: func(cr *psmdbv1.PerconaServerMongoDB) []client.Object {
-				return []client.Object{&corev1.Pod{
-					Name:      crName + "-" + rsName + "-0",
-					Namespace: ns,
-					Labels:    naming.RSLabels(cr, cr.Spec.Replsets[0]),
-					Status:    corev1.PodStatus{Phase: corev1.PodPending},
-				}}
+		"a rollout reads the first updated pod, not the first pod": {
+			pods:    map[string][]podState{naming.GroupMongod: {stale(0), stale(1), upToDate(2)}},
+			wantPod: "some-name-rs0-2",
+		},
+		"no pod updated yet": {
+			pods: map[string][]podState{naming.GroupMongod: {stale(0), stale(1), stale(2)}},
+		},
+		"a terminating pod is skipped": {
+			pods: map[string][]podState{naming.GroupMongod: {
+				{ordinal: 0, revision: "new", image: newImage, terminating: true}, upToDate(1),
+			}},
+			wantPod: "some-name-rs0-1",
+		},
+		"an instance group": {
+			instances: []psmdbv1.InstanceSpec{voting("hot", 1), voting("cold", 1)},
+			pods: map[string][]podState{
+				"cold": {stale(0)},
+				"hot":  {upToDate(0)},
 			},
+			wantPod: "some-name-rs0-hot-0",
+		},
+		"an error listing pods is returned": {
+			pods:    map[string][]podState{naming.GroupMongod: {upToDate(0)}},
+			listErr: true,
+			wantErr: "find a pod to read the pbm-agent version",
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			cr := newCR()
-			sts := psmdb.NewStatefulSet(naming.MongodStatefulSetName(cr, cr.Spec.Replsets[0]), ns)
+			t.Parallel()
 
-			r := buildFakeClient(append(tt.pods(cr), cr, sts)...)
+			withBackup := func(cr *psmdbv1.PerconaServerMongoDB) {
+				cr.Spec.Backup.Enabled = true
+				cr.Spec.Backup.Image = newImage
+			}
+			var cr *psmdbv1.PerconaServerMongoDB
+			if tt.instances != nil {
+				cr = instanceCR(t, "some-name", ns, tt.instances, unsafeSize, withBackup)
+			} else {
+				cr = legacyCR(t, "some-name", ns, withBackup)
+			}
+			cr.Status.Ready = 1
+			rs := cr.Spec.Replsets[0]
+
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+
+			objs := []client.Object{cr}
+			for _, g := range set.GetDataBearing() {
+				sts := groupSTS(cr, rs, g, g.Replicas, g.Replicas)
+				sts.Status.UpdateRevision = "new"
+				objs = append(objs, sts)
+
+				for _, p := range tt.pods[g.Name] {
+					pod := &corev1.Pod{
+						Name:      fmt.Sprintf("%s-%d", g.STSName, p.ordinal),
+						Namespace: ns,
+						Labels:    maps.Clone(g.Labels),
+						Spec: corev1.PodSpec{Containers: []corev1.Container{
+							{Name: g.ContainerName},
+							{Name: naming.ContainerBackupAgent, Image: p.image},
+						}},
+						Status: corev1.PodStatus{
+							Phase: corev1.PodRunning,
+							ContainerStatuses: []corev1.ContainerStatus{
+								{Name: g.ContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+								{Name: naming.ContainerBackupAgent, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+							},
+							Conditions: []corev1.PodCondition{
+								{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+								{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+							},
+						},
+					}
+					pod.Labels["controller-revision-hash"] = p.revision
+					if p.notReady {
+						pod.Status.Phase = corev1.PodPending
+					}
+					if p.terminating {
+						pod.DeletionTimestamp = new(metav1.Now())
+						pod.Finalizers = []string{"test/keep"}
+					}
+					objs = append(objs, pod)
+				}
+			}
+
+			r := buildFakeClient(objs...)
+			if tt.listErr {
+				r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if _, ok := list.(*corev1.PodList); ok {
+							return errors.New("etcd unavailable")
+						}
+						return c.List(ctx, list, opts...)
+					},
+				})
+			}
+			var execPod string
+			r.clientcmd = &mockClientCmd{execFunc: func(_ context.Context, pod *corev1.Pod, container string, _ []string, _ io.Reader, _, stderr io.Writer, _ bool) error {
+				execPod = pod.Name
+				assert.Equal(t, naming.ContainerBackupAgent, container)
+				_, _ = stderr.Write([]byte("2.15.0\n"))
+				return nil
+			}}
 
 			sink := new(recordingLogSink)
 			ctx := logf.IntoContext(t.Context(), logr.New(sink))
 
-			require.NoError(t, r.reconcileBackupVersion(ctx, cr))
-
+			err = r.reconcileBackupVersion(ctx, cr)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
 			assert.Empty(t, sink.errors, "a missing backup agent is not an error")
-			assert.Equal(t, []recordedLog{{level: 1, msg: "no pod available to read the pbm-agent version"}}, sink.infos)
-			assert.Empty(t, cr.Status.BackupVersion)
+
+			if tt.wantPod == "" {
+				assert.Empty(t, execPod, "no pod qualifies, nothing is read")
+				assert.Contains(t, sink.infos, recordedLog{level: 1, msg: "no pod available to read the pbm-agent version"})
+				assert.Empty(t, cr.Status.BackupVersion)
+				return
+			}
+			assert.Equal(t, tt.wantPod, execPod)
+			assert.Equal(t, "2.15.0", cr.Status.BackupVersion)
+			assert.Equal(t, newImage, cr.Status.BackupImage)
 		})
 	}
 }
