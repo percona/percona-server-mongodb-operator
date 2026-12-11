@@ -139,7 +139,6 @@ jobs:
             --model us.anthropic.claude-opus-5-5
             --max-budget-usd ${{ vars.AI_REVIEW_MAX_USD || '15' }}
             --allowedTools "Read,Glob,Grep,Agent,Write,Edit,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh api:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(go build:*),Bash(go vet:*),Bash(go test:*),Bash(make test),Bash(make py-check),Bash(curl -s https://perconadev.atlassian.net/rest/api/3/issue/*),Bash(curl -s \"https://perconadev.atlassian.net/rest/api/3/issue/*)"
-            --disallowedTools "Bash(git push:*)"
 
       - name: Write the run summary
         if: always()
