@@ -1,6 +1,6 @@
 # QA
 
-Last verified: 2026-11-25
+Last verified: 2026-12-10
 
 Rules for test code wherever it lives: e2e tests, golden files, CI test
 selection, the scripts and `make` targets that run tests, and Go tests.
@@ -48,6 +48,14 @@ Each item is a Major finding when missing, unless marked otherwise.
 
 - Every wait has a ceiling and fails with the expected and the last seen
   value. An unbounded loop is Critical: it hangs until the Jenkins timeout.
+  A loop that reaches its ceiling without its condition and goes on to the
+  next step (`for _ in {1..60}; do ... && break; sleep 2; done`) waits for
+  nothing: a ceiling alone is not enough, the loop fails.
+- A wait uses the helper that already waits for the same thing
+  (`wait_for_running`, `wait_cluster_consistency` and the other `wait_*`
+  functions in `e2e-tests/functions`, `wait_cr_state` and the other waits in
+  `e2e-tests/lib`) instead of a new loop, and passes it the condition it
+  needs rather than looping before it.
 - Terminal states (`error`, `Failed`) stop a wait early.
 - No sleeps for readiness. A sleep that encodes real time has a comment.
 - A `kubectl_bin(..., check=False)` result is asserted or retried; an empty
@@ -83,8 +91,9 @@ Each item is a Major finding when missing, unless marked otherwise.
 
 ## Test runners
 
-The scripts and `make` targets that run tests: `make e2e-test` in the root
-`Makefile`, and any script that wraps `pytest`. Each item is a Major finding
+The scripts, `make` targets and `Jenkinsfile` stages that run tests:
+`make e2e-test` in the root `Makefile`, any script that wraps `pytest`, and
+the code that schedules tests and cleans up after them. Each item is a Major finding
 when missing, unless marked otherwise.
 
 - Every tool the run needs is checked before the first step: `kubectl`, `oc`
@@ -96,10 +105,21 @@ when missing, unless marked otherwise.
 - The runner honors every variable the test honors (`SKIP_DELETE`,
   `IMAGE_*`, the OLM channel and CSV variables) and resolves it the same way.
   Otherwise the runner and the test run different cases.
-- Runs that share cluster-scoped objects (CRDs, the current kubectl
-  namespace) never run in parallel. A `make` target that runs several suites
-  runs them in its recipe, not as prerequisites that `make -j` runs at once.
-- When a runner loops over several runs, every run cleans up; a variable that
+- A step that reads another tool's output fails when that tool fails or
+  prints nothing. A pipe without `pipefail` (`tool | tail | jq`) loses the
+  exit code, and empty output is unknown, not "no restrictions".
+- Runs that change the same cluster-scoped object never run in parallel: a
+  run that creates, replaces or deletes a CRD, ClusterRole, webhook,
+  RuntimeClass, PriorityClass or StorageClass, or switches the current
+  kubectl namespace, runs alone or holds a lock for that object. Reading a
+  shared CRD is fine. A rule that decides which runs may share a cluster
+  matches every way the tests make the change: bash, Python `kubectl_bin`
+  calls, and manifests at any indentation. A `make` target that runs several
+  suites runs them in its recipe, not as prerequisites that `make -j` runs at
+  once.
+- Every run cleans up everything it created before the next run uses the
+  cluster: every namespace, not only the names a pattern matches, and the
+  cluster-scoped objects it installed (CRDs, webhooks, RBAC). A variable that
   keeps resources applies to the last run only.
 - The flow is in `main()`, which calls small functions, as in
   `installers/olm/build-bundle.sh`. Each step logs a line with a timestamp,
@@ -111,28 +131,16 @@ when missing, unless marked otherwise.
   defaults: `conftest.py` sets `SKIP_DELETE=1`, so a documented `pytest`
   command that promises cleanup sets `SKIP_DELETE=0`. Minor.
 
-## Golden files
+## Golden files (`e2e-tests/<name>/compare/`)
 
-`e2e-tests/<name>/compare/` holds only `*.json` query results and the few
-`*.yml` files `compare_metadata` and the PBM config checks read. Rendered
-Kubernetes objects are checked by unit tests that assert the fields a change
-affects (`pkg/psmdb/*_test.go`, `pkg/psmdb/tls/*_test.go`, and the controller
-tests). Whole-object golden files remain in two places:
-`TestReconcileStatefulSet` (`testdata/reconcile-statefulset/`) and
-`TestUpgradeConsistency` (`testdata/upgrade-consistency/`, one render per
-supported crVersion, rotated by `make update-upgrade-consistency-test`).
-
-- A change to how a CR field renders comes with a unit test that sets the
-  field and asserts the rendered result. Missing test: Major.
-- A `compare_kubectl` call or a `*.yml` object snapshot added to an e2e test
-  is a finding: the rendering belongs in a unit test, and the e2e step checks
-  only the field that proves the operator acted. Major.
-- A change that alters `testdata/upgrade-consistency/` for an older crVersion
-  restarts running clusters when the operator is upgraded, unless it is gated
-  by `CompareVersion`. Major.
-- Regenerate golden files with `UPDATE_COMPARE_FILES=1 go test` on the
-  package; a golden file that changes without a code change depends on
-  something volatile (generated certificates, map order). Major.
+- The compare filter removes `image` fields before comparing
+  (`compare_kubectl` in `e2e-tests/functions`); do not flag them.
+- Volatile fields (uid, resourceVersion, timestamps, generated passwords or
+  hashes) in a golden file fail every run.
+- A new Kubernetes object created by the change needs a golden file and a
+  compare call; otherwise it is a coverage gap.
+- Variants (`-oc` for OpenShift, and others) change together with the shared
+  shape. The PR checklist asks for the `-oc` files.
 
 ## CI selection (`e2e-tests/tests.yaml`)
 
