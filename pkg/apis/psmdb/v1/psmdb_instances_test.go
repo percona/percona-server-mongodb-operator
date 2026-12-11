@@ -736,3 +736,47 @@ func TestReplsetInstanceLookup(t *testing.T) {
 	assert.Nil(t, rs.Instance(""), "an empty name must never match")
 	assert.Nil(t, (&ReplsetSpec{Name: "rs0", Size: new(int32(3))}).Instance("hot"))
 }
+
+func TestDefaultPodDisruptionBudget(t *testing.T) {
+	tests := map[string]struct {
+		rs     *ReplsetSpec
+		unsafe bool
+		want   int32
+	}{
+		"a single mongod without the unsafe flag can lose nobody": {
+			rs:   &ReplsetSpec{Name: "rs0", Size: new(int32(1))},
+			want: 0,
+		},
+		"a single mongod under the unsafe flag can be drained, as before": {
+			rs:     &ReplsetSpec{Name: "rs0", Size: new(int32(1))},
+			unsafe: true,
+			want:   1,
+		},
+		"two mongods without an arbiter under the unsafe flag": {
+			rs:     &ReplsetSpec{Name: "rs0", Size: new(int32(2))},
+			unsafe: true,
+			want:   1,
+		},
+		"the flag does not lower a quorum-based budget": {
+			rs:     &ReplsetSpec{Name: "rs0", Size: new(int32(5))},
+			unsafe: true,
+			want:   2,
+		},
+		"an instance set with one primary-eligible member stays protected without the flag": {
+			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
+				{Name: "hot", Replicas: 1},
+				{Name: "cold", Replicas: 2, RSConfig: &MemberConfigSpec{Priority: new(int32(0))}},
+			}},
+			want: 0,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got := tt.rs.defaultPodDisruptionBudget(UnsafeFlags{ReplsetSize: tt.unsafe})
+			require.NotNil(t, got.MaxUnavailable)
+			assert.Nil(t, got.MinAvailable)
+			assert.Equal(t, tt.want, got.MaxUnavailable.IntVal)
+		})
+	}
+}

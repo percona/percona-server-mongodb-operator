@@ -8,6 +8,7 @@ import (
 
 	"github.com/pkg/errors"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -456,6 +457,22 @@ func (r *ReplsetSpec) countVotingPods() int32 {
 		return voters - extVoters
 	}
 	return r.GetMongodSize() + r.Arbiter.GetSize() + r.Hidden.GetSize()
+}
+
+// defaultPodDisruptionBudget is the replset's PDB when the user sets none: as
+// many members as can go without losing the majority or the last member that
+// can become primary.
+//
+// That is 0 for a replset that cannot lose any member, such as a single
+// mongod, and a budget of 0 blocks every node drain. Those topologies need
+// unsafeFlags.replsetSize, by which the user accepts having no fault
+// tolerance, so with the flag set the budget is 1 instead, as it always was.
+func (r *ReplsetSpec) defaultPodDisruptionBudget(unsafe UnsafeFlags) *PodDisruptionBudgetSpec {
+	maxUnavailable := r.maxUnavailablePods()
+	if maxUnavailable == 0 && unsafe.ReplsetSize {
+		maxUnavailable = 1
+	}
+	return &PodDisruptionBudgetSpec{MaxUnavailable: new(intstr.FromInt32(maxUnavailable))}
 }
 
 func (r *ReplsetSpec) maxUnavailablePods() int32 {

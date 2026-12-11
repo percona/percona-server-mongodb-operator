@@ -730,8 +730,7 @@ func (rs *ReplsetSpec) SetDefaults(platform version.Platform, cr *PerconaServerM
 	}
 
 	if rs.PodDisruptionBudget == nil {
-		maxUnavailable := rs.maxUnavailablePods()
-		rs.PodDisruptionBudget = &PodDisruptionBudgetSpec{MaxUnavailable: new(intstr.FromInt32(maxUnavailable))}
+		rs.PodDisruptionBudget = rs.defaultPodDisruptionBudget(cr.Spec.Unsafe)
 	}
 
 	if rs.Arbiter.Enabled {
