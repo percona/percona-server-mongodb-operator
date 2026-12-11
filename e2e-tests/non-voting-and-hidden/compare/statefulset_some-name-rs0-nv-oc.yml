@@ -128,7 +128,7 @@ spec:
           resources:
             limits:
               cpu: 300m
-              memory: 500M
+              memory: 1Gi
             requests:
               cpu: 200m
               memory: 300M
@@ -237,7 +237,7 @@ spec:
           resources:
             limits:
               cpu: 300m
-              memory: 500M
+              memory: 1Gi
             requests:
               cpu: 200m
               memory: 300M
