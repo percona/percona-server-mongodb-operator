@@ -1,6 +1,6 @@
 # QA
 
-Last verified: 2026-12-08
+Last verified: 2026-12-10
 
 Rules for test code wherever it lives: e2e tests, golden files, CI test
 selection, the scripts and `make` targets that run tests, and Go tests.
@@ -48,6 +48,14 @@ Each item is a Major finding when missing, unless marked otherwise.
 
 - Every wait has a ceiling and fails with the expected and the last seen
   value. An unbounded loop is Critical: it hangs until the Jenkins timeout.
+  A loop that reaches its ceiling without its condition and goes on to the
+  next step (`for _ in {1..60}; do ... && break; sleep 2; done`) waits for
+  nothing: a ceiling alone is not enough, the loop fails.
+- A wait uses the helper that already waits for the same thing
+  (`wait_for_running`, `wait_cluster_consistency` and the other `wait_*`
+  functions in `e2e-tests/functions`, `wait_cr_state` and the other waits in
+  `e2e-tests/lib`) instead of a new loop, and passes it the condition it
+  needs rather than looping before it.
 - Terminal states (`error`, `Failed`) stop a wait early.
 - No sleeps for readiness. A sleep that encodes real time has a comment.
 - A `kubectl_bin(..., check=False)` result is asserted or retried; an empty
