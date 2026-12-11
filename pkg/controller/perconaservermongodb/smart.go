@@ -23,6 +23,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 )
 
 func (r *ReconcilePerconaServerMongoDB) smartUpdate(
@@ -161,7 +162,8 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 			return errors.Wrap(err, "is pod primary")
 		}
 		if isPrimary {
-			if err := r.stepDownPrimary(ctx, cr, replset); err != nil {
+			stepped, err := r.stepDownPrimary(ctx, cr, sfs, replset, &pod)
+			if err != nil || !stepped {
 				return err
 			}
 		}
@@ -222,7 +224,8 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 			return errors.Wrap(err, "is pod primary")
 		}
 		if isPrimary && missingClaims && podsMissingClaimVolumes(sfs, []corev1.Pod{pod}) {
-			if err := r.stepDownPrimary(ctx, cr, replset); err != nil {
+			stepped, err := r.stepDownPrimary(ctx, cr, sfs, replset, &pod)
+			if err != nil || !stepped {
 				return err
 			}
 		} else if isPrimary {
@@ -256,7 +259,8 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 				return errors.Wrap(err, "wait primary pod ready")
 			}
 		} else {
-			if err := r.stepDownPrimary(ctx, cr, replset); err != nil {
+			stepped, err := r.stepDownPrimary(ctx, cr, sfs, replset, &primaryPod)
+			if err != nil || !stepped {
 				return err
 			}
 
@@ -272,25 +276,95 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 	return nil
 }
 
-func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec) error {
+// stepDownPrimary steps the primary down once an electable secondary has caught up with it.
+// It reports whether the primary was stepped down. When it was not, the smart update is postponed
+// and the primary pod must not be touched.
+// The other members of the replset, external ones too, are checked to tell a TLS break from a broken member.
+func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(
+	ctx context.Context,
+	cr *api.PerconaServerMongoDB,
+	sfs *appsv1.StatefulSet,
+	replset *api.ReplsetSpec,
+	primaryPod *corev1.Pod,
+) (bool, error) {
 	log := logf.FromContext(ctx)
-
-	forceStepDown := replset.Size == 1
-	log.Info("doing step down...", "force", forceStepDown)
 
 	client, err := r.mongoClientWithRole(ctx, cr, replset, api.RoleClusterAdmin)
 	if err != nil {
-		return errors.Wrap(err, "get mongo client")
+		return false, errors.Wrap(err, "get mongo client")
 	}
 
 	defer func() {
 		err := client.Disconnect(ctx)
 		if err != nil {
-			log.Error(err, "failed to close connection")
+			log.Error(err, "close connection")
 		}
 	}()
 
-	err = client.StepDown(ctx, 60, forceStepDown)
+	if cr.CompareVersion("1.24.0") < 0 {
+		if err := stepDownPrimaryLegacy(ctx, client, replset); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	waitErr := client.WaitSecondaryCatchUp(ctx, maxStepDownLag, replicationStallTimeout, secondaryCatchUpTimeout)
+	force, postpone, err := stepDownDecision(waitErr, isSSLChanged(sfs, primaryPod), func() string {
+		return r.secondaryNotMemberReason(ctx, cr, replset, primaryPod.Name)
+	})
+	if err != nil {
+		return false, errors.Wrap(err, "wait secondary catch up")
+	}
+	if postpone != "" {
+		log.Info("smart update postponed, primary is not stepped down", "pod", primaryPod.Name, "reason", postpone)
+		r.recorder.Eventf(cr, nil, corev1.EventTypeWarning, "SmartUpdatePostponed", "StepDown",
+			"Smart update of %s is postponed, primary %s is not stepped down: %s", sfs.Name, primaryPod.Name, postpone)
+		return false, nil
+	}
+
+	log.Info("doing step down...", "force", force)
+	if err := client.StepDown(ctx, 60, force); err != nil {
+		return false, errors.Wrap(err, "step down")
+	}
+
+	return true, nil
+}
+
+// stepDownDecision decides what to do with the primary from the result of waiting for a secondary to catch up.
+// It returns whether the step down must be forced, or why it must be postponed.
+// An error that is not a lack of progress is returned as is. notMemberReason is called only when it is needed.
+//
+// A forced step down leaves the replset without a primary until a secondary catches up,
+// so it's only used when no other member can take over. That is decided from the replset config,
+// not from replset.Size: the replset can have external members.
+func stepDownDecision(waitErr error, sslChanged bool, notMemberReason func() string) (force bool, postpone string, err error) {
+	switch {
+	case waitErr == nil:
+		return false, "", nil
+	case errors.Is(waitErr, mongo.ErrNoOtherElectableMember):
+		return true, "", nil
+	case errors.Is(waitErr, mongo.ErrReplicationStalled) && sslChanged:
+		// A cert change can break replication until the primary is restarted too, so the secondaries may never catch up.
+		// But a stall has other causes, e.g. a restarted member that is unreachable by its replset address
+		// (multi-cluster DNS without endpoints). Forcing then leaves the replset without a primary.
+		// A TLS break leaves each secondary a valid member from its own side: it is only cut off from the primary.
+		if reason := notMemberReason(); reason != "" {
+			return false, "replication stalled after SSL change and a secondary is not a working member: " + reason, nil
+		}
+		return true, "", nil
+	case errors.Is(waitErr, mongo.ErrReplicationStalled), errors.Is(waitErr, mongo.ErrCatchUpTimeout):
+		return false, waitErr.Error(), nil
+	default:
+		return false, "", waitErr
+	}
+}
+
+// stepDownPrimaryLegacy is the step down of operators before 1.24.0: it doesn't wait for a secondary to catch up.
+func stepDownPrimaryLegacy(ctx context.Context, client mongo.Client, replset *api.ReplsetSpec) error {
+	forceStepDown := replset.Size == 1
+	logf.FromContext(ctx).Info("doing step down...", "force", forceStepDown)
+
+	err := client.StepDown(ctx, 60, forceStepDown)
 	if err != nil {
 		if strings.Contains(err.Error(), "No electable secondaries caught up") {
 			err = client.StepDown(ctx, 60, true)
@@ -370,6 +444,108 @@ func podBlockingClaimRollout(sfs *appsv1.StatefulSet, pods []corev1.Pod) (corev1
 
 	return corev1.Pod{}, false
 }
+
+func isSSLChanged(sfs *appsv1.StatefulSet, pod *corev1.Pod) bool {
+	for _, key := range []string{naming.AnnotationSSLHash, naming.AnnotationSSLInternalHash} {
+		if sfs.Spec.Template.Annotations[key] != pod.Annotations[key] {
+			return true
+		}
+	}
+	return false
+}
+
+// replsetMember is a member the operator can connect to directly.
+type replsetMember struct {
+	name string
+	host string
+}
+
+// replsetMembers returns the data bearing members of the replset the operator can connect to, except the primary:
+// the pods of all its statefulsets (mongod, non-voting and hidden) and the external nodes. Arbiters hold no data
+// and have no users, so they are left out.
+func (r *ReconcilePerconaServerMongoDB) replsetMembers(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, primaryPodName string) ([]replsetMember, error) {
+	pods, err := psmdb.GetRSPods(ctx, r.client, cr, rs.Name)
+	if err != nil {
+		return nil, errors.Wrap(err, "get replset pods")
+	}
+
+	members := make([]replsetMember, 0, len(pods.Items)+len(rs.ExternalNodes))
+	for _, pod := range pods.Items {
+		if pod.Name == primaryPodName || pod.Labels[naming.LabelKubernetesComponent] == naming.ComponentArbiter {
+			continue
+		}
+
+		host, err := psmdb.MongoHost(ctx, r.client, cr, cr.Spec.ClusterServiceDNSMode, rs, rs.Expose.Enabled, pod)
+		if err != nil {
+			return nil, errors.Wrapf(err, "get host of %s", pod.Name)
+		}
+		members = append(members, replsetMember{name: pod.Name, host: host})
+	}
+	for _, ext := range rs.ExternalNodes {
+		if ext.ArbiterOnly {
+			continue
+		}
+		members = append(members, replsetMember{name: ext.HostPort(), host: ext.HostPort()})
+	}
+
+	return members, nil
+}
+
+// secondaryNotMemberReason returns why one of the members of the replset, external ones included, is not a working
+// member as seen by the member itself, or an empty string if all of them are. A pod that is Ready can still be REMOVED:
+// the readiness probe ignores an invalid replset config so the operator can repair it.
+func (r *ReconcilePerconaServerMongoDB) secondaryNotMemberReason(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, primaryPodName string) string {
+	log := logf.FromContext(ctx)
+
+	members, err := r.replsetMembers(ctx, cr, rs, primaryPodName)
+	if err != nil {
+		return "can't get the replset members: " + err.Error()
+	}
+
+	for _, member := range members {
+		reason := func() string {
+			cli, err := r.standaloneClientWithHost(ctx, cr, api.RoleClusterAdmin, member.host)
+			if err != nil {
+				return "can't connect to " + member.name + ": " + err.Error()
+			}
+			defer func() {
+				if err := cli.Disconnect(ctx); err != nil {
+					log.Error(err, "close connection")
+				}
+			}()
+
+			status, err := cli.RSStatus(ctx)
+			if err != nil {
+				if errors.Is(err, mongo.ErrInvalidReplsetConfig) {
+					return member.name + " does not see itself in the replset config (REMOVED)"
+				}
+				return "can't get replset status of " + member.name + ": " + err.Error()
+			}
+			return memberStatusReason(member.name, status)
+		}()
+		if reason != "" {
+			return reason
+		}
+	}
+	return ""
+}
+
+// memberStatusReason checks the replset status reported by a member itself.
+func memberStatusReason(name string, status mongo.Status) string {
+	if status.GetSelf() == nil {
+		return name + " is not found in its own replset status"
+	}
+	if status.MyState != mongo.MemberStateSecondary {
+		return fmt.Sprintf("%s is %s", name, mongo.MemberStateStrings[status.MyState])
+	}
+	return ""
+}
+
+const (
+	maxStepDownLag          = 10 * time.Second
+	replicationStallTimeout = 30 * time.Second
+	secondaryCatchUpTimeout = 2 * time.Minute
+)
 
 func (r *ReconcilePerconaServerMongoDB) shouldUpdateMongosFirst(ctx context.Context, cr *api.PerconaServerMongoDB) (bool, error) {
 	if !cr.Spec.Sharding.Enabled {

@@ -603,6 +603,16 @@ tests:
     operatorModes: [cluster-wide, namespaced]
     groups: [core, upgrade]
 
+  smart-update-lag:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [core, upgrade]
+
+  smart-update-lag-timeout:
+    suites: [release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [core, upgrade]
+
   split-horizon:
     suites: [pr, release, distro]
     operatorModes: [cluster-wide, namespaced]

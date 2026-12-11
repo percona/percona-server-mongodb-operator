@@ -1,0 +1,102 @@
+#!/bin/bash
+
+# Smart update must not step down the primary while no electable secondary is caught up,
+# and must lose no acknowledged write when it does.
+
+set -o errexit
+
+test_dir=$(realpath $(dirname $0))
+. ${test_dir}/../functions
+set_debug
+
+cluster="smart-update-lag"
+rs="${cluster}-rs0"
+
+create_infra ${namespace}
+
+desc 'create secrets and start client'
+kubectl_bin apply -f ${conf_dir}/secrets.yml -f ${conf_dir}/client.yml
+
+desc "create PSMDB cluster ${cluster}"
+apply_cluster ${test_dir}/conf/${rs}.yml
+wait_for_running "${rs}" 3
+
+initial_primary=$(get_mongo_primary "clusterAdmin:clusterAdmin123456@${rs}.${namespace}" "${cluster}")
+initial_primary_uid=$(get_pod_uid "${initial_primary}")
+secondaries=($(kubectl_bin get pods -l app.kubernetes.io/instance=${cluster} -o name | sed 's/pod\///g' | grep -v "^${initial_primary}$"))
+
+desc 'start background writes'
+start_sequential_writer "${rs}"
+# let the writer get some writes acknowledged before the update
+sleep 15
+
+desc 'start smart update, restarted members stop applying oplog'
+apply_cluster ${test_dir}/conf/${rs}-failpoint.yml
+
+wait_operator_log 'waiting for secondary to catch up'
+
+desc 'primary must not be stepped down while secondaries lag'
+# longer than the 30s replication stall timeout of the operator, so it must have decided what to do by now
+sleep 60
+if [[ $(get_pod_uid "${initial_primary}") != "${initial_primary_uid}" ]]; then
+	echo "ERROR: primary pod ${initial_primary} was restarted while secondaries lag"
+	exit 1
+fi
+if [[ $(is_mongo_primary "${rs}" "${initial_primary}") != "true" ]]; then
+	echo "ERROR: ${initial_primary} is not primary anymore while secondaries lag"
+	exit 1
+fi
+if print_operator_logs | grep -q 'doing step down'; then
+	echo "ERROR: operator tried to step down while secondaries lag"
+	exit 1
+fi
+
+desc 'let secondaries catch up'
+for pod in "${secondaries[@]}"; do
+	set_oplog_apply_failpoint "${rs}" "${pod}" off
+done
+
+wait_operator_log 'secondary caught up'
+wait_operator_log 'doing step down'
+
+desc "wait for ${initial_primary} restart"
+set +o xtrace
+retry=0
+until [[ $(get_pod_uid "${initial_primary}" || :) != "${initial_primary_uid}" ]]; do
+	let retry+=1
+	if [[ ${retry} -ge 300 ]]; then
+		echo "ERROR: ${initial_primary} was not restarted after step down"
+		exit 1
+	fi
+	echo -n .
+	sleep 1
+done
+set_debug
+wait_pod "${initial_primary}"
+set_oplog_apply_failpoint "${rs}" "${initial_primary}" off
+
+desc 'check step down was not forced'
+# the operator logs the force flag of every step down; the check needs the unforced one to be there
+if ! print_operator_logs | grep 'doing step down' | grep -q '"force":false'; then
+	echo "ERROR: operator didn't log an unforced step down"
+	exit 1
+fi
+if print_operator_logs | grep 'doing step down' | grep -q '"force":true'; then
+	echo "ERROR: operator forced the step down"
+	exit 1
+fi
+
+new_primary=$(get_mongo_primary "clusterAdmin:clusterAdmin123456@${rs}.${namespace}" "${cluster}")
+if [[ ${new_primary} == "${initial_primary}" ]]; then
+	echo "ERROR: primary didn't change"
+	exit 1
+fi
+
+desc 'check no acknowledged write was lost'
+check_acked_writes_present "${rs}" "${new_primary}"
+
+wait_operator_log 'smart update finished for statefulset'
+
+destroy ${namespace}
+
+desc 'test passed'

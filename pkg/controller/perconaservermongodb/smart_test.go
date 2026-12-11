@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -384,10 +385,16 @@ func TestSmartUpdateUnblocksClaimRollout(t *testing.T) {
 		objs        []client.Object
 		pvcShrink   bool
 		primary     string
+		waitErr     error
 		wantErrMsg  string
 		wantDeleted []string
 		wantEvents  []string
 	}{
+		"postponed step down keeps the primary missing the claim": {
+			pods:    []corev1.Pod{claimRolloutPod(0, data), claimRolloutPod(1, data)},
+			primary: "some-name-rs0-0",
+			waitErr: mongo.ErrCatchUpTimeout,
+		},
 		"running backup keeps the pod": {
 			pods: []corev1.Pod{claimRolloutPod(0, data), claimRolloutPod(1, data)},
 			objs: []client.Object{&api.PerconaServerMongoDBBackup{
@@ -445,7 +452,7 @@ func TestSmartUpdateUnblocksClaimRollout(t *testing.T) {
 			for i := range tc.pods {
 				objs = append(objs, &tc.pods[i])
 			}
-			provider := &primaryMongoProvider{primary: tc.primary}
+			provider := &primaryMongoProvider{primary: tc.primary, waitErr: tc.waitErr}
 			r := buildFakeClient(objs...)
 			r.mongoClientProvider = provider
 
@@ -473,6 +480,16 @@ type primaryMongoProvider struct {
 	primary string
 	next    string
 	events  []string
+
+	// waitErr is what WaitSecondaryCatchUp returns.
+	waitErr error
+	// forces holds the force flag of every step down.
+	forces []bool
+	// connectErrs, statusErrs and statuses are per member, by pod name or external host:port, for the clients
+	// opened with Standalone. A member without an entry gets the fake client's answers.
+	connectErrs map[string]error
+	statusErrs  map[string]error
+	statuses    map[string]mongo.Status
 }
 
 func (p *primaryMongoProvider) Mongo(_ context.Context, _ *api.PerconaServerMongoDB, _ *api.ReplsetSpec, _ api.SystemUserRole, _ ...mongo.ConfigOption) (mongo.Client, error) {
@@ -485,6 +502,9 @@ func (p *primaryMongoProvider) Mongos(_ context.Context, _ *api.PerconaServerMon
 
 func (p *primaryMongoProvider) Standalone(_ context.Context, _ *api.PerconaServerMongoDB, _ api.SystemUserRole, host string, _ bool, _ ...mongo.ConfigOption) (mongo.Client, error) {
 	pod, _, _ := strings.Cut(host, ".")
+	if err := p.connectErrs[pod]; err != nil {
+		return nil, err
+	}
 	return &primaryMongoClient{Client: mongoFake.NewClient(), p: p, pod: pod}, nil
 }
 
@@ -503,7 +523,22 @@ func (c *primaryMongoClient) Freeze(context.Context, int) error {
 	return nil
 }
 
-func (c *primaryMongoClient) StepDown(context.Context, int, bool) error {
+func (c *primaryMongoClient) WaitSecondaryCatchUp(context.Context, time.Duration, time.Duration, time.Duration) error {
+	return c.p.waitErr
+}
+
+func (c *primaryMongoClient) RSStatus(ctx context.Context) (mongo.Status, error) {
+	if err := c.p.statusErrs[c.pod]; err != nil {
+		return mongo.Status{}, err
+	}
+	if status, ok := c.p.statuses[c.pod]; ok {
+		return status, nil
+	}
+	return c.Client.RSStatus(ctx)
+}
+
+func (c *primaryMongoClient) StepDown(_ context.Context, _ int, force bool) error {
+	c.p.forces = append(c.p.forces, force)
 	c.p.events = append(c.p.events, "stepdown "+c.p.primary)
 	c.p.primary = c.p.next
 	return nil
@@ -516,8 +551,15 @@ func TestSmartUpdateMissingClaims(t *testing.T) {
 		component  string
 		primary    string
 		next       string
+		waitErr    error
 		wantEvents []string
 	}{
+		"postponed step down keeps the primary": {
+			component: naming.ComponentMongod,
+			primary:   "some-name-rs0-0",
+			next:      "some-name-rs0-1",
+			waitErr:   mongo.ErrCatchUpTimeout,
+		},
 		"steps down a low ordinal primary before updating it": {
 			component: naming.ComponentMongod,
 			primary:   "some-name-rs0-0",
@@ -584,7 +626,7 @@ func TestSmartUpdateMissingClaims(t *testing.T) {
 				objs = append(objs, &pods[i])
 			}
 
-			provider := &primaryMongoProvider{primary: tt.primary, next: tt.next}
+			provider := &primaryMongoProvider{primary: tt.primary, next: tt.next, waitErr: tt.waitErr}
 			r := buildFakeClient(objs...)
 			r.mongoClientProvider = provider
 			r.client = interceptorClient(t, r.client, func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
@@ -605,6 +647,86 @@ func TestSmartUpdateMissingClaims(t *testing.T) {
 
 			require.NoError(t, r.smartUpdate(t.Context(), cr, sts, rs))
 			assert.Equal(t, tt.wantEvents, provider.events)
+		})
+	}
+}
+
+func TestSmartUpdatePostponesPrimaryStepDown(t *testing.T) {
+	data, journal := config.MongodDataVolClaimName, config.MongodJournalVolClaimName
+
+	tests := map[string]struct {
+		waitErr     error
+		wantDeleted []string
+		wantEvents  []string
+		wantErrMsg  string
+	}{
+		"secondaries caught up steps the primary down and updates it": {
+			wantDeleted: []string{"some-name-rs0-0"},
+			wantEvents:  []string{"stepdown some-name-rs0-0"},
+			wantErrMsg:  "failed to apply changes: wait pod restart: reach pod wait limit",
+		},
+		"lagging secondaries keep the primary": {
+			waitErr: mongo.ErrCatchUpTimeout,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			rs := &api.ReplsetSpec{Name: "rs0", Size: 3, LivenessProbe: &api.LivenessProbeExtended{}}
+			rs.LivenessProbe.InitialDelaySeconds = 1
+
+			// the secondaries are updated, the primary is the only pod left
+			pods := []corev1.Pod{claimRolloutPod(0, data, journal), claimRolloutPod(1, data, journal), claimRolloutPod(2, data, journal)}
+			for _, i := range []int{1, 2} {
+				pods[i].Labels["controller-revision-hash"] = "new-revision"
+				pods[i].Status.ContainerStatuses = []corev1.ContainerStatus{{Name: naming.ContainerMongod, Ready: true}}
+			}
+			members := make(map[string]api.ReplsetMemberStatus, len(pods))
+			for _, pod := range pods {
+				members[pod.Name] = api.ReplsetMemberStatus{}
+			}
+
+			cr := &api.PerconaServerMongoDB{
+				Name:      "some-name",
+				Namespace: "some-namespace",
+				Spec: api.PerconaServerMongoDBSpec{
+					CRVersion:      version.Version(),
+					UpdateStrategy: api.SmartUpdateStatefulSetStrategyType,
+					Replsets:       []*api.ReplsetSpec{rs},
+				},
+				Status: api.PerconaServerMongoDBStatus{
+					Replsets: map[string]api.ReplsetStatus{"rs0": {Initialized: true, Members: members}},
+				},
+			}
+
+			sts := claimRolloutSts(3)
+			sts.Generation = 3
+			sts.Status.ObservedGeneration = 3
+
+			objs := []client.Object{cr, sts}
+			for i := range pods {
+				objs = append(objs, &pods[i])
+			}
+			provider := &primaryMongoProvider{primary: "some-name-rs0-0", waitErr: tc.waitErr}
+			r := buildFakeClient(objs...)
+			r.mongoClientProvider = provider
+
+			err := r.smartUpdate(t.Context(), cr, sts, rs)
+			if tc.wantErrMsg != "" {
+				require.EqualError(t, err, tc.wantErrMsg)
+			} else {
+				require.NoError(t, err)
+			}
+
+			for _, pod := range pods {
+				getErr := r.client.Get(t.Context(), client.ObjectKeyFromObject(&pod), new(corev1.Pod))
+				if slices.Contains(tc.wantDeleted, pod.Name) {
+					assert.True(t, k8serrors.IsNotFound(getErr), "pod %s should be deleted", pod.Name)
+				} else {
+					assert.NoError(t, getErr, "pod %s should be kept", pod.Name)
+				}
+			}
+			assert.Equal(t, tc.wantEvents, provider.events)
 		})
 	}
 }

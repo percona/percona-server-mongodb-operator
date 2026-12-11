@@ -92,5 +92,10 @@ func (r *ReconcilePerconaServerMongoDB) standaloneClientWithRole(ctx context.Con
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get mongo host")
 	}
+	return r.standaloneClientWithHost(ctx, cr, role, host, opts...)
+}
+
+// standaloneClientWithHost connects directly to one member by its address, a pod or an external node.
+func (r *ReconcilePerconaServerMongoDB) standaloneClientWithHost(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, host string, opts ...mongo.ConfigOption) (mongo.Client, error) {
 	return r.getMongoClientProvider().Standalone(ctx, cr, role, host, cr.TLSEnabled(), opts...)
 }

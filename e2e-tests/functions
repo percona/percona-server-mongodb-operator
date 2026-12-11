@@ -3667,3 +3667,91 @@ wait_for_no_image_upgrade_condition() {
 	echo
 	set_debug
 }
+
+get_client_pod() {
+	kubectl_bin get pods --selector=name=psmdb-client -o 'jsonpath={.items[].metadata.name}'
+}
+
+get_pod_uid() {
+	kubectl_bin get pod "$1" -o jsonpath='{.metadata.uid}'
+}
+
+# run_mongo_on_pod runs a mongo shell command directly on one replset member, as clusterAdmin.
+run_mongo_on_pod() {
+	local rs=$1
+	local pod=$2
+	local command=$3
+
+	kubectl_bin exec $(get_client_pod) -- \
+		mongo "mongodb://clusterAdmin:clusterAdmin123456@${pod}.${rs}.${namespace}.svc.cluster.local/admin?ssl=false" \
+		--quiet --eval "${command}"
+}
+
+is_mongo_primary() {
+	run_mongo_on_pod "$1" "$2" "print(db.isMaster().ismaster)" | tail -1
+}
+
+# set_oplog_apply_failpoint stops (mode alwaysOn) or resumes (mode off) oplog application on a member.
+# The cluster needs enableTestCommands.
+set_oplog_apply_failpoint() {
+	local rs=$1
+	local pod=$2
+	local mode=$3
+
+	run_mongo_on_pod "${rs}" "${pod}" "printjson(db.adminCommand({configureFailPoint: \"rsSyncApplyStop\", mode: \"${mode}\"}))"
+}
+
+# wait_operator_log waits until the operator log has a line matching the pattern (grep regex).
+wait_operator_log() {
+	local pattern=$1
+	local timeout=${2:-600}
+
+	set +o xtrace
+	echo -n "waiting for operator log: ${pattern}"
+	for i in $(seq ${timeout}); do
+		if print_operator_logs | grep -q -e "${pattern}"; then
+			echo " found"
+			set_debug
+			return
+		fi
+		echo -n .
+		sleep 1
+	done
+	echo
+	echo "ERROR: operator log has no '${pattern}' after ${timeout}s, last lines:"
+	print_operator_logs | tail -n 20
+	exit 1
+}
+
+# start_sequential_writer starts a background writer on the client pod. It inserts documents with
+# sequential _id into lag.w with w:1 and prints "acked <id>" for each insert the server acknowledged.
+start_sequential_writer() {
+	local rs=$1
+
+	kubectl_bin exec $(get_client_pod) -- bash -c "setsid nohup mongo 'mongodb+srv://databaseAdmin:databaseAdmin123456@${rs}.${namespace}.svc.cluster.local/admin?ssl=false&replicaSet=rs0' --quiet --eval 'var i = 0; while (true) { try { db.getSiblingDB(\"lag\").w.insertOne({_id: i}, {writeConcern: {w: 1}}); print(\"acked \" + i); i++ } catch (e) { if (e.code == 11000) { i++ } else { print(e) } } sleep(100) }' >/tmp/writer.log 2>&1 &"
+}
+
+# last_acked_write prints the _id of the last insert the sequential writer got acknowledged.
+last_acked_write() {
+	kubectl_bin exec $(get_client_pod) -- grep '^acked' /tmp/writer.log | tail -1 | cut -d' ' -f2
+}
+
+# check_acked_writes_present fails unless every write acknowledged by the sequential writer is on the member.
+check_acked_writes_present() {
+	local rs=$1
+	local pod=$2
+
+	local last
+	last=$(last_acked_write)
+	if [[ -z ${last} ]]; then
+		echo "ERROR: the writer got no acknowledged writes"
+		exit 1
+	fi
+
+	local count
+	count=$(run_mongo_on_pod "${rs}" "${pod}" "print(db.getSiblingDB(\"lag\").w.find({_id: {\$lte: ${last}}}).count())" | tail -1)
+	if [[ ${count} != $((last + 1)) ]]; then
+		echo "ERROR: ${pod} has ${count} of $((last + 1)) acknowledged writes"
+		exit 1
+	fi
+}
