@@ -18,6 +18,7 @@ import (
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -176,8 +177,12 @@ func TestUpdateStatefulSetForPhysicalRestore(t *testing.T) {
 				Name:      sts.Name,
 				Namespace: sts.Namespace,
 			}
+			group := membergroup.Group{
+				STSName:       sts.Name,
+				ContainerName: naming.ContainerMongod,
+			}
 
-			err = r.updateStatefulSetForPhysicalRestore(ctx, cluster, namespacedName, 27017)
+			err = r.updateStatefulSetForPhysicalRestore(ctx, cluster, namespacedName, group, 27017)
 			assert.NoError(t, err)
 
 			updatedSTS := &appsv1.StatefulSet{}
@@ -584,7 +589,7 @@ func TestCheckStatefulSetForPhysicalRestore(t *testing.T) {
 			}
 			r := fakeReconciler(objs...)
 
-			ready, err := r.checkStatefulSetForPhysicalRestore(t.Context(), cluster, rs, naming.ComponentMongod)
+			ready, err := r.checkStatefulSetForPhysicalRestore(t.Context(), cluster, rs, membergroup.Group{STSName: naming.MongodStatefulSetName(cluster, rs), ContainerName: naming.ContainerMongod})
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantReady, ready)
 		})
@@ -636,6 +641,94 @@ func TestTerminateStatefulSetPods(t *testing.T) {
 			pods := &corev1.PodList{}
 			require.NoError(t, r.client.List(t.Context(), pods))
 			assert.Equal(t, tt.wantTerminated, len(pods.Items) == 0)
+		})
+	}
+}
+
+func TestStatefulSetsPreparedForRestore(t *testing.T) {
+	t.Parallel()
+
+	annotated := func(name string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			Name:        name,
+			Namespace:   "default",
+			Annotations: map[string]string{psmdbv1.AnnotationRestoreInProgress: "true"},
+		}
+	}
+	plain := func(name string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{Name: name, Namespace: "default"}
+	}
+
+	legacy := &psmdbv1.PerconaServerMongoDB{
+		Name:      "my-cluster",
+		Namespace: "default",
+		Spec: psmdbv1.PerconaServerMongoDBSpec{
+			CRVersion: version.Version(),
+			Replsets:  []*psmdbv1.ReplsetSpec{{Name: "rs0", Size: new(int32(3))}},
+		},
+	}
+
+	// No group is named mongod, so there is no my-cluster-rs0 statefulset at all.
+	instances := &psmdbv1.PerconaServerMongoDB{
+		Name:      "my-cluster",
+		Namespace: "default",
+		Spec: psmdbv1.PerconaServerMongoDBSpec{
+			CRVersion: version.Version(),
+			Replsets: []*psmdbv1.ReplsetSpec{{
+				Name: "rs0",
+				Instances: []psmdbv1.InstanceSpec{
+					{Name: "hot", Replicas: 3},
+					{Name: "arb", Replicas: 1, RSConfig: &psmdbv1.MemberConfigSpec{ArbiterOnly: new(true)}},
+				},
+			}},
+		},
+	}
+	rs := instances.Spec.Replsets[0]
+	hot := naming.GroupStatefulSetName(instances, rs, "hot")
+	arb := naming.GroupStatefulSetName(instances, rs, "arb")
+
+	tests := map[string]struct {
+		cluster *psmdbv1.PerconaServerMongoDB
+		objs    []client.Object
+		want    bool
+	}{
+		"legacy, not prepared": {
+			cluster: legacy,
+			objs:    []client.Object{plain("my-cluster-rs0")},
+		},
+		"legacy, prepared": {
+			cluster: legacy,
+			objs:    []client.Object{annotated("my-cluster-rs0")},
+			want:    true,
+		},
+		"instances, no statefulset yet": {
+			cluster: instances,
+		},
+		"instances, not prepared": {
+			cluster: instances,
+			objs:    []client.Object{plain(hot), plain(arb)},
+		},
+		"instances, data group prepared": {
+			cluster: instances,
+			objs:    []client.Object{annotated(hot), plain(arb)},
+			want:    true,
+		},
+		"instances, only the arbiter shut down so far": {
+			cluster: instances,
+			objs:    []client.Object{plain(hot), annotated(arb)},
+			want:    true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := fakeReconciler(tt.objs...)
+
+			got, err := r.statefulSetsPreparedForRestore(t.Context(), tt.cluster)
+			require.NoError(t, err, "a missing <cluster>-<rs> statefulset must not fail a Waiting restore")
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }

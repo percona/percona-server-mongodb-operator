@@ -3,7 +3,6 @@ package perconaservermongodb
 import (
 	"context"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/pkg/errors"
@@ -16,8 +15,14 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
-	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 )
+
+// storageWriter persists a new requested size for the volume being autoscaled.
+// A member group's size lives under its own entry in the CR and the mongos log
+// size under sharding.mongos, so each caller brings the write that knows where
+// its own size belongs.
+type storageWriter func(ctx context.Context, size resource.Quantity) error
 
 // volumeMount returns the container that mounts claimName and where it mounts
 // it. Sidecars mount these volumes too — fluentbit with log collection on, and
@@ -35,6 +40,35 @@ func volumeMount(sts *appsv1.StatefulSet, claimName string) (container, mountPat
 	return "", "", false
 }
 
+func (r *ReconcilePerconaServerMongoDB) groupStorageWriter(
+	cr *api.PerconaServerMongoDB,
+	group membergroup.Group,
+	claimName string,
+) storageWriter {
+	return func(ctx context.Context, size resource.Quantity) error {
+		return r.writeGroupStorageRequest(ctx, cr, group.Source, claimName, size, storageGrow)
+	}
+}
+
+func (r *ReconcilePerconaServerMongoDB) searchStorageWriter(
+	cr *api.PerconaServerMongoDB,
+	rsName string,
+) storageWriter {
+	return func(ctx context.Context, size resource.Quantity) error {
+		return r.writeSearchStorageRequest(ctx, cr, rsName, size)
+	}
+}
+
+// mongosLogStorageWriter writes the mongos log volume's requested size. mongos
+// is not a member group, so its size lives under sharding.mongos instead.
+func (r *ReconcilePerconaServerMongoDB) mongosLogStorageWriter(
+	cr *api.PerconaServerMongoDB,
+) storageWriter {
+	return func(ctx context.Context, size resource.Quantity) error {
+		return r.writeMongosLogStorageRequest(ctx, cr, size)
+	}
+}
+
 // reconcileStorageAutoscaling checks PVC disk usage and triggers resize if needed
 func (r *ReconcilePerconaServerMongoDB) reconcileStorageAutoscaling(
 	ctx context.Context,
@@ -43,44 +77,46 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStorageAutoscaling(
 	claimName string,
 	pvcSpec *api.PVCSpec,
 	ls map[string]string,
-) (*api.PVCSpec, error) {
-	log := logf.FromContext(ctx).WithName("StorageAutoscaling").WithValues("statefulset", sts.Name)
+	write storageWriter,
+) error {
+	log := logf.FromContext(ctx).WithName("StorageAutoscaling").
+		WithValues("statefulset", sts.Name)
 
 	autoscalingSpec := cr.Spec.StorageAutoscaling()
 	if autoscalingSpec == nil || !autoscalingSpec.Enabled {
-		return pvcSpec, nil
+		return nil
 	}
 
 	if cr.Spec.IsExternalVolumeAutoscalingEnabled() {
 		log.V(1).Info("skipping storage autoscaling: external autoscaling is enabled")
-		return pvcSpec, nil
+		return nil
 	}
 
 	if !cr.Spec.IsVolumeExpansionEnabled() {
 		log.V(1).Info("skipping storage autoscaling: volume expansion is disabled")
-		return pvcSpec, nil
+		return nil
 	}
 
 	if pvcSpec == nil || pvcSpec.PersistentVolumeClaimSpec == nil {
 		log.V(1).Info("skipping storage autoscaling: not using PVC")
-		return pvcSpec, nil
+		return nil
 	}
 
 	if _, ok := sts.Annotations[api.AnnotationPVCResizeInProgress]; ok {
 		log.V(1).Info("PVC resize already in progress")
-		return pvcSpec, nil
+		return nil
 	}
 
 	if _, ok := cr.GetPVCShrinkState(sts.Name); ok {
 		log.V(1).Info("PVC shrink in progress, skipping autoscaling")
-		return pvcSpec, nil
+		return nil
 	}
 
 	container, mountPath, ok := volumeMount(sts, claimName)
 	if !ok {
 		log.V(1).Info("skipping storage autoscaling: no container mounts the volume",
 			"claim", claimName)
-		return pvcSpec, nil
+		return nil
 	}
 
 	pvcList := &corev1.PersistentVolumeClaimList{}
@@ -89,7 +125,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStorageAutoscaling(
 		LabelSelector: labels.SelectorFromSet(ls),
 	})
 	if err != nil {
-		return pvcSpec, errors.Wrap(err, "list PVCs for autoscaling")
+		return errors.Wrap(err, "list PVCs for autoscaling")
 	}
 
 	podList := &corev1.PodList{}
@@ -98,29 +134,28 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStorageAutoscaling(
 		LabelSelector: labels.SelectorFromSet(ls),
 	})
 	if err != nil {
-		return pvcSpec, errors.Wrap(err, "list pods for autoscaling")
+		return errors.Wrap(err, "list pods for autoscaling")
 	}
 
 	for _, pvc := range pvcList.Items {
-		if !validatePVCName(claimName, pvc, sts) {
+		podName, ok := pvcPodName(claimName, pvc.Name, sts)
+		if !ok {
 			continue
 		}
 
-		podName := extractPodNameFromPVC(pvc.Name, claimName)
 		pod := findPodByName(podList, podName)
 		if pod == nil {
 			log.V(1).Info("pod not found for PVC", "pvc", pvc.Name, "pod", podName)
 			continue
 		}
 
-		pvcSpec, err = r.checkAndResizePVC(ctx, cr, &pvc, pod, pvcSpec, container, mountPath)
-		if err != nil {
+		if err := r.checkAndResizePVC(ctx, cr, &pvc, pod, pvcSpec, container, mountPath, write); err != nil {
 			log.Error(err, "failed to check/resize PVC", "pvc", pvc.Name)
 			r.updateAutoscalingStatus(ctx, cr, pvc.Name, nil, err)
 		}
 	}
 
-	return pvcSpec, nil
+	return nil
 }
 
 func podMountsPVC(pod *corev1.Pod, container, pvcName, mountPath string) bool {
@@ -147,35 +182,36 @@ func (r *ReconcilePerconaServerMongoDB) checkAndResizePVC(
 	pvcSpec *api.PVCSpec,
 	container string,
 	mountPath string,
-) (*api.PVCSpec, error) {
+	write storageWriter,
+) error {
 	log := logf.FromContext(ctx).WithName("StorageAutoscaling").WithValues("pvc", pvc.Name)
 
 	if pod.DeletionTimestamp != nil {
 		log.V(1).Info("skipping PVC metrics check: pod is terminating")
-		return pvcSpec, nil
+		return nil
 	}
 
 	if !isContainerAndPodRunning(*pod, container) {
 		log.V(1).Info("skipping PVC metrics check: container and pod not running",
 			"phase", pod.Status.Phase, "container", container)
-		return pvcSpec, nil
+		return nil
 	}
 
 	// during a claim rollout the PVC exists before the pod mounts it, df would report the data volume
 	if !podMountsPVC(pod, container, pvc.Name, mountPath) {
 		log.V(1).Info("skipping PVC metrics check: pod does not mount the PVC yet", "pod", pod.Name)
-		return pvcSpec, nil
+		return nil
 	}
 
 	usage, err := r.getPVCUsageFromMetrics(ctx, pod, pvc.Name, container, mountPath)
 	if err != nil {
-		return pvcSpec, errors.Wrap(err, "get PVC usage from metrics")
+		return errors.Wrap(err, "get PVC usage from metrics")
 	}
 
 	r.updateAutoscalingStatus(ctx, cr, pvc.Name, usage, nil)
 
 	if !r.shouldTriggerResize(ctx, cr, pvc, usage) {
-		return pvcSpec, nil
+		return nil
 	}
 
 	newSize := r.calculateNewSize(cr, pvc)
@@ -186,7 +222,7 @@ func (r *ReconcilePerconaServerMongoDB) checkAndResizePVC(
 	if requested, ok := pvcSpec.Resources.Requests[corev1.ResourceStorage]; ok && requested.Cmp(newSize) >= 0 {
 		log.V(1).Info("skipping resize: a larger size is already requested",
 			"requested", requested.String(), "autoscaledTo", newSize.String())
-		return pvcSpec, nil
+		return nil
 	}
 
 	log.Info("triggering storage autoscaling",
@@ -195,7 +231,7 @@ func (r *ReconcilePerconaServerMongoDB) checkAndResizePVC(
 		"usagePercent", usage.UsagePercent,
 		"threshold", cr.Spec.StorageAutoscaling().TriggerThresholdPercent)
 
-	return r.triggerResize(ctx, cr, pvc, newSize, pvcSpec)
+	return r.triggerResize(ctx, pvc, newSize, pvcSpec, write)
 }
 
 // shouldTriggerResize determines if a PVC should be resized
@@ -252,63 +288,31 @@ func (r *ReconcilePerconaServerMongoDB) calculateNewSize(
 	return newSize
 }
 
-// triggerResize updates the CR to trigger a resize and returns the pvcSpec
+// triggerResize records the new requested size, in the CR and in the working
+// copy the rest of the reconcile is holding.
 func (r *ReconcilePerconaServerMongoDB) triggerResize(
 	ctx context.Context,
-	cr *api.PerconaServerMongoDB,
 	pvc *corev1.PersistentVolumeClaim,
 	newSize resource.Quantity,
 	pvcSpec *api.PVCSpec,
-) (*api.PVCSpec, error) {
-	log := logf.FromContext(ctx).WithName("StorageAutoscaling").WithValues("pvc", pvc.Name)
-
-	orig := cr.DeepCopy()
-	origPVCSpec := pvcSpec
-
-	var searchRS *api.ReplsetSpec
-	var previousSearch *api.SearchReplsetOverride
-	if pvc.Labels[naming.LabelKubernetesComponent] == naming.ComponentSearch {
-		searchRS = cr.Spec.Replset(pvc.Labels[naming.LabelKubernetesReplset])
-		if searchRS == nil {
-			return pvcSpec, errors.Errorf("replset %s not found in cr", pvc.Labels[naming.LabelKubernetesReplset])
-		}
-		previousSearch = searchRS.Search
-		if searchRS.Search == nil || searchRS.Search.Storage == nil {
-			// Autoscaling one shard must not change the shared search storage default.
-			storage := searchRS.SearchStorage(cr).DeepCopy()
-			searchRS.Search = previousSearch.DeepCopy()
-			if searchRS.Search == nil {
-				searchRS.Search = &api.SearchReplsetOverride{}
-			}
-			searchRS.Search.Storage = storage
-		}
-		pvcSpec = &searchRS.Search.Storage.PersistentVolumeClaim
+	write storageWriter,
+) error {
+	if err := write(ctx, newSize); err != nil {
+		return errors.Wrap(err, "patch CR with new storage size")
 	}
 
-	requests := pvcSpec.Resources.Requests
-	previous, hadPrevious := requests[corev1.ResourceStorage]
-	requests[corev1.ResourceStorage] = newSize
+	// Everything after this pass -- reconcilePVCs, resizeVolumesIfNeeded -- acts
+	// on the spec it was handed, and a member group's spec is a copy that no CR
+	// write reaches. Mirroring only once the write has landed means there is no
+	// size to roll back when the API server rejects one.
+	setStorageRequest(pvcSpec, newSize)
 
-	if err := r.patchCR(ctx, cr, orig); err != nil {
-		// callers keep reconciling with this spec, so a size the API server never
-		// accepted would grow the PVC past what the CR requests, and the next
-		// reconcile would read that as a shrink
-		if hadPrevious {
-			requests[corev1.ResourceStorage] = previous
-		} else {
-			delete(requests, corev1.ResourceStorage)
-		}
-		if searchRS != nil {
-			searchRS.Search = previousSearch
-		}
-		return origPVCSpec, errors.Wrap(err, "patch CR with new storage size")
-	}
+	logf.FromContext(ctx).WithName("StorageAutoscaling").WithValues("pvc", pvc.Name).
+		Info("storage autoscaling initiated",
+			"oldSize", pvc.Status.Capacity.Storage().String(),
+			"newSize", newSize.String())
 
-	log.Info("storage autoscaling initiated",
-		"oldSize", pvc.Status.Capacity.Storage().String(),
-		"newSize", newSize.String())
-
-	return pvcSpec, nil
+	return nil
 }
 
 // updateAutoscalingStatus updates the status for a specific PVC
@@ -350,17 +354,6 @@ func (r *ReconcilePerconaServerMongoDB) updateAutoscalingStatus(
 	}
 
 	cr.Status.StorageAutoscaling[pvcName] = status
-}
-
-// extractPodNameFromPVC extracts the pod name from a PVC name
-// PVC format: "<claim-name>-<statefulset-name>-<index>"
-// Pod format: "<statefulset-name>-<index>"
-func extractPodNameFromPVC(pvcName string, claimName string) string {
-	prefix := claimName + "-"
-	if after, ok := strings.CutPrefix(pvcName, prefix); ok {
-		return after
-	}
-	return ""
 }
 
 // findPodByName finds a pod in a list by name

@@ -35,6 +35,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
@@ -196,6 +197,7 @@ func TestReconcilePersistentVolumes(t *testing.T) {
 					pod            *corev1.Pod
 					r              *ReconcilePerconaServerMongoDB
 					deletionPolicy *metav1.DeletionPropagation
+					group          membergroup.Group
 				)
 
 				t.Run("prepare cluster and storage resources", func(t *testing.T) {
@@ -216,7 +218,7 @@ func TestReconcilePersistentVolumes(t *testing.T) {
 					}
 
 					rs := cr.Spec.Replsets[0]
-					rs.Size = 1
+					rs.Size = new(int32(1))
 					rs.VolumeSpec.PersistentVolumeClaim.Resources.Requests = corev1.ResourceList{
 						corev1.ResourceStorage: requested,
 					}
@@ -224,25 +226,56 @@ func TestReconcilePersistentVolumes(t *testing.T) {
 					labels := naming.MongodLabels(cr, rs)
 					stsName := naming.MongodStatefulSetName(cr, rs)
 					claimName := config.MongodDataVolClaimName
+					// Only the fields reconcilePVCs reads. Resolving a real set
+					// would overwrite the hand-built labels this fixture shares
+					// with its StatefulSet and PVCs.
+					group = membergroup.Group{
+						Name:        naming.GroupMongod,
+						Component:   component,
+						DataBearing: true,
+						Source:      membergroup.SourceRef{ReplsetName: rs.Name},
+					}
 					switch component {
 					case naming.ComponentNonVoting:
+						// enabled for the group lookup; no members, so it doesn't count as a sync source
+						rs.NonVoting.Enabled = true
+						rs.NonVoting.Size = 0
 						rs.NonVoting.VolumeSpec = rs.VolumeSpec.DeepCopy()
 						labels = naming.NonVotingLabels(cr, rs)
+						group.Name = naming.GroupNonVoting
+						group.Source.LegacyRole = "nonvoting"
 					case naming.ComponentHidden:
+						rs.Hidden.Enabled = true
+						rs.Hidden.Size = 0
 						rs.Hidden.VolumeSpec = rs.VolumeSpec.DeepCopy()
 						labels = naming.HiddenLabels(cr, rs)
+						group.Name = naming.GroupHidden
+						group.Source.LegacyRole = "hidden"
 					case naming.ComponentConfigSrv:
 						cr.Spec.Sharding.ConfigsvrReplSet.Name = api.ConfigReplSetName
-						cr.Spec.Sharding.ConfigsvrReplSet.Size = 1
+						cr.Spec.Sharding.ConfigsvrReplSet.ClusterRole = api.ClusterRoleConfigSvr
+						cr.Spec.Sharding.ConfigsvrReplSet.Size = new(int32(1))
 						cr.Spec.Sharding.ConfigsvrReplSet.VolumeSpec = rs.VolumeSpec.DeepCopy()
 						labels = naming.MongodLabels(cr, cr.Spec.Sharding.ConfigsvrReplSet)
 						labels[naming.LabelKubernetesComponent] = naming.ComponentConfigSrv
+						group.Source.ReplsetName = api.ConfigReplSetName
 					case naming.ComponentSearch:
-						rs.Size = 3
+						rs.Size = new(int32(3))
 						cr.Spec.Search = &api.SearchSpec{Enabled: true, Storage: rs.VolumeSpec.DeepCopy()}
 						labels = naming.SearchLabels(cr, rs)
 						stsName = naming.SearchStatefulSetName(cr, rs)
 						claimName = vectorsearch.DataVolumeName
+					}
+					group.Labels = labels
+					switch component {
+					case naming.ComponentNonVoting:
+						group.VolumeSpec = rs.NonVoting.VolumeSpec
+					case naming.ComponentHidden:
+						group.VolumeSpec = rs.Hidden.VolumeSpec
+					case naming.ComponentConfigSrv:
+						group.VolumeSpec = cr.Spec.Sharding.ConfigsvrReplSet.VolumeSpec
+					default:
+						group.VolumeSpec = rs.VolumeSpec
 					}
 					sts = newStatefulSet(cr.Namespace, stsName, labels, configured)
 					sts.Spec.VolumeClaimTemplates[0].Name = claimName
@@ -282,7 +315,12 @@ func TestReconcilePersistentVolumes(t *testing.T) {
 				})
 
 				t.Run("reconcile PVCs", func(t *testing.T) {
-					err := r.reconcilePVCs(t.Context(), cr, sts)
+					var err error
+					if component == naming.ComponentSearch {
+						err = r.reconcileSearchPVCs(t.Context(), cr, sts, cr.Spec.Replsets[0])
+					} else {
+						err = r.reconcilePVCs(t.Context(), cr, sts, group)
+					}
 					if tt.expectErrContains != "" {
 						require.Error(t, err)
 						assert.Contains(t, err.Error(), tt.expectErrContains)
@@ -352,7 +390,7 @@ func TestReconcilePersistentVolumesExternalAutoscaling(t *testing.T) {
 	require.NotEmpty(t, cr.Spec.Replsets)
 
 	rs := cr.Spec.Replsets[0]
-	rs.Size = 1
+	rs.Size = new(int32(1))
 	rs.VolumeSpec.PersistentVolumeClaim.Resources.Requests = corev1.ResourceList{
 		corev1.ResourceStorage: resource.MustParse(requestedSize),
 	}
@@ -420,7 +458,14 @@ func TestReconcilePersistentVolumesExternalAutoscaling(t *testing.T) {
 				scheme: scheme,
 			}
 
-			err := r.reconcilePVCs(ctx, cr, sts)
+			group := membergroup.Group{
+				Name:        naming.GroupMongod,
+				Labels:      labels,
+				VolumeSpec:  cr.Spec.Replsets[0].VolumeSpec,
+				DataBearing: true,
+			}
+
+			err := r.reconcilePVCs(ctx, cr, sts, group)
 			require.NoError(t, err)
 
 			gotSTS := new(appsv1.StatefulSet)
@@ -675,6 +720,298 @@ func TestResizeVolumesIfNeeded_NoSpuriousResizeOnDecimalUnits(t *testing.T) {
 	}
 }
 
+func sizedVol(size string) *api.VolumeSpec {
+	return &api.VolumeSpec{PersistentVolumeClaim: api.PVCSpec{
+		PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+			},
+		}}}
+}
+
+func TestGroupStorageTarget(t *testing.T) {
+	legacy := &api.ReplsetSpec{
+		Name:       "rs0",
+		VolumeSpec: sizedVol("1Gi"),
+		NonVoting:  api.NonVotingSpec{Enabled: true, VolumeSpec: sizedVol("2Gi")},
+		Hidden:     api.HiddenSpec{Enabled: true, VolumeSpec: sizedVol("3Gi")},
+		Arbiter:    api.Arbiter{Enabled: true},
+	}
+	instanceMode := &api.ReplsetSpec{Name: "rs0", Instances: []api.InstanceSpec{
+		{Name: "hot", Replicas: 1, VolumeSpec: sizedVol("4Gi")},
+		{Name: "arb", Replicas: 1, RSConfig: &api.MemberConfigSpec{ArbiterOnly: new(true)}},
+	}}
+
+	for _, tt := range []struct {
+		name    string
+		rs      *api.ReplsetSpec
+		source  membergroup.SourceRef
+		want    *api.VolumeSpec
+		wantErr string
+	}{
+		{
+			name: "the base replica set", rs: legacy,
+			source: membergroup.SourceRef{ReplsetName: "rs0"},
+			want:   legacy.VolumeSpec,
+		},
+		{
+			name: "a non-voting role", rs: legacy,
+			source: membergroup.SourceRef{ReplsetName: "rs0", LegacyRole: "nonvoting"},
+			want:   legacy.NonVoting.VolumeSpec,
+		},
+		{
+			name: "a hidden role", rs: legacy,
+			source: membergroup.SourceRef{ReplsetName: "rs0", LegacyRole: "hidden"},
+			want:   legacy.Hidden.VolumeSpec,
+		},
+		{
+			name: "an arbiter role has nothing to resize", rs: legacy,
+			source:  membergroup.SourceRef{ReplsetName: "rs0", LegacyRole: "arbiter"},
+			wantErr: "arbiter has no data volume",
+		},
+		{
+			name: "a declared instance", rs: instanceMode,
+			source: membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"},
+			want:   instanceMode.Instances[0].VolumeSpec,
+		},
+		{
+			name: "an instance that is no longer declared", rs: instanceMode,
+			source:  membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "gone"},
+			wantErr: "instance gone not found",
+		},
+		{
+			name: "an arbiter instance", rs: instanceMode,
+			source:  membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "arb"},
+			wantErr: "has no data volume to resize",
+		},
+		{
+			name: "the base of an instance-mode replica set", rs: instanceMode,
+			source:  membergroup.SourceRef{ReplsetName: "rs0"},
+			wantErr: "has no volume spec",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := groupStorageTarget(tt.rs, tt.source)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Same(t, tt.want, got,
+				"the caller mutates this, so it has to be the spec's own VolumeSpec")
+		})
+	}
+}
+
+// conflictOnceClient returns a Conflict from the first Update and then behaves
+// normally, which is the case writeStorageRequest's RetryOnConflict exists for.
+type conflictOnceClient struct {
+	client.Client
+	fired bool
+}
+
+func (c *conflictOnceClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if !c.fired {
+		c.fired = true
+		return k8serrors.NewConflict(
+			schema.GroupResource{Group: api.SchemeGroupVersion.Group, Resource: "perconaservermongodbs"},
+			obj.GetName(), errors.New("object was modified"))
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func TestWriteGroupStorageRequest(t *testing.T) {
+	instances := []api.InstanceSpec{
+		{Name: "hot", Replicas: 1, VolumeSpec: sizedVol("1Gi"),
+			RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(2))}},
+		{Name: "cold", Replicas: 1, VolumeSpec: sizedVol("1Gi"),
+			RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(2))}},
+	}
+
+	storageOf := func(v *api.VolumeSpec) string {
+		q := v.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+		return q.String()
+	}
+
+	newFixture := func(t *testing.T) (*ReconcilePerconaServerMongoDB, *api.PerconaServerMongoDB) {
+		t.Helper()
+		cr := instanceCR(t, "vol-cr", "vol", instances, unsafeSize)
+		return buildFakeClient(cr), cr
+	}
+
+	t.Run("the live CR and the working copy both change", func(t *testing.T) {
+		ctx := t.Context()
+		r, cr := newFixture(t)
+
+		src := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
+		require.NoError(t, r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("5Gi"), storageGrow))
+
+		fresh := new(api.PerconaServerMongoDB)
+		require.NoError(t, r.client.Get(ctx,
+			client.ObjectKey{Name: cr.Name, Namespace: cr.Namespace}, fresh))
+
+		assert.Equal(t, "5Gi", storageOf(fresh.Spec.Replsets[0].Instance("hot").VolumeSpec),
+			"the persisted CR carries the new size")
+		assert.Equal(t, "5Gi", storageOf(cr.Spec.Replsets[0].Instance("hot").VolumeSpec),
+			"and so does the working copy everything downstream reads")
+		assert.Equal(t, "1Gi", storageOf(fresh.Spec.Replsets[0].Instance("cold").VolumeSpec),
+			"a sibling group is untouched")
+	})
+
+	t.Run("a conflict is retried", func(t *testing.T) {
+		ctx := t.Context()
+		r, cr := newFixture(t)
+		r.client = &conflictOnceClient{Client: r.client}
+
+		src := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
+		require.NoError(t, r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("7Gi"), storageGrow))
+
+		fresh := new(api.PerconaServerMongoDB)
+		require.NoError(t, r.client.Get(ctx,
+			client.ObjectKey{Name: cr.Name, Namespace: cr.Namespace}, fresh))
+		assert.Equal(t, "7Gi", storageOf(fresh.Spec.Replsets[0].Instance("hot").VolumeSpec))
+	})
+
+	t.Run("a group backed by an emptyDir is rejected", func(t *testing.T) {
+		ctx := t.Context()
+
+		cr := instanceCR(t, "vol-cr", "vol", instances, unsafeSize)
+		cr.Spec.Replsets[0].Instance("hot").VolumeSpec = &api.VolumeSpec{
+			EmptyDir: &corev1.EmptyDirVolumeSource{},
+		}
+		r := buildFakeClient(cr)
+
+		src := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
+		err := r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("5Gi"), storageGrow)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not use a PVC")
+	})
+
+	t.Run("an unknown replset", func(t *testing.T) {
+		ctx := t.Context()
+		r, cr := newFixture(t)
+
+		err := r.writeGroupStorageRequest(ctx, cr,
+			membergroup.SourceRef{ReplsetName: "gone", InstanceName: "hot"},
+			config.MongodDataVolClaimName, resource.MustParse("5Gi"), storageGrow)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "replset gone not found")
+	})
+}
+
+func TestRevertVolumeTemplate(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// labels for the StatefulSet being rolled back
+		labels  func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string
+		check   func(t *testing.T, cr *api.PerconaServerMongoDB)
+		wantErr string
+	}{
+		{
+			name: "mongos reverts its log storage",
+			labels: func(cr *api.PerconaServerMongoDB, _ *api.ReplsetSpec) map[string]string {
+				return naming.MongosLabels(cr)
+			},
+			check: func(t *testing.T, cr *api.PerconaServerMongoDB) {
+				q := cr.Spec.Sharding.Mongos.LogStorage().Resources.Requests[corev1.ResourceStorage]
+				assert.Equal(t, "9Gi", q.String())
+			},
+		},
+		{
+			name: "a member group reverts its own volume",
+			labels: func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string {
+				ls := naming.RSLabels(cr, rs)
+				ls[naming.LabelKubernetesComponent] = naming.ComponentMongod
+				return ls
+			},
+			check: func(t *testing.T, cr *api.PerconaServerMongoDB) {
+				q := cr.Spec.Replsets[0].VolumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+				assert.Equal(t, "9Gi", q.String())
+			},
+		},
+		{
+			name: "a non-voting group reverts its own volume",
+			labels: func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string {
+				ls := naming.RSLabels(cr, rs)
+				ls[naming.LabelKubernetesComponent] = naming.ComponentNonVoting
+				return ls
+			},
+			check: func(t *testing.T, cr *api.PerconaServerMongoDB) {
+				q := cr.Spec.Replsets[0].NonVoting.VolumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+				assert.Equal(t, "9Gi", q.String())
+				base := cr.Spec.Replsets[0].VolumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+				assert.NotEqual(t, "9Gi", base.String(), "the base volume is not touched")
+			},
+		},
+		{
+			name: "an arbiter has nothing to revert",
+			labels: func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string {
+				ls := naming.RSLabels(cr, rs)
+				ls[naming.LabelKubernetesComponent] = naming.ComponentArbiter
+				return ls
+			},
+			wantErr: "group arbiter of replset rs0 has no data volume",
+		},
+		{
+			name: "a component that resolves to no group",
+			labels: func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string {
+				ls := naming.RSLabels(cr, rs)
+				ls[naming.LabelKubernetesComponent] = "gone"
+				return ls
+			},
+			wantErr: "no member group for component gone",
+		},
+		{
+			name: "no component label at all",
+			labels: func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string {
+				return naming.RSLabels(cr, rs)
+			},
+			wantErr: "missing component label",
+		},
+		{
+			name: "a component label but no replset label",
+			labels: func(cr *api.PerconaServerMongoDB, _ *api.ReplsetSpec) map[string]string {
+				ls := naming.ClusterLabels(cr)
+				ls[naming.LabelKubernetesComponent] = naming.ComponentMongod
+				return ls
+			},
+			wantErr: "missing replset label",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			cr := legacyCR(t, "vol-cr", "vol", func(c *api.PerconaServerMongoDB) {
+				c.Spec.Sharding.Enabled = true
+				c.Spec.Sharding.Mongos.Logs = &api.MongosLogsSpec{
+					PersistentVolumeClaim: &sizedVol("1Gi").PersistentVolumeClaim,
+				}
+				c.Spec.Replsets[0].VolumeSpec = sizedVol("1Gi")
+				c.Spec.Replsets[0].NonVoting = api.NonVotingSpec{
+					Enabled: true, Size: 1, VolumeSpec: sizedVol("1Gi")}
+				c.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
+				c.Spec.Unsafe.ReplsetSize = true
+			})
+			rs := cr.Spec.Replsets[0]
+
+			sts := &appsv1.StatefulSet{
+				Name: "vol-cr-rs0", Namespace: cr.Namespace, Labels: tt.labels(cr, rs)}
+
+			r := buildFakeClient(cr, sts)
+
+			err := r.revertVolumeTemplate(ctx, cr, sts, config.MongodDataVolClaimName, resource.MustParse("9Gi"))
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			tt.check(t, cr)
+		})
+	}
+}
+
 func TestMaxPVCCapacity(t *testing.T) {
 	labels := map[string]string{"app": "test"}
 	sts := newStatefulSet("ns", "my-sts", labels, resource.MustParse("10Gi"))
@@ -838,7 +1175,7 @@ func TestShrinkStatusBlocksReconciliation(t *testing.T) {
 	require.NotEmpty(t, cr.Spec.Replsets)
 
 	rs := cr.Spec.Replsets[0]
-	rs.Size = 3
+	rs.Size = new(int32(3))
 	requested := resource.MustParse("5Gi")
 	rs.VolumeSpec.PersistentVolumeClaim.Resources.Requests = corev1.ResourceList{
 		corev1.ResourceStorage: requested,
@@ -873,7 +1210,7 @@ func TestShrinkStatusBlocksReconciliation(t *testing.T) {
 		scheme: s,
 	}
 
-	err = r.reconcilePVCs(t.Context(), cr, sts)
+	err = r.reconcilePVCs(t.Context(), cr, sts, resolveGroup(t, cr, rs, naming.GroupMongod))
 	if err != nil {
 		assert.NotContains(t, err.Error(), "requested storage")
 	}
@@ -885,7 +1222,7 @@ func TestShrinkRejectsSingleMember(t *testing.T) {
 	require.NotEmpty(t, cr.Spec.Replsets)
 
 	rs := cr.Spec.Replsets[0]
-	rs.Size = 1
+	rs.Size = new(int32(1))
 	requested := resource.MustParse("5Gi")
 	rs.VolumeSpec.PersistentVolumeClaim.Resources.Requests = corev1.ResourceList{
 		corev1.ResourceStorage: requested,
@@ -913,7 +1250,7 @@ func TestShrinkRejectsSingleMember(t *testing.T) {
 		recorder: rec,
 	}
 
-	err = r.reconcilePVCs(t.Context(), cr, sts)
+	err = r.reconcilePVCs(t.Context(), cr, sts, resolveGroup(t, cr, rs, naming.GroupMongod))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "single-member replica set has no sync source")
 	assert.Equal(t, []string{"Warning PVCShrinkRejected"}, eventReasons(rec))
@@ -925,7 +1262,7 @@ func TestShrinkPreflightRevertsVCTWhenBlocked(t *testing.T) {
 	require.NotEmpty(t, cr.Spec.Replsets)
 
 	rs := cr.Spec.Replsets[0]
-	rs.Size = 3
+	rs.Size = new(int32(3))
 	requested := resource.MustParse("5Gi")
 	actual := resource.MustParse("10Gi")
 	rs.VolumeSpec.PersistentVolumeClaim.Resources.Requests = corev1.ResourceList{
@@ -952,7 +1289,7 @@ func TestShrinkPreflightRevertsVCTWhenBlocked(t *testing.T) {
 		scheme: s,
 	}
 
-	err = r.reconcilePVCs(t.Context(), cr, sts)
+	err = r.reconcilePVCs(t.Context(), cr, sts, resolveGroup(t, cr, rs, naming.GroupMongod))
 	require.NoError(t, err, "blocked shrink should return nil, not error")
 
 	vctSize := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
@@ -964,11 +1301,20 @@ func TestShrinkingReplsetStatefulSet(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, cr.Spec.Replsets)
 	rs := cr.Spec.Replsets[0]
+	rs.NonVoting.Enabled = true
+	rs.Hidden.Enabled = true
 
 	mongod := naming.MongodStatefulSetName(cr, rs)
 	hidden := naming.HiddenStatefulSetName(cr, rs)
 	nonVoting := naming.NonVotingStatefulSetName(cr, rs)
 	state := api.PVCShrinkState{Phase: "secondaries", TargetSize: "3Gi"}
+
+	mustShrinkingReplsetStatefulSet := func(t *testing.T, sc shrinkContext) string {
+		t.Helper()
+		name, err := shrinkingReplsetStatefulSet(sc)
+		require.NoError(t, err)
+		return name
+	}
 
 	scFor := func(stsName string) shrinkContext {
 		return shrinkContext{
@@ -981,32 +1327,32 @@ func TestShrinkingReplsetStatefulSet(t *testing.T) {
 
 	t.Run("no shrink in progress", func(t *testing.T) {
 		cr.Status.PVCShrink = nil
-		assert.Empty(t, shrinkingReplsetStatefulSet(scFor(hidden)))
+		assert.Empty(t, mustShrinkingReplsetStatefulSet(t, scFor(hidden)))
 	})
 
 	t.Run("own shrink is ignored", func(t *testing.T) {
 		cr.Status.PVCShrink = nil
 		cr.SetPVCShrinkState(hidden, state)
-		assert.Empty(t, shrinkingReplsetStatefulSet(scFor(hidden)))
+		assert.Empty(t, mustShrinkingReplsetStatefulSet(t, scFor(hidden)))
 	})
 
 	t.Run("mongod shrink blocks hidden and non-voting", func(t *testing.T) {
 		cr.Status.PVCShrink = nil
 		cr.SetPVCShrinkState(mongod, state)
-		assert.Equal(t, mongod, shrinkingReplsetStatefulSet(scFor(hidden)))
-		assert.Equal(t, mongod, shrinkingReplsetStatefulSet(scFor(nonVoting)))
+		assert.Equal(t, mongod, mustShrinkingReplsetStatefulSet(t, scFor(hidden)))
+		assert.Equal(t, mongod, mustShrinkingReplsetStatefulSet(t, scFor(nonVoting)))
 	})
 
 	t.Run("hidden shrink blocks mongod", func(t *testing.T) {
 		cr.Status.PVCShrink = nil
 		cr.SetPVCShrinkState(hidden, state)
-		assert.Equal(t, hidden, shrinkingReplsetStatefulSet(scFor(mongod)))
+		assert.Equal(t, hidden, mustShrinkingReplsetStatefulSet(t, scFor(mongod)))
 	})
 
 	t.Run("other replset does not block", func(t *testing.T) {
 		cr.Status.PVCShrink = nil
 		cr.SetPVCShrinkState(naming.MongodStatefulSetName(cr, &api.ReplsetSpec{Name: "rs1"}), state)
-		assert.Empty(t, shrinkingReplsetStatefulSet(scFor(mongod)))
+		assert.Empty(t, mustShrinkingReplsetStatefulSet(t, scFor(mongod)))
 	})
 }
 
@@ -1229,13 +1575,46 @@ func TestResizeVolumesIfNeeded_VolumeResizeFailedEvent(t *testing.T) {
 	}
 }
 
+func TestReconcilePVCsSkipsGroupsWithoutStorage(t *testing.T) {
+	instances := []api.InstanceSpec{
+		{Name: "data", Replicas: 3, VolumeSpec: sizedVol("1Gi"),
+			RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(2))}},
+		{Name: "arb", Replicas: 1, RSConfig: &api.MemberConfigSpec{
+			ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))}},
+	}
+
+	cr := instanceCR(t, "vol-cr", "vol", instances, unsafeSize)
+	rs := cr.Spec.Replsets[0]
+
+	t.Run("an arbiter group has no data volume", func(t *testing.T) {
+		ctx := t.Context()
+		g := resolveGroup(t, cr, rs, "arb")
+		require.False(t, g.DataBearing)
+		require.Nil(t, g.VolumeSpec, "the resolver drops the volume spec of an arbiter")
+
+		r := buildFakeClient(cr)
+		// No StatefulSet, no PVCs: reaching any further would error or panic.
+		require.NoError(t, r.reconcilePVCs(ctx, cr, &appsv1.StatefulSet{}, g))
+	})
+
+	t.Run("a data-bearing group with no volume spec", func(t *testing.T) {
+		ctx := t.Context()
+		g := resolveGroup(t, cr, rs, "data")
+		require.True(t, g.DataBearing)
+		g.VolumeSpec = nil
+
+		r := buildFakeClient(cr)
+		require.NoError(t, r.reconcilePVCs(ctx, cr, &appsv1.StatefulSet{}, g))
+	})
+}
+
 func TestShrinkStepdownRetry(t *testing.T) {
 	cr, err := readDefaultCR("some-cluster", "ns")
 	require.NoError(t, err)
 	require.NotEmpty(t, cr.Spec.Replsets)
 
 	rs := cr.Spec.Replsets[0]
-	rs.Size = 3
+	rs.Size = new(int32(3))
 
 	labels := naming.MongodLabels(cr, rs)
 	labels[naming.LabelKubernetesReplset] = rs.Name
@@ -1463,6 +1842,47 @@ func TestResizeVolumesIfNeeded_IgnoresPVCsWithoutPods(t *testing.T) {
 	assert.Equal(t, "1Gi", size.String(), "a PVC with no pod must be left alone")
 }
 
+func TestNewShrinkContextResolvesTheGroup(t *testing.T) {
+	cr, err := readDefaultCR("some-cluster", "ns")
+	require.NoError(t, err)
+	cr.Spec.Sharding.Enabled = false
+
+	rs := cr.Spec.Replsets[0]
+	rs.Size = new(int32(0))
+	rs.VolumeSpec = nil
+	rs.Arbiter = api.Arbiter{}
+	rs.NonVoting = api.NonVotingSpec{}
+	rs.Hidden = api.HiddenSpec{}
+	rs.Instances = []api.InstanceSpec{
+		{Name: "hot", Replicas: 3, VolumeSpec: sizedVol("5Gi"),
+			RSConfig: &api.MemberConfigSpec{Priority: new(int32(10))}},
+		{Name: "analytics", Replicas: 1, VolumeSpec: sizedVol("5Gi"),
+			RSConfig: &api.MemberConfigSpec{Votes: new(int32(0)), Priority: new(int32(0))}},
+	}
+
+	for name, want := range map[string]struct {
+		stepdown  bool
+		container string
+	}{
+		"hot":       {stepdown: true, container: naming.ContainerMongod},
+		"analytics": {stepdown: false, container: naming.ContainerMongod},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := resolveGroup(t, cr, rs, name)
+			sts := newStatefulSet(cr.Namespace, g.STSName, g.Labels, resource.MustParse("5Gi"))
+
+			sc, err := newShrinkContext(cr, sts, g.Labels, config.MongodDataVolClaimName, g.VolumeSpec.PersistentVolumeClaim)
+			require.NoError(t, err)
+			require.NotNil(t, sc.group)
+			assert.Equal(t, name, sc.group.Name)
+			assert.True(t, sc.isRSComponent)
+			assert.Equal(t, want.stepdown, sc.needsStepdown,
+				"a custom group's component label is its name; stepdown follows whether it can hold the primary")
+			assert.Equal(t, want.container, sc.group.ContainerName)
+		})
+	}
+}
+
 func TestUnhealthyRSMember(t *testing.T) {
 	member := func(name string, state mongo.MemberState) *mongo.Member {
 		return &mongo.Member{Name: name, State: state}
@@ -1613,7 +2033,7 @@ func TestShrinkPausesOnUnhealthyMember(t *testing.T) {
 	require.NotEmpty(t, cr.Spec.Replsets)
 
 	rs := cr.Spec.Replsets[0]
-	rs.Size = 3
+	rs.Size = new(int32(3))
 
 	labels := naming.MongodLabels(cr, rs)
 	labels[naming.LabelKubernetesReplset] = rs.Name
@@ -2358,7 +2778,7 @@ func TestReconcileMongosStatefulsetKeepsShrinkTarget(t *testing.T) {
 			cr.Spec.Sharding.Mongos.Logs = &api.MongosLogsSpec{PersistentVolumeClaim: logStorageSpec("1Gi").PersistentVolumeClaim}
 			require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
 			// the fake cluster has no config server pods to wait for
-			cr.Spec.Sharding.ConfigsvrReplSet.Size = 0
+			cr.Spec.Sharding.ConfigsvrReplSet.Size = new(int32(0))
 			if tt.shrinkTarget != "" {
 				cr.SetPVCShrinkState(naming.MongosStatefulSetName(cr), api.PVCShrinkState{Phase: "secondaries", TargetSize: tt.shrinkTarget})
 			}
@@ -2812,7 +3232,7 @@ func TestShrinkReplsetRecreatesStatefulSetWithOldClaimTemplate(t *testing.T) {
 			ctx := t.Context()
 			f := newReplsetShrinkFixture(t, specSize, target.String())
 
-			_, err := f.r.reconcileStatefulSet(ctx, f.cr, f.rs, f.ls)
+			_, err := f.r.reconcileStatefulSet(ctx, f.cr, f.rs, f.group(t))
 			require.NoError(t, err)
 			err = f.r.client.Get(ctx, client.ObjectKeyFromObject(f.sts), new(appsv1.StatefulSet))
 			require.True(t, k8serrors.IsNotFound(err), "statefulset with the old claim template must be deleted, got %v", err)
@@ -2820,7 +3240,7 @@ func TestShrinkReplsetRecreatesStatefulSetWithOldClaimTemplate(t *testing.T) {
 
 			// the shrink keeps its target until it is done, so the statefulset is recreated once
 			for range 3 {
-				_, err = f.r.reconcileStatefulSet(ctx, f.cr, f.rs, f.ls)
+				_, err = f.r.reconcileStatefulSet(ctx, f.cr, f.rs, f.group(t))
 				require.NoError(t, err)
 				recreated := new(appsv1.StatefulSet)
 				require.NoError(t, f.r.client.Get(ctx, client.ObjectKeyFromObject(f.sts), recreated))
@@ -2836,7 +3256,7 @@ func TestShrinkReplsetRecreatesStatefulSetWithOldClaimTemplate(t *testing.T) {
 		f := newReplsetShrinkFixture(t, target, target.String())
 		f.r.client = interceptorClient(t, f.r.client, failStatefulSetDelete)
 
-		_, err := f.r.reconcileStatefulSet(t.Context(), f.cr, f.rs, f.ls)
+		_, err := f.r.reconcileStatefulSet(t.Context(), f.cr, f.rs, f.group(t))
 		require.ErrorContains(t, err, "delete statefulset for shrink")
 	})
 
@@ -2844,7 +3264,7 @@ func TestShrinkReplsetRecreatesStatefulSetWithOldClaimTemplate(t *testing.T) {
 		t.Parallel()
 		f := newReplsetShrinkFixture(t, target, "not-a-size")
 
-		_, err := f.r.reconcileStatefulSet(t.Context(), f.cr, f.rs, f.ls)
+		_, err := f.r.reconcileStatefulSet(t.Context(), f.cr, f.rs, f.group(t))
 		require.ErrorContains(t, err, "parse shrink target size")
 	})
 }
@@ -2863,6 +3283,11 @@ type replsetShrinkFixture struct {
 	ls  map[string]string
 	sts *appsv1.StatefulSet
 	pvc *corev1.PersistentVolumeClaim
+}
+
+// group resolves rs0's mongod group from the spec as it is now, as each reconcile does.
+func (f replsetShrinkFixture) group(t *testing.T) membergroup.Group {
+	return resolveGroup(t, f.cr, f.rs, naming.GroupMongod)
 }
 
 // newReplsetShrinkFixture builds rs0 with a 3Gi statefulset and PVC, a saved shrink state and the spec at specSize:
@@ -2887,7 +3312,7 @@ func newReplsetShrinkFixture(t *testing.T, specSize resource.Quantity, targetSiz
 
 	old := resource.MustParse("3Gi")
 	rs.VolumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage] = old
-	sts, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, rs, ls)
+	sts, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, rs, resolveGroup(t, cr, rs, naming.GroupMongod))
 	require.NoError(t, err)
 	sts = sts.DeepCopy()
 
@@ -2902,4 +3327,101 @@ func newReplsetShrinkFixture(t *testing.T, specSize resource.Quantity, targetSiz
 	r.client = rejectClaimTemplateUpdates(r.client)
 
 	return replsetShrinkFixture{r: r, cr: cr, rs: rs, ls: ls, sts: sts, pvc: pvc}
+}
+
+// TestWriteGroupStorageRequestInheritedLogStorage covers where a log volume
+// size is written for an instance group that inherits logStorage from its
+// replica set. The stored CR carries no defaults, as on a real cluster, so the
+// instance has no logStorage of its own there.
+func TestWriteGroupStorageRequestInheritedLogStorage(t *testing.T) {
+	t.Parallel()
+
+	storage := func(size string) *api.StorageSpec {
+		return &api.StorageSpec{PersistentVolumeClaim: &api.PVCSpec{
+			PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+				},
+			},
+		}}
+	}
+	sizeOf := func(s *api.StorageSpec) string {
+		if s == nil {
+			return "<nil>"
+		}
+		q := s.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+		return q.String()
+	}
+
+	// newFixture returns a reconciler whose stored CR is the undefaulted
+	// declaration, and the defaulted working copy a reconcile would hold.
+	newFixture := func(t *testing.T, hotLogs *api.StorageSpec) (*ReconcilePerconaServerMongoDB, *api.PerconaServerMongoDB) {
+		t.Helper()
+
+		cr, err := readDefaultCR("logs-cr", "logs")
+		require.NoError(t, err)
+		cr.Spec.Sharding.Enabled = false
+		cr.Spec.Unsafe.ReplsetSize = true
+		cr.Spec.LogCollector.Enabled = true
+
+		rs := cr.Spec.Replsets[0]
+		rs.Size = new(int32(0))
+		rs.VolumeSpec = nil
+		rs.Arbiter = api.Arbiter{}
+		rs.NonVoting = api.NonVotingSpec{}
+		rs.Hidden = api.HiddenSpec{}
+		rs.LogStorage = storage("2Gi")
+		rs.Instances = []api.InstanceSpec{
+			{Name: "hot", Replicas: 1, VolumeSpec: sizedVol("10Gi"), LogStorage: hotLogs},
+			{Name: "cold", Replicas: 1, VolumeSpec: sizedVol("10Gi")},
+		}
+
+		stored := cr.DeepCopy()
+		require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+		return buildFakeClient(stored), cr
+	}
+	stored := func(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) *api.ReplsetSpec {
+		t.Helper()
+		fresh := new(api.PerconaServerMongoDB)
+		require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), fresh))
+		return fresh.Spec.Replsets[0]
+	}
+	hot := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
+
+	t.Run("autoscaling growth gives the instance its own value", func(t *testing.T) {
+		r, cr := newFixture(t, nil)
+
+		require.NoError(t, r.writeGroupStorageRequest(t.Context(), cr, hot,
+			config.MongodLogVolClaimName, resource.MustParse("3Gi"), storageGrow))
+
+		rs := stored(t, r, cr)
+		assert.Equal(t, "3Gi", sizeOf(rs.Instance("hot").LogStorage))
+		assert.Equal(t, "2Gi", sizeOf(rs.LogStorage), "the replica set's value is untouched")
+		assert.Nil(t, rs.Instance("cold").LogStorage, "a sibling keeps inheriting")
+		assert.Equal(t, "3Gi", sizeOf(cr.Spec.Replsets[0].Instance("hot").LogStorage),
+			"the working copy sees the new size")
+	})
+
+	t.Run("a revert of an inherited value goes to the replica set", func(t *testing.T) {
+		r, cr := newFixture(t, nil)
+
+		require.NoError(t, r.writeGroupStorageRequest(t.Context(), cr, hot,
+			config.MongodLogVolClaimName, resource.MustParse("1Gi"), storageRevert))
+
+		rs := stored(t, r, cr)
+		assert.Equal(t, "1Gi", sizeOf(rs.LogStorage), "the field the user edited is reverted")
+		assert.Nil(t, rs.Instance("hot").LogStorage, "the instance keeps inheriting")
+	})
+
+	t.Run("a revert of an instance's own value stays on the instance", func(t *testing.T) {
+		r, cr := newFixture(t, storage("5Gi"))
+
+		require.NoError(t, r.writeGroupStorageRequest(t.Context(), cr, hot,
+			config.MongodLogVolClaimName, resource.MustParse("4Gi"), storageRevert))
+
+		rs := stored(t, r, cr)
+		assert.Equal(t, "4Gi", sizeOf(rs.Instance("hot").LogStorage))
+		assert.Equal(t, "2Gi", sizeOf(rs.LogStorage))
+	})
 }

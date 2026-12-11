@@ -19,9 +19,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/mongo/driver/topology"
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/labels"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"github.com/percona/percona-backup-mongodb/pbm/config"
@@ -30,8 +29,8 @@ import (
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
-	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 )
 
 func (r *ReconcilePerconaServerMongoDB) reconcilePBM(
@@ -723,57 +722,14 @@ func (r *ReconcilePerconaServerMongoDB) reconcileBackupVersion(ctx context.Conte
 		return errors.New("no replsets found")
 	}
 
-	var rs *psmdbv1.ReplsetSpec
-	for _, r := range cr.Spec.Replsets {
-		rs = r
-		break
-	}
-
-	stsName := naming.MongodStatefulSetName(cr, rs)
-	sts := psmdb.NewStatefulSet(stsName, cr.Namespace)
-	err := r.client.Get(ctx, client.ObjectKeyFromObject(sts), sts)
+	pod, err := r.pbmDiscoveryPod(ctx, cr)
 	if err != nil {
-		return errors.Wrapf(err, "get statefulset/%s", stsName)
-	}
-
-	matchLabels := naming.RSLabels(cr, rs)
-	label, ok := sts.Labels[naming.LabelKubernetesComponent]
-	if ok {
-		matchLabels[naming.LabelKubernetesComponent] = label
-	}
-
-	podList := corev1.PodList{}
-	if err := r.client.List(
-		ctx,
-		&podList,
-		&client.ListOptions{
-			Namespace:     cr.Namespace,
-			LabelSelector: labels.SelectorFromSet(matchLabels),
-		},
-	); err != nil {
-		return errors.Wrap(err, "get pod list")
-	}
-
-	var pod *corev1.Pod
-	for _, p := range podList.Items {
-		if !k8s.IsPodReady(p) {
-			continue
+		if errors.Is(err, errNoEligibleMemberPod) {
+			// Usual while pods start or roll: try again on a later reconcile.
+			log.V(1).Info("no pod available to read the pbm-agent version")
+			return nil
 		}
-
-		if !isContainerAndPodRunning(p, naming.ContainerBackupAgent) {
-			continue
-		}
-
-		if !isPodUpToDate(&p, sts.Status.UpdateRevision, cr.Spec.Backup.Image) {
-			continue
-		}
-
-		pod = &p
-		break
-	}
-	if pod == nil {
-		log.V(1).Info("no ready pods to get pbm-agent version")
-		return nil
+		return errors.Wrap(err, "find a pod to read the pbm-agent version")
 	}
 
 	stdout := &bytes.Buffer{}
@@ -821,4 +777,57 @@ func (r *ReconcilePerconaServerMongoDB) reconcileBackupVersion(ctx context.Conte
 	}
 
 	return nil
+}
+
+// pbmDiscoveryPod returns a pod to read the pbm-agent version from: ready,
+// not terminating, running a backup agent, and already on its StatefulSet's
+// update revision with the current backup image. Pods still waiting for a
+// rollout are skipped, so the version follows the first updated pod rather
+// than the order pods are restarted in. It tries the config server first, then
+// every replset and every data-bearing group. When no pod qualifies the error
+// wraps errNoEligibleMemberPod.
+func (r *ReconcilePerconaServerMongoDB) pbmDiscoveryPod(ctx context.Context, cr *psmdbv1.PerconaServerMongoDB) (*corev1.Pod, error) {
+	repls := cr.Spec.Replsets
+	if cr.Spec.Sharding.Enabled && cr.Spec.Sharding.ConfigsvrReplSet != nil {
+		repls = append([]*psmdbv1.ReplsetSpec{cr.Spec.Sharding.ConfigsvrReplSet}, repls...)
+	}
+
+	for _, rs := range repls {
+		set, err := membergroup.Resolve(cr, rs)
+		if err != nil {
+			return nil, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
+		}
+
+		revisions := make(map[string]string, set.Len())
+		for _, group := range set.GetDataBearing() {
+			sts, err := r.getGroupStatefulset(ctx, cr, group)
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return nil, errors.Wrapf(err, "get statefulset %s", group.STSName)
+			}
+			revisions[group.STSName] = sts.Status.UpdateRevision
+		}
+
+		pod, _, err := r.getEligibleMemberPod(ctx, cr, rs, set,
+			func(group membergroup.Group, pod *corev1.Pod) bool {
+				revision, ok := revisions[group.STSName]
+				return ok &&
+					group.DataBearing &&
+					backup.EligibleForBackup(group, cr) == nil &&
+					k8s.IsPodReady(*pod) &&
+					isContainerAndPodRunning(*pod, group.ContainerName) &&
+					isContainerAndPodRunning(*pod, naming.ContainerBackupAgent) &&
+					isPodUpToDate(pod, revision, cr.Spec.Backup.Image)
+			})
+		if err == nil {
+			return pod, nil
+		}
+		if !errors.Is(err, errNoEligibleMemberPod) {
+			return nil, err
+		}
+	}
+
+	return nil, errors.Wrap(errNoEligibleMemberPod, "no up-to-date pod with a running backup agent")
 }
