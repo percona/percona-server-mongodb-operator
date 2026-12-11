@@ -92,6 +92,13 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
 
+      # The review skills diff against main. The checkout has remote branches
+      # only, so main is created here, at the base of the pull request.
+      - name: Point main at the base branch
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: git branch -f main "origin/$BASE_REF"
+
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -116,6 +123,9 @@ jobs:
           CLAUDE_CODE_SUBAGENT_MODEL: ${{ vars.AI_REVIEW_SUBAGENT_MODEL || 'us.anthropic.claude-opus-5-5' }}
           CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1"
           CLAUDE_CODE_SUBAGENT_EFFORT: ${{ vars.AI_REVIEW_SUBAGENT_EFFORT || 'medium' }}
+          # The action ends the run at the first result message, so a reviewer
+          # started in the background would never report back.
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
         with:
           use_bedrock: "true"
           github_token: ${{ github.token }}
@@ -123,10 +133,12 @@ jobs:
             Review pull request #${{ github.event.pull_request.number }} of ${{ github.repository }}, head commit ${{ github.event.pull_request.head.sha }}.
             Follow `.agents/skills/review-pr/SKILL.md`, including its section "Without a user".
             Write the review to `ai-review/review.md` in the repository root.
+            This checkout is at the head commit and `main` points at the base branch, so review it in place: no worktree, and run every command from the repository root without `cd` or `git -C`.
+            Run the reviewers in the foreground and finish only after `ai-review/review.md` is written.
           claude_args: |
             --model us.anthropic.claude-opus-5-5
             --max-budget-usd ${{ vars.AI_REVIEW_MAX_USD || '15' }}
-            --allowedTools "Read,Glob,Grep,Agent,Write,Edit,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh api:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git worktree:*),Bash(git rev-parse:*),Bash(go build:*),Bash(go vet:*),Bash(go test:*),Bash(make test),Bash(make py-check),Bash(curl -s https://perconadev.atlassian.net/rest/api/3/issue/*)"
+            --allowedTools "Read,Glob,Grep,Agent,Write,Edit,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh api:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(go build:*),Bash(go vet:*),Bash(go test:*),Bash(make test),Bash(make py-check),Bash(curl -s https://perconadev.atlassian.net/rest/api/3/issue/*),Bash(curl -s \"https://perconadev.atlassian.net/rest/api/3/issue/*)"
             --disallowedTools "Bash(git push:*)"
 
       - name: Write the run summary
@@ -154,7 +166,7 @@ jobs:
             if [[ -f $EXECUTION_FILE ]]; then
               jq -r '[.[] | select(.type == "result")] | last
                 | "",
-                  "Cost: $\(.total_cost_usd // "unknown"), wall time: \((.duration_ms // 0) / 60000 | floor) min, turns: \(.num_turns // "unknown")",
+                  "Cost: $\(.total_cost_usd // "unknown"), wall time: \((.duration_ms // 0) / 60000 | floor) min, turns: \(.num_turns // "unknown"), denied tool calls: \(.permission_denials // [] | length)",
                   "",
                   "| Model | Input | Output | Cache read | Cache write |",
                   "| ----- | ----- | ------ | ---------- | ----------- |",
@@ -171,6 +183,13 @@ jobs:
           name: ai-review-report
           path: ai-review/
           retention-days: 35
+
+      - name: Fail when no review was written
+        run: |
+          if [[ ! -s ai-review/review.md ]]; then
+            echo "::error::Claude finished without writing ai-review/review.md"
+            exit 1
+          fi
 
   post:
     needs: [check, review]
@@ -204,11 +223,14 @@ jobs:
             if (process.env.REFUSED) {
               body = `AI review skipped: ${process.env.REFUSED}`;
             } else if (process.env.REVIEW_RESULT === 'success' && fs.existsSync('ai-review/review.md')) {
-              body = fs.readFileSync('ai-review/review.md', 'utf8');
+              body = fs.readFileSync('ai-review/review.md', 'utf8')
+                + '\n\nReact 👍 or 👎 to rate this review. Adding the label again replaces it.';
             } else {
               body = `AI review did not finish (${process.env.REVIEW_RESULT}). See the [run](${run}).`;
             }
-            body = `${marker}\n${body}`;
+            const sha = context.payload.pull_request.head.sha.slice(0, 9);
+            const when = new Date().toISOString().slice(0, 16).replace('T', ' ');
+            body = `${marker}\n<sub>Commit \`${sha}\`, ${when} UTC, [run](${run}). Each run replaces this comment.</sub>\n\n${body}`;
             const comments = await github.paginate(github.rest.issues.listComments, {
               ...context.repo, issue_number, per_page: 100,
             });

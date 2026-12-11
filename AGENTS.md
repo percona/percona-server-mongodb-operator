@@ -101,7 +101,8 @@ after every small commit.
 
 To get the `review-pr` report as a comment on a pull request from a branch of
 this repository, add the `ai-review` label. The workflow removes the label
-when it is done; add it again to review a new head.
+when it is done; add it again to review a new head. Pull requests from forks
+are not reviewed: remove the label by hand and run the skill locally.
 
 ## Commands
 

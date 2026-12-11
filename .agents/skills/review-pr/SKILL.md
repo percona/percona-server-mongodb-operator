@@ -23,7 +23,8 @@ Collect, before any review starts:
 - the Jira ticket named in the title and its acceptance criteria: read it
   with a Jira tool if you have one, or from the public API:
   `curl -s https://perconadev.atlassian.net/rest/api/3/issue/<KEY>?fields=summary,description`.
-  If neither works, go on without it and say so in the report;
+  If neither works, ask the user to paste it; without a user, go on
+  without it and say so in the report;
 - the CI status: `gh pr checks <pr>`.
 
 Sort each changed file into one group, checking the groups in this order,
@@ -87,6 +88,9 @@ The `ai-review` label runs this skill in CI
 (`.github/workflows/ai-review.yml`), where no one reads the report first:
 
 - Review the head commit the prompt names. No cluster is available.
+- Review the checkout in place, with no worktree: it is at the head commit
+  and `main` points at the base branch. Run reviewers in the foreground and
+  write the file only after all of them have reported.
 - Write the review to the file the prompt names, in the format above, and
   post nothing: the workflow posts it as one comment and edits that comment
   on the next run.
