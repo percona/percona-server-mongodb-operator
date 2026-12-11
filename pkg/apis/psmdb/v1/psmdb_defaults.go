@@ -727,6 +727,10 @@ func (cr *PerconaServerMongoDB) CheckNSetDefaults(ctx context.Context, platform 
 
 	cr.setSearchDefaults(platform)
 
+	if err := cr.validateAutoConfig(); err != nil {
+		return errors.Wrap(err, "validate autoConfig")
+	}
+
 	return nil
 }
 
