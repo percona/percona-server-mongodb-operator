@@ -496,8 +496,6 @@ spec:
                               type: string
                             prefix:
                               type: string
-                          required:
-                          - credentialsSecret
                           type: object
                         filesystem:
                           properties:

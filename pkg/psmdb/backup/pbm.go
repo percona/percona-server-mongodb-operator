@@ -599,8 +599,23 @@ func GetPBMStorageAzureConfig(
 	cluster *psmdbv1.PerconaServerMongoDB,
 	stg psmdbv1.BackupStorageSpec,
 ) (config.StorageConf, error) {
+	storageConf := config.StorageConf{
+		Type: storage.Azure,
+		Azure: &azure.Config{
+			Container:   stg.Azure.Container,
+			EndpointURL: stg.Azure.EndpointURL,
+			Prefix:      stg.Azure.Prefix,
+		},
+	}
+
 	if stg.Azure.CredentialsSecret == "" {
-		return config.StorageConf{}, errors.New("no credentials specified for the secret name")
+		// No credentials secret provided — enable WorkloadIdentity so PBM
+		// uses DefaultAzureCredential (AKS Workload Identity / Managed Identity).
+		// EndpointURL must be set explicitly when no account name is configured.
+		storageConf.Azure.Credentials = azure.Credentials{
+			WorkloadIdentity: true,
+		}
+		return storageConf, nil
 	}
 
 	azureSecret, err := getSecret(ctx, k8sclient, cluster.Namespace, stg.Azure.CredentialsSecret)
@@ -618,17 +633,9 @@ func GetPBMStorageAzureConfig(
 		}
 	}
 
-	storageConf := config.StorageConf{
-		Type: storage.Azure,
-		Azure: &azure.Config{
-			Account:     account,
-			Container:   stg.Azure.Container,
-			EndpointURL: stg.Azure.EndpointURL,
-			Prefix:      stg.Azure.Prefix,
-			Credentials: azure.Credentials{
-				Key: storage.MaskedString(key),
-			},
-		},
+	storageConf.Azure.Account = account
+	storageConf.Azure.Credentials = azure.Credentials{
+		Key: storage.MaskedString(key),
 	}
 
 	return storageConf, nil

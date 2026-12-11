@@ -101,8 +101,6 @@ spec:
                     type: string
                   prefix:
                     type: string
-                required:
-                - credentialsSecret
                 type: object
               completed:
                 format: date-time
@@ -1578,8 +1576,6 @@ spec:
                         type: string
                       prefix:
                         type: string
-                    required:
-                    - credentialsSecret
                     type: object
                   completed:
                     format: date-time
@@ -2788,8 +2784,6 @@ spec:
                               type: string
                             prefix:
                               type: string
-                          required:
-                          - credentialsSecret
                           type: object
                         filesystem:
                           properties:

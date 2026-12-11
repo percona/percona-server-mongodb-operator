@@ -671,6 +671,29 @@ func TestPBMStorageConfig(t *testing.T) {
 				},
 			},
 		},
+		"azure-workload-identity": {
+			[]client.Object{},
+			api.BackupStorageSpec{
+				Type: api.BackupStorageAzure,
+				Azure: api.BackupStorageAzureSpec{
+					Container:   "some-container",
+					Prefix:      "psmdb",
+					EndpointURL: "https://mystorageaccount.blob.core.windows.net",
+					// No CredentialsSecret — use Azure Workload Identity / Managed Identity.
+				},
+			},
+			config.StorageConf{
+				Type: storage.Azure,
+				Azure: &azure.Config{
+					Container:   "some-container",
+					EndpointURL: "https://mystorageaccount.blob.core.windows.net",
+					Prefix:      "psmdb",
+					Credentials: azure.Credentials{
+						WorkloadIdentity: true,
+					},
+				},
+			},
+		},
 		"oss": {
 			[]client.Object{
 				&corev1.Secret{
