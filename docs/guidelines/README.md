@@ -35,7 +35,7 @@ Every review skill follows these steps.
    change does well. Action items: a checklist, Critical and Major first.
    When the report goes on a pull request, post it as one comment (for
    example `gh pr review <number> --comment --body-file <report>`), after the
-   user has read it:
+   user has read it (the `ai-review` workflow posts without a reader):
    - severity markers: 🔴 Critical, 🟠 Major, 🔵 Minor, ⚪ Suggestion;
    - a heading with the skill and the verdict, a table with the count of
      findings by severity, and the summary in a GitHub alert

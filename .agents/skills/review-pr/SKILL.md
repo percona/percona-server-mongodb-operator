@@ -20,9 +20,11 @@ Collect, before any review starts:
 - the PR description and the comments already on the PR:
   `gh api repos/<owner>/<repo>/pulls/<pr>/reviews`, `.../pulls/<pr>/comments`
   and `.../issues/<pr>/comments`;
-- the Jira ticket named in the title and its acceptance criteria: if you have
-  a Jira tool, read it; otherwise ask the user to paste it, or go on without
-  it and say so in the report;
+- the Jira ticket named in the title and its acceptance criteria: read it
+  with a Jira tool if you have one, or from the public API:
+  `curl -s https://perconadev.atlassian.net/rest/api/3/issue/<KEY>?fields=summary,description`.
+  If neither works, ask the user to paste it; without a user, go on
+  without it and say so in the report;
 - the CI status: `gh pr checks <pr>`.
 
 Sort each changed file into one group, checking the groups in this order,
@@ -79,3 +81,18 @@ gh pr review <pr> --comment --body-file <file>
 
 If a commit lands on the PR before posting, rerun the reviews on the new
 head, or say in the footer which commit was reviewed.
+
+## Without a user
+
+The `ai-review` label runs this skill in CI
+(`.github/workflows/ai-review.yml`), where no one reads the report first:
+
+- Review the head commit the prompt names. No cluster is available.
+- Review the checkout in place (head commit; `main` is the base branch).
+  Run reviewers in the foreground and tell each that the checkout is shared:
+  a test that proves a finding goes in the report and is deleted after it ran.
+- Write the review to the file the prompt names, in the format above, and
+  post nothing: the workflow posts it as one comment and edits that comment
+  on the next run.
+- Say in the footer that the review ran in CI, which commit it reviewed and
+  what was run to confirm findings.
