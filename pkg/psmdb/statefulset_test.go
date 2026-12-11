@@ -15,6 +15,7 @@ import (
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -1148,13 +1149,6 @@ func TestStatefulSpecLogStoragePerComponent(t *testing.T) {
 		},
 	}
 
-	labels := map[string]func(*api.PerconaServerMongoDB, *api.ReplsetSpec) map[string]string{
-		naming.ComponentMongod:    naming.MongodLabels,
-		naming.ComponentNonVoting: naming.NonVotingLabels,
-		naming.ComponentHidden:    naming.HiddenLabels,
-		naming.ComponentArbiter:   naming.ArbiterLabels,
-	}
-
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1173,8 +1167,12 @@ func TestStatefulSpecLogStoragePerComponent(t *testing.T) {
 			tt.setStorage(rs)
 			require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
 
-			for component, ls := range labels {
-				spec, err := StatefulSpec(t.Context(), cr, rs, ls(cr, rs), cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+
+			for _, group := range set.GetAll() {
+				component := group.Component
+				spec, err := StatefulSpec(t.Context(), cr, rs, group, cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
 				require.NoError(t, err, component)
 
 				idx := slices.IndexFunc(spec.VolumeClaimTemplates, func(pvc corev1.PersistentVolumeClaim) bool {

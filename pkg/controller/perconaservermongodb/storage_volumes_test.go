@@ -30,7 +30,7 @@ func TestDeleteOrphanPVCs(t *testing.T) {
 	require.NoError(t, err)
 	cr.Finalizers = []string{naming.FinalizerDeletePVC}
 
-	ls := naming.MongodLabels(cr, nil)
+	ls := naming.MongodLabels(cr, cr.Spec.Replsets[0])
 	size := resource.MustParse("1Gi")
 
 	kept := []string{

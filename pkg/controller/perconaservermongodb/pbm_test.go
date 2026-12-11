@@ -803,7 +803,7 @@ func TestReconcileBackupVersionNoReadyPods(t *testing.T) {
 					Enabled: true,
 					Image:   "percona/percona-backup-mongodb:latest",
 				},
-				Replsets: []*psmdbv1.ReplsetSpec{{Name: rsName, Size: 3}},
+				Replsets: []*psmdbv1.ReplsetSpec{{Name: rsName, Size: new(int32(3))}},
 			},
 			Status: psmdbv1.PerconaServerMongoDBStatus{Ready: 1},
 		}
@@ -852,7 +852,7 @@ func TestResyncPBMIfNeededStaleCR(t *testing.T) {
 	existing := &psmdbv1.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
 	existing.Annotations = map[string]string{psmdbv1.AnnotationResyncPBM: "true"}
 	existing.Spec.Backup.Enabled = true
-	existing.Spec.Replsets = []*psmdbv1.ReplsetSpec{{Name: "rs0", Size: 3}}
+	existing.Spec.Replsets = []*psmdbv1.ReplsetSpec{{Name: "rs0", Size: new(int32(3))}}
 	r := fakeReconciler(t, existing)
 	ctx := t.Context()
 

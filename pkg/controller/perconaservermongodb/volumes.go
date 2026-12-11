@@ -26,6 +26,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/vectorsearch"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util"
@@ -41,14 +42,9 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePVCs(ctx context.Context, cr *p
 		return errors.Errorf("replset %s not found in cr", ls[naming.LabelKubernetesReplset])
 	}
 	claimName := dataClaimName(ls[naming.LabelKubernetesComponent])
-	volumeSpec := rs.VolumeSpec
-	switch ls[naming.LabelKubernetesComponent] {
-	case naming.ComponentNonVoting:
-		volumeSpec = rs.NonVoting.VolumeSpec
-	case naming.ComponentHidden:
-		volumeSpec = rs.Hidden.VolumeSpec
-	case naming.ComponentSearch:
-		volumeSpec = rs.SearchStorage(cr)
+	volumeSpec, err := componentVolumeSpec(cr, rs, ls[naming.LabelKubernetesComponent])
+	if err != nil {
+		return err
 	}
 	if volumeSpec == nil || volumeSpec.PersistentVolumeClaim.PersistentVolumeClaimSpec == nil {
 		return nil
@@ -78,6 +74,37 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePVCs(ctx context.Context, cr *p
 	}
 
 	return nil
+}
+
+func componentVolumeSpec(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec, component string) (*psmdbv1.VolumeSpec, error) {
+	if component == naming.ComponentSearch {
+		return rs.SearchStorage(cr), nil
+	}
+
+	set, err := membergroup.Resolve(cr, rs)
+	if err != nil {
+		return nil, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
+	}
+	group, err := componentGroup(set, component)
+	if err != nil {
+		return nil, err
+	}
+	if !group.DataBearing {
+		return nil, nil
+	}
+
+	return groupStorageTarget(rs, group.Source)
+}
+
+func componentGroup(set *membergroup.Set, component string) (membergroup.Group, error) {
+	group, ok := set.GetByComponent(component)
+	if !ok && component == naming.ComponentConfigSrv {
+		group, ok = set.GetByName(naming.GroupMongod)
+	}
+	if !ok {
+		return membergroup.Group{}, errors.Errorf("no member group for component %s in replset %s", component, set.GetReplsetName())
+	}
+	return group, nil
 }
 
 func dataClaimName(component string) string {
@@ -115,10 +142,10 @@ func componentReplset(cr *psmdbv1.PerconaServerMongoDB, sts *appsv1.StatefulSet)
 	switch sts.Labels[naming.LabelKubernetesComponent] {
 	case naming.ComponentConfigSrv:
 		return cr.Spec.Sharding.ConfigsvrReplSet
-	case naming.ComponentMongod, naming.ComponentNonVoting, naming.ComponentHidden:
-		return cr.Spec.Replset(sts.Labels[naming.LabelKubernetesReplset])
+	case "", naming.ComponentMongos, naming.ComponentSearch, naming.ComponentArbiter:
+		return nil
 	}
-	return nil
+	return cr.Spec.Replset(sts.Labels[naming.LabelKubernetesReplset])
 }
 
 // reconcileExtraPVCs keeps the PVCs of a non-data claim in sync with the CR.
@@ -646,31 +673,6 @@ func (r *ReconcilePerconaServerMongoDB) revertVolumeTemplate(ctx context.Context
 	}
 
 	switch component {
-	case naming.ComponentMongod, naming.ComponentNonVoting, naming.ComponentHidden:
-		replset, ok := sts.Labels[naming.LabelKubernetesReplset]
-		if !ok {
-			return errors.New("missing replset label")
-		}
-
-		rs := cr.Spec.Replset(replset)
-		if rs == nil {
-			return errors.Errorf("replset %s not found in cr", replset)
-		}
-
-		volumeSpec := rs.VolumeSpec
-		switch component {
-		case naming.ComponentNonVoting:
-			volumeSpec = rs.NonVoting.VolumeSpec
-		case naming.ComponentHidden:
-			volumeSpec = rs.Hidden.VolumeSpec
-		}
-
-		if volumeSpec == nil || volumeSpec.PersistentVolumeClaim.Resources.Requests == nil {
-			return errors.Errorf("missing volume spec for %s/%s", replset, component)
-		}
-
-		log.Info("Reverting volume template for replset", "replset", replset, "component", component, "originalSize", originalSize)
-		volumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage] = originalSize
 	case naming.ComponentSearch:
 		replset, ok := sts.Labels[naming.LabelKubernetesReplset]
 		if !ok {
@@ -706,7 +708,26 @@ func (r *ReconcilePerconaServerMongoDB) revertVolumeTemplate(ctx context.Context
 		log.Info("Reverting volume template for configsvr", "originalSize", originalSize)
 		cr.Spec.Sharding.ConfigsvrReplSet.VolumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage] = originalSize
 	default:
-		return errors.Errorf("unsupported component %s", component)
+		replset, ok := sts.Labels[naming.LabelKubernetesReplset]
+		if !ok {
+			return errors.New("missing replset label")
+		}
+
+		rs := cr.Spec.Replset(replset)
+		if rs == nil {
+			return errors.Errorf("replset %s not found in cr", replset)
+		}
+
+		volumeSpec, err := componentVolumeSpec(cr, rs, component)
+		if err != nil {
+			return err
+		}
+		if volumeSpec == nil || volumeSpec.PersistentVolumeClaim.Resources.Requests == nil {
+			return errors.Errorf("missing volume spec for %s/%s", replset, component)
+		}
+
+		log.Info("Reverting volume template for replset", "replset", replset, "component", component, "originalSize", originalSize)
+		volumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage] = originalSize
 	}
 
 	if err := r.patchCR(ctx, cr, orig); err != nil {
@@ -724,6 +745,8 @@ type shrinkContext struct {
 	pvcSpec       psmdbv1.PVCSpec
 	component     string
 	replset       *psmdbv1.ReplsetSpec
+	replicas      int32
+	members       int32
 	isRSComponent bool
 	needsStepdown bool
 	// waitingFor is the reason recorded before this reconcile; a Warning is emitted only when it changes.
@@ -761,8 +784,27 @@ func (r *ReconcilePerconaServerMongoDB) shrinkVolumesIfNeeded(
 		component:     component,
 		replset:       replset,
 		isRSComponent: component != naming.ComponentMongos,
-		needsStepdown: component == naming.ComponentMongod || component == naming.ComponentConfigSrv,
 		waitingFor:    state.WaitingFor,
+	}
+
+	if replset != nil && sc.isRSComponent {
+		set, err := membergroup.Resolve(cr, replset)
+		if err != nil {
+			return errors.Wrapf(err, "resolve member groups for replset %s", replset.Name)
+		}
+		group, err := componentGroup(set, component)
+		if err != nil {
+			return err
+		}
+		sc.replicas = group.Replicas
+		sc.needsStepdown = group.PrimaryEligible
+		sc.members = replset.GetMongodSize()
+		if replset.InstanceMode() {
+			sc.members = 0
+			for _, g := range set.GetDataBearing() {
+				sc.members += g.Replicas
+			}
+		}
 	}
 
 	// Route to the correct phase
@@ -858,7 +900,7 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 	}
 
 	// Reject single-member replica set (no sync source for initial sync)
-	if sc.isRSComponent && sc.replset != nil && sc.replset.Size == 1 {
+	if sc.isRSComponent && sc.replset != nil && sc.members == 1 {
 		if err := r.revertVolumeTemplate(ctx, sc.cr, sc.sts, sc.claimName, actual); err != nil {
 			return errors.Wrapf(err, "revert volume template for sts/%s", sc.sts.Name)
 		}
@@ -908,7 +950,7 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 	}
 
 	// Disable balancer for sharded clusters when shrinking shard or configsvr
-	if sc.cr.Spec.Sharding.Enabled && (sc.component == naming.ComponentMongod || sc.component == naming.ComponentConfigSrv) {
+	if sc.cr.Spec.Sharding.Enabled && sc.needsStepdown {
 		if err := r.disableBalancer(ctx, sc.cr); err != nil {
 			return errors.Wrap(err, "disable balancer for PVC shrink")
 		}
@@ -1003,7 +1045,7 @@ func (r *ReconcilePerconaServerMongoDB) shrinkProcessPods(
 	}
 
 	// Sort descending by ordinal (highest first)
-	sortPodsByOrdinal(podList.Items, func(i, j int) bool { return i > j })
+	util.SortPodsByOrdinalDesc(podList.Items)
 
 	// List PVCs
 	pvcList := corev1.PersistentVolumeClaimList{}
@@ -1029,7 +1071,7 @@ func (r *ReconcilePerconaServerMongoDB) shrinkProcessPods(
 	case sc.sts.Spec.Replicas != nil:
 		replicas = int(*sc.sts.Spec.Replicas)
 	case sc.replset != nil && sc.isRSComponent:
-		replicas = int(sc.replset.Size)
+		replicas = int(sc.replicas)
 	default:
 		log.Info("Waiting for statefulset replicas to be known")
 		return nil
@@ -1373,12 +1415,13 @@ func clearStalePVCShrinkStates(ctx context.Context, cr *psmdbv1.PerconaServerMon
 
 	wanted := make(map[string]bool)
 	for _, rs := range repls {
-		wanted[naming.MongodStatefulSetName(cr, rs)] = true
-		if rs.NonVoting.Enabled {
-			wanted[naming.NonVotingStatefulSetName(cr, rs)] = true
+		set, err := membergroup.Resolve(cr, rs)
+		if err != nil {
+			logf.FromContext(ctx).WithName("PVCShrink").Error(err, "resolve member groups", "replset", rs.Name)
+			return
 		}
-		if rs.Hidden.Enabled {
-			wanted[naming.HiddenStatefulSetName(cr, rs)] = true
+		for _, name := range set.GetStatefulSetNames() {
+			wanted[name] = true
 		}
 	}
 	if mongosLogStorageResizable(cr) {
@@ -1511,4 +1554,31 @@ func (r *ReconcilePerconaServerMongoDB) fixVolumeLabels(ctx context.Context, sts
 	}
 
 	return nil
+}
+
+// groupStorageTarget returns the VolumeSpec the group owns.
+func groupStorageTarget(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef) (*psmdbv1.VolumeSpec, error) {
+	if source.InstanceName != "" {
+		inst := rs.Instance(source.InstanceName)
+		if inst == nil {
+			return nil, errors.Errorf("instance %s not found in replset %s",
+				source.InstanceName, rs.Name)
+		}
+		if inst.IsArbiterOnly() {
+			return nil, errors.Errorf("instance %s of replset %s has no data volume to resize",
+				source.InstanceName, rs.Name)
+		}
+		return inst.VolumeSpec, nil
+	}
+
+	switch source.LegacyRole {
+	case "nonvoting":
+		return rs.NonVoting.VolumeSpec, nil
+	case "hidden":
+		return rs.Hidden.VolumeSpec, nil
+	case "arbiter":
+		return nil, errors.Errorf("replset %s arbiter has no data volume", rs.Name)
+	default:
+		return rs.VolumeSpec, nil
+	}
 }

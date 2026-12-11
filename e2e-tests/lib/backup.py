@@ -2,11 +2,14 @@ import json
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from .allure_support import step
+from .instances import wait_until
 from .kubectl import kubectl_bin, wait_cluster_consistency
 from .secrets import get_secret_data
 from .utils import aws_cli_s3, retry
@@ -384,3 +387,125 @@ def wait_physical_restore(
         f"restore {restore_name}. Last state: {state or 'unknown'}, "
         f"resync annotations: {sorted(resyncing)}"
     )
+
+
+API_VERSION = "psmdb.percona.com/v1"
+
+
+def create_backup(
+    name: str, cluster: str, storage: str = "local-s3", backup_type: str | None = None
+) -> None:
+    """Create a backup object. backup_type None means the operator's default (logical)."""
+    spec: dict[str, Any] = {"clusterName": cluster, "storageName": storage}
+    if backup_type:
+        spec["type"] = backup_type
+
+    logger.info(f"Creating {backup_type or 'logical'} backup {name}")
+    kubectl_bin(
+        "apply",
+        "-f",
+        "-",
+        input_data=yaml.dump(
+            {
+                "apiVersion": API_VERSION,
+                "kind": "PerconaServerMongoDBBackup",
+                "metadata": {"name": name},
+                "spec": spec,
+            }
+        ),
+    )
+
+
+def backup_field(name: str, path: str) -> str:
+    return kubectl_bin(
+        "get", "psmdb-backup", name, "-o", f"jsonpath={{{path}}}", check=False
+    ).strip()
+
+
+def create_restore(
+    name: str,
+    cluster: str,
+    backup_name: str,
+    pitr_type: str | None = None,
+    pitr_date: str | None = None,
+) -> None:
+    """Create a restore object, optionally recovering to a PITR target.
+
+    Whether the restore runs logically or physically is not stated here: the
+    operator takes it from the backup being restored.
+    """
+    spec: dict[str, Any] = {"clusterName": cluster, "backupName": backup_name}
+    if pitr_type:
+        pitr: dict[str, Any] = {"type": pitr_type}
+        if pitr_date:
+            pitr["date"] = pitr_date
+        spec["pitr"] = pitr
+
+    logger.info(f"Creating restore {name} from {backup_name} (pitr={pitr_type} {pitr_date})")
+    kubectl_bin(
+        "apply",
+        "-f",
+        "-",
+        input_data=yaml.dump(
+            {
+                "apiVersion": API_VERSION,
+                "kind": "PerconaServerMongoDBRestore",
+                "metadata": {"name": name},
+                "spec": spec,
+            }
+        ),
+    )
+
+
+def restore_field(name: str, path: str) -> str:
+    return kubectl_bin(
+        "get", "psmdb-restore", name, "-o", f"jsonpath={{{path}}}", check=False
+    ).strip()
+
+
+def pbm_status(pod: str) -> dict[str, Any]:
+    """Run `pbm status -o json` in a pod's backup-agent container."""
+    out = kubectl_bin("exec", pod, "-c", "backup-agent", "--", "pbm", "status", "-o", "json")
+    status: dict[str, Any] = json.loads(out)
+    return status
+
+
+def latest_oplog_chunk_ts(pod: str) -> int:
+    """End of the newest uploaded PITR oplog chunk, as a unix timestamp.
+
+    0 when PITR has not produced a chunk yet, so callers can poll on it without
+    special-casing the empty state.
+    """
+    chunks = ((pbm_status(pod).get("backups") or {}).get("pitrChunks") or {}).get(
+        "pitrChunks"
+    ) or []
+    if not chunks:
+        return 0
+    return int(((chunks[-1].get("range") or {}).get("end")) or 0)
+
+
+def wait_for_oplog_past(pod: str, target_ts: int, timeout: int = 900) -> None:
+    """Wait until an uploaded oplog chunk covers target_ts.
+
+    A PITR restore to a target the chunks do not reach yet is rejected by the
+    operator (GetPITRChunkContains), so every date restore has to wait here
+    first rather than assume the agent has caught up.
+    """
+
+    def caught_up() -> bool:
+        latest = latest_oplog_chunk_ts(pod)
+        logger.info(
+            f"latest oplog chunk {format_pitr_date(latest)} vs target {format_pitr_date(target_ts)}"
+        )
+        return latest > target_ts
+
+    wait_until(f"oplog chunks to cover {format_pitr_date(target_ts)}", caught_up, timeout=timeout)
+
+
+def format_pitr_date(ts: float) -> str:
+    """Format a unix timestamp the way spec.pitr.date is parsed ("2006-01-02 15:04:05" UTC)."""
+    return datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def now_ts() -> int:
+    return int(time.time())
