@@ -1005,7 +1005,6 @@ type ReplsetSpec struct {
 	Hidden    HiddenSpec    `json:"hidden,omitempty"`
 
 	// Instances declares the replia set's topology as named member groups.
-	// Requires crVersion > 1.24.0.
 	// Mutually exclusive with size, arbiter, nonvoting and hidden.
 	// +listType=map
 	// +listMapKey=name

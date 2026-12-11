@@ -1234,7 +1234,7 @@ func TestReconcilePDBExcludesSearchOnExistingPDB(t *testing.T) {
 	old := psmdb.PodDisruptionBudget(rs.PodDisruptionBudget, "pdb-cr-rs0", cr.Namespace, ls)
 	r := buildFakeClient(cr, old)
 
-	require.NoError(t, r.reconcilePDB(t.Context(), cr, rs.PodDisruptionBudget, ls, rs.Name, cr.Namespace, naming.ComponentSearch))
+	require.NoError(t, r.reconcilePDB(t.Context(), cr, rs.PodDisruptionBudget, ls, naming.ReplsetPDBName(cr, rs.Name), cr.Namespace, naming.ComponentSearch))
 
 	got := new(policyv1.PodDisruptionBudget)
 	require.NoError(t, r.client.Get(t.Context(), client.ObjectKey{Namespace: cr.Namespace, Name: "pdb-cr-rs0"}, got))
@@ -1245,4 +1245,86 @@ func TestReconcilePDBExcludesSearchOnExistingPDB(t *testing.T) {
 		Values:   []string{naming.ComponentSearch},
 	}, got.Spec.Selector.MatchExpressions[0])
 	assert.Equal(t, ls, got.Spec.Selector.MatchLabels)
+}
+
+// TestRemovedWorkloadsTakeTheirPDB covers the PodDisruptionBudgets owned by the
+// cluster rather than a StatefulSet: they are not garbage-collected with the
+// workload, so removing a replset, the config server or mongos removes them.
+func TestRemovedWorkloadsTakeTheirPDB(t *testing.T) {
+	t.Parallel()
+
+	pdb := func(cr *psmdbv1.PerconaServerMongoDB, name string) *policyv1.PodDisruptionBudget {
+		return &policyv1.PodDisruptionBudget{Name: name, Namespace: cr.Namespace}
+	}
+	exists := func(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *psmdbv1.PerconaServerMongoDB, name string) bool {
+		t.Helper()
+		err := r.client.Get(t.Context(), client.ObjectKey{Namespace: cr.Namespace, Name: name}, new(policyv1.PodDisruptionBudget))
+		if k8serrors.IsNotFound(err) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+
+	t.Run("a replset removed from the spec", func(t *testing.T) {
+		cr := legacyCR(t, "pdb-cr", "pdb")
+
+		// rs1 still has a workload but is no longer declared.
+		removed := cr.Spec.Replsets[0].DeepCopy()
+		removed.Name = "rs1"
+		group := resolveGroup(t, cr, removed, naming.GroupMongod)
+
+		r := buildFakeClient(cr, groupSTS(cr, removed, group, 1, 1), pdb(cr, naming.ReplsetPDBName(cr, "rs0")), pdb(cr, naming.ReplsetPDBName(cr, "rs1")))
+		r.mongoClientProvider = &initMongoClientProvider{cr: cr}
+
+		require.NoError(t, r.cleanupReplsetShards(t.Context(), cr))
+
+		assert.False(t, exists(t, r, cr, naming.ReplsetPDBName(cr, "rs1")), "the removed replset's PDB is deleted")
+		assert.True(t, exists(t, r, cr, naming.ReplsetPDBName(cr, "rs0")), "a declared replset keeps its PDB")
+	})
+
+	t.Run("sharding disabled", func(t *testing.T) {
+		cr := legacyCR(t, "pdb-cr", "pdb")
+		r := buildFakeClient(cr, pdb(cr, naming.ReplsetPDBName(cr, "rs0")), pdb(cr, naming.ReplsetPDBName(cr, psmdbv1.ConfigReplSetName)), pdb(cr, naming.MongosPDBName(cr)))
+
+		require.NoError(t, r.deleteMongosIfNeeded(t.Context(), cr))
+		require.NoError(t, r.deleteCfgIfNeeded(t.Context(), cr))
+
+		assert.False(t, exists(t, r, cr, naming.MongosPDBName(cr)))
+		assert.False(t, exists(t, r, cr, naming.ReplsetPDBName(cr, psmdbv1.ConfigReplSetName)))
+		assert.True(t, exists(t, r, cr, naming.ReplsetPDBName(cr, "rs0")))
+	})
+}
+
+// TestCleanupStalePDBs covers the per-StatefulSet budgets earlier versions
+// created: the per-replset budget replaces them, so they are deleted. The
+// names are literal: they must match what those versions created.
+func TestCleanupStalePDBs(t *testing.T) {
+	t.Parallel()
+
+	cr := legacyCR(t, "pdb-cr", "pdb")
+	rs := cr.Spec.Replsets[0]
+
+	stale := []string{
+		"pdb-cr-mongod-rs0",
+		"pdb-cr-arbiter-rs0",
+		"pdb-cr-hidden-rs0",
+		"pdb-cr-nonVoting-rs0",
+		"pdb-cr-cfg-cfg",
+		"pdb-cr-mongos-",
+	}
+	kept := naming.ReplsetPDBName(cr, rs.Name)
+
+	objs := []client.Object{cr, &policyv1.PodDisruptionBudget{Name: kept, Namespace: cr.Namespace}}
+	for _, name := range stale {
+		objs = append(objs, &policyv1.PodDisruptionBudget{Name: name, Namespace: cr.Namespace})
+	}
+	r := buildFakeClient(objs...)
+
+	require.NoError(t, r.cleanupStalePDBs(t.Context(), cr, rs))
+
+	pdbs := new(policyv1.PodDisruptionBudgetList)
+	require.NoError(t, r.client.List(t.Context(), pdbs, client.InNamespace(cr.Namespace)))
+	require.Len(t, pdbs.Items, 1, "only the per-replset budget is left")
+	assert.Equal(t, kept, pdbs.Items[0].Name)
 }

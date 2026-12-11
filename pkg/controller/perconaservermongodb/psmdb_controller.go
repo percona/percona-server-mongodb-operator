@@ -22,6 +22,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -552,6 +553,10 @@ func (r *ReconcilePerconaServerMongoDB) cleanupReplsetShards(ctx context.Context
 				return errors.Wrapf(err, "failed to remove rs %s", rsd.name)
 			}
 		}
+
+		if err := r.deletePDB(ctx, cr, naming.ReplsetPDBName(cr, rsd.name)); err != nil {
+			return errors.Wrapf(err, "failed to remove rs %s", rsd.name)
+		}
 	}
 	return nil
 }
@@ -574,7 +579,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileReplset(ctx context.Context, cr
 
 	// Search (mongot) pods carry the replset labels but are not members: they
 	// must not use up the members' disruption budget.
-	if err := r.reconcilePDB(ctx, cr, replset.PodDisruptionBudget, naming.RSLabels(cr, replset), replset.Name, cr.GetNamespace(), naming.ComponentSearch); err != nil {
+	if err := r.reconcilePDB(ctx, cr, replset.PodDisruptionBudget, naming.RSLabels(cr, replset), naming.ReplsetPDBName(cr, replset.Name), cr.GetNamespace(), naming.ComponentSearch); err != nil {
 		return errors.Wrapf(err, "reconcile PDB for replset %s", replset.Name)
 	}
 
@@ -1241,6 +1246,10 @@ func (r *ReconcilePerconaServerMongoDB) deleteCfgIfNeeded(ctx context.Context, c
 		return errors.Wrapf(err, "failed to delete config service: %s", svc.Name)
 	}
 
+	if err := r.deletePDB(ctx, cr, naming.ReplsetPDBName(cr, api.ConfigReplSetName)); err != nil {
+		return errors.Wrap(err, "failed to delete config server PDB")
+	}
+
 	return nil
 }
 
@@ -1304,6 +1313,10 @@ func (r *ReconcilePerconaServerMongoDB) deleteMongosIfNeeded(ctx context.Context
 
 	if err := k8sutils.DeleteIfExists(ctx, r.client, psmdb.MongosStatefulset(cr)); err != nil {
 		return errors.Wrap(err, "failed to delete mongos statefulset")
+	}
+
+	if err := r.deletePDB(ctx, cr, naming.MongosPDBName(cr)); err != nil {
+		return errors.Wrap(err, "failed to delete mongos PDB")
 	}
 	return nil
 }
@@ -1818,7 +1831,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongosStatefulset(ctx context.C
 		return errors.Wrapf(err, "update or create mongos %s", sts)
 	}
 
-	err = r.reconcilePDB(ctx, cr, cr.Spec.Sharding.Mongos.PodDisruptionBudget, naming.MongosLabels(cr), naming.ComponentMongos, cr.GetNamespace())
+	err = r.reconcilePDB(ctx, cr, cr.Spec.Sharding.Mongos.PodDisruptionBudget, naming.MongosLabels(cr), naming.MongosPDBName(cr), cr.GetNamespace())
 	if err != nil {
 		return errors.Wrap(err, "reconcile PodDisruptionBudget for mongos")
 	}
@@ -2009,12 +2022,23 @@ func secretHash(secret *corev1.Secret) string {
 	return fmt.Sprintf("%x", md5.Sum([]byte(secretString)))
 }
 
+// deletePDB removes a PodDisruptionBudget reconcilePDB created. They are owned
+// by the cluster, so they are not garbage-collected with the workload: the
+// code that removes a replset or mongos removes its budget too.
+func (r *ReconcilePerconaServerMongoDB) deletePDB(ctx context.Context, cr *api.PerconaServerMongoDB, name string) error {
+	pdb := &policyv1.PodDisruptionBudget{Name: name, Namespace: cr.Namespace}
+	if err := k8sutils.DeleteIfExists(ctx, r.client, pdb); err != nil {
+		return errors.Wrapf(err, "delete PDB %s", pdb.Name)
+	}
+	return nil
+}
+
 func (r *ReconcilePerconaServerMongoDB) reconcilePDB(
 	ctx context.Context,
 	cr *api.PerconaServerMongoDB,
 	spec *api.PodDisruptionBudgetSpec,
 	labels map[string]string,
-	nameSuffix string,
+	name string,
 	namespace string,
 	excludeComponents ...string,
 ) error {
@@ -2022,7 +2046,6 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePDB(
 		return nil
 	}
 
-	name := fmt.Sprintf("%s-%s", cr.GetName(), nameSuffix)
 	pdb := psmdb.PodDisruptionBudget(spec, name, namespace, labels, excludeComponents...)
 	if cr.CompareVersion("1.17.0") < 0 {
 		pdb.Labels = nil

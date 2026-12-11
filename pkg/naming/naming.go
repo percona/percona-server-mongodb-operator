@@ -70,6 +70,17 @@ func MongosStatefulSetName(cr *psmdbv1.PerconaServerMongoDB) string {
 	return fmt.Sprintf("%s-%s", cr.Name, ComponentMongos)
 }
 
+// ReplsetPDBName is the name of the PodDisruptionBudget covering every member
+// of a replset.
+func ReplsetPDBName(cr *psmdbv1.PerconaServerMongoDB, rsName string) string {
+	return cr.Name + "-" + rsName
+}
+
+// MongosPDBName is the name of the PodDisruptionBudget covering the mongos pods.
+func MongosPDBName(cr *psmdbv1.PerconaServerMongoDB) string {
+	return cr.Name + "-" + ComponentMongos
+}
+
 func SearchStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
 	return fmt.Sprintf("%s-%s-%s", cr.Name, rs.Name, ComponentSearch)
 }

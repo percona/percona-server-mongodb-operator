@@ -2,14 +2,12 @@ package perconaservermongodb
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"slices"
 
 	"github.com/pkg/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	policyv1 "k8s.io/api/policy/v1"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
@@ -238,27 +236,24 @@ func (r *ReconcilePerconaServerMongoDB) cleanupStalePDBs(
 	cr *api.PerconaServerMongoDB,
 	rs *api.ReplsetSpec,
 ) error {
+	pdb := func(component, rsName string) string {
+		return cr.Name + "-" + component + "-" + rsName
+	}
 	toDelete := []string{
-		fmt.Sprintf("%s-%s-%s", cr.Name, naming.ComponentArbiter, rs.Name),
-		fmt.Sprintf("%s-%s-%s", cr.Name, naming.ComponentHidden, rs.Name),
-		fmt.Sprintf("%s-%s-%s", cr.Name, naming.ComponentMongod, rs.Name),
-		fmt.Sprintf("%s-%s-%s", cr.Name, naming.ComponentNonVoting, rs.Name),
-		fmt.Sprintf("%s-%s-%s", cr.Name, naming.ComponentConfigSrv, naming.ComponentConfigSrv),
-		fmt.Sprintf("%s-%s-", cr.Name, naming.ComponentMongos),
+		pdb(naming.ComponentArbiter, rs.Name),
+		pdb(naming.ComponentHidden, rs.Name),
+		pdb(naming.ComponentMongod, rs.Name),
+		pdb(naming.ComponentNonVoting, rs.Name),
+		pdb(naming.ComponentConfigSrv, naming.ComponentConfigSrv),
+		pdb(naming.ComponentMongos, ""),
 	}
 
-	for _, pdbName := range toDelete {
-		pdb := &policyv1.PodDisruptionBudget{
-			Name:      pdbName,
-			Namespace: cr.Namespace,
-		}
-
-		if err := k8s.DeleteIfExists(ctx, r.client, pdb); err != nil {
-			return errors.Wrapf(err, "delete stale PDB %s", pdbName)
+	for _, name := range toDelete {
+		if err := r.deletePDB(ctx, cr, name); err != nil {
+			return errors.Wrap(err, "delete stale PDB")
 		}
 	}
 	return nil
-
 }
 
 func (r *ReconcilePerconaServerMongoDB) getStatefulsetFromReplset(
