@@ -1,0 +1,8 @@
+#!/bin/bash
+
+# Upgrade step 1 of upgrade-consistency-sharded-tls, split off so that each part runs in under
+# 25 minutes. The steps, versions, conf and compare files are in ../upgrade-consistency-sharded-tls.
+set -o errexit
+
+export E2E_TEST_PART=upgrade-1
+exec "$(dirname "$0")/../upgrade-consistency-sharded-tls/run"

@@ -356,6 +356,16 @@ tests:
     operatorModes: [cluster-wide, namespaced]
     groups: [backup, sharding]
 
+  demand-backup-snapshot-cross-cluster:
+    suites: [pr, release, backups]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [backup, sharding]
+
+  demand-backup-snapshot-encrypted:
+    suites: [pr, release, backups]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [backup, sharding]
+
   demand-backup-snapshot-vault:
     suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
@@ -393,6 +403,11 @@ tests:
     groups: [core]
 
   journal-pvc:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [storage]
+
+  journal-pvc-backup:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [storage]
@@ -476,7 +491,18 @@ tests:
     operatorModes: [cluster-wide, namespaced]
     groups: [pitr]
 
+  pitr-backup-source:
+    suites: [pr, release, minikube, distro]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [pitr]
+
   pitr-physical:
+    suites: [pr, release, backups, distro]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [pitr]
+    ownCluster: true
+
+  pitr-physical-latest:
     suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [pitr]
@@ -667,6 +693,18 @@ tests:
     groups: [upgrade]
 
   upgrade-consistency-sharded-tls:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [upgrade, sharding, tls]
+    ownCluster: true
+
+  upgrade-consistency-sharded-tls-upgrade-1:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [upgrade, sharding, tls]
+    ownCluster: true
+
+  upgrade-consistency-sharded-tls-upgrade-2:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [upgrade, sharding, tls]

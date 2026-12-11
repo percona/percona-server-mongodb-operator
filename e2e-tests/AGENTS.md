@@ -30,6 +30,13 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. These rules cover
   `PLACEMENT_RULES` (`select_tests.py`) in the same PR.
 - Many tests run at the same time on one CI machine. Write local files into a
   `mktemp -d` directory, never to a fixed path such as `/tmp/s3-cert.pem`.
+- Keep a test under 25 minutes in CI, so the PR check can spread the tests
+  over its clusters. Split a longer test by independent scenario, each part
+  with its own cluster. A pytest test gets a directory per part, with shared
+  steps in `lib/` and its own copies of the conf and compare files it reads.
+  A bash test keeps its steps in one `run` that picks the part from
+  `E2E_TEST_PART`; every other part is a directory whose `run` only sets
+  `E2E_TEST_PART` and starts it (example: `pitr-backup-source`).
 
 ## Running locally
 

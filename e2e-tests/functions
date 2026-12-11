@@ -2065,16 +2065,19 @@ curl_qan_values() {
 		| jq -e 'any(.rows[]?; .sparkline != null)'
 }
 
+# get_qan_values polls PMM until QAN has data for the environment: attempts tries, 2 seconds apart.
 get_qan_values() {
 	local service_type=$1
 	local environment=$2
 	local user_pass=$3
 	local auth_type=${4:-basic}
+	local attempts=${5:-30}
 	local start
 	local end
 	local endpoint
 	start=$($date -u -d '-12 hour' '+%Y-%m-%dT%H:%M:%S%:z')
-	end=$($date -u '+%Y-%m-%dT%H:%M:%S%:z')
+	# In the future, so that every attempt of the poll below also sees data that arrives later.
+	end=$($date -u -d '+1 hour' '+%Y-%m-%dT%H:%M:%S%:z')
 	endpoint=$(get_service_endpoint monitoring-service)
 
 	cat >payload.json <<EOF
@@ -2109,7 +2112,7 @@ get_qan_values() {
 }
 EOF
 
-	retry 30 2 curl_qan_values payload.json "$endpoint" "$user_pass" "$auth_type"
+	retry "$attempts" 2 curl_qan_values payload.json "$endpoint" "$user_pass" "$auth_type"
 	rm -f payload.json
 }
 
@@ -3063,6 +3066,26 @@ get_latest_oplog_chunk_ts() {
 	echo $(kubectl_bin exec ${cluster}-rs0-0 -c backup-agent -- pbm status -o json | jq '.backups.pitrChunks.pitrChunks | last | .range.end')
 }
 
+# Waits until PBM has uploaded an oplog chunk of the cluster that ends after the given time
+# (seconds since epoch, from the cluster's clock), so a restore can reach a write made at that time.
+wait_for_oplog_chunk_after() {
+	local cluster_name=$1
+	local after=$2
+	local chunk=''
+	local retries=0
+
+	desc 'waiting for chunks to be uploaded'
+	until [[ ${chunk} =~ ^[0-9]+$ && ${chunk} -gt ${after} ]]; do
+		if [[ $retries -gt 36 ]]; then
+			echo "No oplog chunk of ${cluster_name} ends after $(format_date "${after}"), last chunk ends at '${chunk}'"
+			exit 1
+		fi
+		retries=$((retries + 1))
+		sleep 10
+		chunk=$(get_latest_oplog_chunk_ts "${cluster_name}")
+	done
+}
+
 format_date() {
 	local timestamp=$1
 	echo $(TZ=UTC $date -d@${timestamp} '+%Y-%m-%d %H:%M:%S')
@@ -3451,6 +3474,35 @@ check_autoscaling_status() {
 			retry=$((retry + 1))
 		done
 		echo
+	done
+}
+
+# Waits until every pod of the StatefulSet runs its current template and is ready, and, when a
+# container is given, until the template has that container. With min_generation, it first waits
+# until the operator has updated the StatefulSet to at least that generation. The operator's
+# StatefulSets use OnDelete, so `kubectl rollout status` does not work for them.
+wait_for_sts_rollout() {
+	local sts=$1
+	local container=${2:-}
+	local timeout=${3:-600}
+	local min_generation=${4:-0}
+	local waited=0
+
+	desc "wait for every pod of statefulset/$sts to run its template${container:+ with container $container}"
+	until kubectl_bin get statefulset "$sts" -o json \
+		| jq -e --arg c "$container" --argjson g "$min_generation" '
+			($c == "" or ([.spec.template.spec.containers[].name] | index($c) != null))
+			and .metadata.generation >= $g
+			and .status.observedGeneration == .metadata.generation
+			and .status.updatedReplicas == .spec.replicas
+			and .status.readyReplicas == .spec.replicas' >/dev/null; do
+		if [[ $waited -ge $timeout ]]; then
+			echo "statefulset/$sts did not roll out${container:+ container $container} in ${timeout}s"
+			kubectl_bin get statefulset "$sts" -o jsonpath='{.status}'
+			exit 1
+		fi
+		sleep 5
+		waited=$((waited + 5))
 	done
 }
 
