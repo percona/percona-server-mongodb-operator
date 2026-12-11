@@ -43,6 +43,16 @@ func Containers(cr *api.PerconaServerMongoDB, mongoPort int32, logVol config.Log
 	return []corev1.Container{*logCont, *logRotationCont}, nil
 }
 
+// TmpVolumeRequired reports whether the log collector containers need the
+// pod's writable /tmp emptyDir: fluent-bit keeps its config and position
+// database there and logrotate its crontab, so neither starts on a read-only
+// root filesystem without it. The caller mounts it and adds the volume.
+func TmpVolumeRequired(cr *api.PerconaServerMongoDB) bool {
+	return cr.CompareVersion("1.24.0") >= 0 &&
+		cr.Spec.LogCollector != nil && cr.Spec.LogCollector.Enabled &&
+		config.ReadOnlyRootFilesystem(cr.Spec.LogCollector.ContainerSecurityContext)
+}
+
 func logContainer(cr *api.PerconaServerMongoDB, logVol config.LogVolume) (*corev1.Container, error) {
 	if cr.Spec.LogCollector == nil {
 		return nil, errors.New("logcollector can't be nil")

@@ -558,3 +558,92 @@ func TestMongosLogPVC(t *testing.T) {
 		})
 	}
 }
+
+// tmpUsage returns how many /tmp volumes the pod declares and which
+// containers mount /tmp, for the readOnlyRootFilesystem tests.
+func tmpUsage(spec corev1.PodSpec) (int, []string) {
+	volumes := 0
+	for _, v := range spec.Volumes {
+		if v.Name == config.TmpVolumeName {
+			volumes++
+		}
+	}
+	var mounters []string
+	for _, c := range spec.Containers {
+		for _, m := range c.VolumeMounts {
+			if m.Name == config.TmpVolumeName && m.MountPath == config.TmpMountPath {
+				mounters = append(mounters, c.Name)
+			}
+		}
+	}
+	return volumes, mounters
+}
+
+func TestMongosReadOnlyRootFilesystemTmp(t *testing.T) {
+	t.Parallel()
+
+	readOnly := func() *corev1.SecurityContext {
+		return &corev1.SecurityContext{ReadOnlyRootFilesystem: new(true)}
+	}
+
+	tests := map[string]struct {
+		setup        func(cr *api.PerconaServerMongoDB)
+		wantVolumes  int
+		wantMounters []string
+	}{
+		"writable root filesystem": {
+			setup:       func(*api.PerconaServerMongoDB) {},
+			wantVolumes: 0,
+		},
+		"mongos read-only": {
+			setup: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Sharding.Mongos.ContainerSecurityContext = readOnly()
+			},
+			wantVolumes:  1,
+			wantMounters: []string{"mongos"},
+		},
+		"log collector read-only": {
+			setup: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.LogCollector.ContainerSecurityContext = readOnly()
+			},
+			wantVolumes:  1,
+			wantMounters: []string{"logs", "logrotate"},
+		},
+		"mongos and log collector read-only share one volume": {
+			setup: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Sharding.Mongos.ContainerSecurityContext = readOnly()
+				cr.Spec.LogCollector.ContainerSecurityContext = readOnly()
+			},
+			wantVolumes:  1,
+			wantMounters: []string{"mongos", "logs", "logrotate"},
+		},
+		"read-only ignored before 1.24.0": {
+			setup: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.CRVersion = "1.23.1"
+				cr.Spec.Sharding.Mongos.ContainerSecurityContext = readOnly()
+				cr.Spec.LogCollector.ContainerSecurityContext = readOnly()
+			},
+			wantVolumes: 0,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr, err := readDefaultCR("test-cr", "test-ns")
+			require.NoError(t, err)
+			cr.Spec.LogCollector = &api.LogCollectorSpec{Enabled: true, Image: "log-test-image"}
+			tt.setup(cr)
+			require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+			templateSpec, err := MongosTemplateSpec(cr, cr.Spec.InitImage, logr.Discard(),
+				StatefulConfigParams{}, []string{"cfg-0.test-cr-cfg.test-ns.svc.cluster.local:27017"}, true)
+			require.NoError(t, err)
+
+			volumes, mounters := tmpUsage(templateSpec.Spec)
+			assert.Equal(t, tt.wantVolumes, volumes)
+			assert.ElementsMatch(t, tt.wantMounters, mounters)
+		})
+	}
+}

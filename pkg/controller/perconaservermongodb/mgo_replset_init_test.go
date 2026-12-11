@@ -84,8 +84,12 @@ func TestHandleReplsetInitPassesConfigWithoutShell(t *testing.T) {
 	_, _, err := r.handleReplsetInit(context.Background(), cr, rs, []corev1.Pod{*fakeMongodPod(cr, rs, podName)})
 	require.NoError(t, err)
 	require.NotEmpty(t, exec.initCommand)
-	assert.Equal(t, "mongosh", exec.initCommand[0])
+	// HOME=/tmp keeps a mongosh warning about ~/.mongodb out of the parsed
+	// output when the root filesystem is read-only.
+	assert.Equal(t, []string{"env", "HOME=/tmp", "mongosh"}, exec.initCommand[:3])
 	assert.Contains(t, exec.initCommand, "--port")
+	require.Len(t, exec.helloCommand, 3)
+	assert.True(t, strings.HasPrefix(exec.helloCommand[2], "env HOME=/tmp mongosh "), "unexpected hello command: %q", exec.helloCommand[2])
 
 	const prefix = "rs.initiate("
 	require.True(t, strings.HasPrefix(exec.initInput, prefix), "unexpected JavaScript: %q", exec.initInput)
@@ -164,6 +168,7 @@ type replsetInitExecRecorder struct {
 	authCheckCalls            atomic.Int32
 	initCommand               []string
 	initInput                 string
+	helloCommand              []string
 }
 
 func (m *replsetInitExecRecorder) Exec(ctx context.Context, pod *corev1.Pod, containerName string, command []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) error {
@@ -183,6 +188,7 @@ func (m *replsetInitExecRecorder) Exec(ctx context.Context, pod *corev1.Pod, con
 		m.initInput = string(input)
 		return nil
 	case strings.Contains(joined, "isWritablePrimary"):
+		m.helloCommand = append([]string(nil), command...)
 		if stdout != nil {
 			_, _ = stdout.Write([]byte("true"))
 		}

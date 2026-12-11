@@ -331,13 +331,13 @@ func TestContainerTLS(t *testing.T) {
 		pod := PodTemplateSpec(cr, nil, tls)
 
 		require.Len(t, pod.Spec.Volumes, 2)
-		assert.Equal(t, tmpVolumeName, pod.Spec.Volumes[1].Name)
+		assert.Equal(t, config.TmpVolumeName, pod.Spec.Volumes[1].Name)
 		require.NotNil(t, pod.Spec.Volumes[1].EmptyDir)
 
 		mounts := pod.Spec.Containers[0].VolumeMounts
 		require.Len(t, mounts, 2)
-		assert.Equal(t, tmpVolumeName, mounts[1].Name)
-		assert.Equal(t, tmpMountPath, mounts[1].MountPath)
+		assert.Equal(t, config.TmpVolumeName, mounts[1].Name)
+		assert.Equal(t, config.TmpMountPath, mounts[1].MountPath)
 	})
 
 	t.Run("user annotations are preserved and not mutated", func(t *testing.T) {

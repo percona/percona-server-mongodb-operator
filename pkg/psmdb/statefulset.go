@@ -37,32 +37,6 @@ func NewStatefulSet(name, namespace string) *appsv1.StatefulSet {
 
 var secretFileMode int32 = 288
 
-// tmpVolumeName and tmpMountPath define the writable /tmp emptyDir that is
-// injected into containers running with readOnlyRootFilesystem enabled. mongod
-// (WiredTiger temp/sort-spill files) and the backup agent (pbm-entry.sh writes
-// /tmp/tls.pem) both require a writable /tmp at runtime.
-const (
-	tmpVolumeName = "tmp"
-	tmpMountPath  = "/tmp"
-)
-
-// readOnlyRootFilesystemEnabled reports whether the given container security
-// context requests a read-only root filesystem.
-func readOnlyRootFilesystemEnabled(sc *corev1.SecurityContext) bool {
-	return sc != nil && sc.ReadOnlyRootFilesystem != nil && *sc.ReadOnlyRootFilesystem
-}
-
-// hasVolume reports whether a volume with the given name is already present in
-// the slice, so the shared /tmp emptyDir is not added more than once.
-func hasVolume(volumes []corev1.Volume, name string) bool {
-	for i := range volumes {
-		if volumes[i].Name == name {
-			return true
-		}
-	}
-	return false
-}
-
 // AddPMMTmpVolume mounts the shared writable /tmp emptyDir into the pmm
 // container and adds the volume to the pod when the PMM sidecar runs with a
 // read-only root filesystem. It returns the (possibly updated) volumes slice.
@@ -70,17 +44,21 @@ func AddPMMTmpVolume(cr *api.PerconaServerMongoDB, pmmC *corev1.Container, volum
 	if pmmC == nil || !pmm.TmpVolumeRequired(cr) {
 		return volumes
 	}
-	pmmC.VolumeMounts = append(pmmC.VolumeMounts, corev1.VolumeMount{
-		Name:      tmpVolumeName,
-		MountPath: tmpMountPath,
-	})
-	if !hasVolume(volumes, tmpVolumeName) {
-		volumes = append(volumes, corev1.Volume{
-			Name:     tmpVolumeName,
-			EmptyDir: &corev1.EmptyDirVolumeSource{},
-		})
+	pmmC.VolumeMounts = append(pmmC.VolumeMounts, config.TmpVolumeMount())
+	return config.AddTmpVolume(volumes)
+}
+
+// addLogCollectorTmpVolume mounts the shared writable /tmp emptyDir into the
+// log collector containers and adds the volume to the pod when they run with a
+// read-only root filesystem. It returns the (possibly updated) volumes slice.
+func addLogCollectorTmpVolume(cr *api.PerconaServerMongoDB, logCollectorCs []corev1.Container, volumes []corev1.Volume) []corev1.Volume {
+	if len(logCollectorCs) == 0 || !logcollector.TmpVolumeRequired(cr) {
+		return volumes
 	}
-	return volumes
+	for i := range logCollectorCs {
+		logCollectorCs[i].VolumeMounts = append(logCollectorCs[i].VolumeMounts, config.TmpVolumeMount())
+	}
+	return config.AddTmpVolume(volumes)
 }
 
 // needsTmpVolume reports whether a shared writable /tmp emptyDir must be added
@@ -92,12 +70,12 @@ func needsTmpVolume(cr *api.PerconaServerMongoDB, mongodSecurityContext *corev1.
 	}
 	// mongod needs a writable /tmp whenever its own root filesystem is read-only,
 	// regardless of whether the backup agent is running.
-	if readOnlyRootFilesystemEnabled(mongodSecurityContext) {
+	if config.ReadOnlyRootFilesystem(mongodSecurityContext) {
 		return true
 	}
 	// Otherwise the shared volume is only needed for an enabled backup agent that
 	// runs with a read-only root filesystem.
-	return cr.Spec.Backup.Enabled && readOnlyRootFilesystemEnabled(cr.Spec.Backup.ContainerSecurityContext)
+	return cr.Spec.Backup.Enabled && config.ReadOnlyRootFilesystem(cr.Spec.Backup.ContainerSecurityContext)
 }
 
 // StatefulSpecSecretParams contains secrets params for the StatefulSpec.
@@ -261,10 +239,7 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 	// container, the pod needs a shared writable /tmp emptyDir. The matching
 	// volumeMounts are added to the respective containers below.
 	if needsTmpVolume(cr, containerSecurityContext) {
-		volumes = append(volumes, corev1.Volume{
-			Name:     tmpVolumeName,
-			EmptyDir: &corev1.EmptyDirVolumeSource{},
-		})
+		volumes = config.AddTmpVolume(volumes)
 	}
 
 	if configs.MongoDConf.Type.IsUsable() {
@@ -496,6 +471,7 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 			if err != nil {
 				log.Error(err, "error preparing logcollector containers")
 			}
+			volumes = addLogCollectorTmpVolume(cr, logCollectorCs, volumes)
 			containers = append(containers, logCollectorCs...)
 		}
 	}
@@ -626,11 +602,8 @@ func backupAgentContainer(ctx context.Context, cr *api.PerconaServerMongoDB, rep
 	if len(cr.Spec.Backup.VolumeMounts) > 0 {
 		volumeMounts = append(volumeMounts, cr.Spec.Backup.VolumeMounts...)
 	}
-	if cr.CompareVersion("1.23.0") >= 0 && readOnlyRootFilesystemEnabled(cr.Spec.Backup.ContainerSecurityContext) {
-		volumeMounts = append(volumeMounts, corev1.VolumeMount{
-			Name:      tmpVolumeName,
-			MountPath: tmpMountPath,
-		})
+	if cr.CompareVersion("1.23.0") >= 0 && config.ReadOnlyRootFilesystem(cr.Spec.Backup.ContainerSecurityContext) {
+		volumeMounts = append(volumeMounts, config.TmpVolumeMount())
 	}
 	if attachHookScript {
 		volumeMounts = append(volumeMounts, corev1.VolumeMount{
