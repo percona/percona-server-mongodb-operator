@@ -5,13 +5,17 @@ Everything here is a no-op unless pytest runs with --alluredir.
 
 import functools
 import inspect
+import logging
 import os
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import allure
 import pytest
+
+logger = logging.getLogger(__name__)
 
 # user:password@host in connection strings, and pwd:'...' in createUser calls.
 # Image digests (tag@sha256:...) look the same and are left alone.
@@ -57,6 +61,9 @@ _PRIVATE_KEY = re.compile(
 _FILE_PATH = re.compile(r"/(?:dev|etc|tmp|var|opt|home|data|usr|run|proc|mnt|srv|root|certs?)/")
 _MAX_VALUE_LEN = 80
 
+# Exact values of the test's secrets, masked wherever they appear.
+_known_values: set[str] = set()
+
 # Failure diagnostics from K8sCollector.capture_summary(), in report order.
 _SUMMARY_TITLES = {
     "logs": "Operator pod logs",
@@ -82,8 +89,19 @@ def _mask_secret_field(match: re.Match[str]) -> str:
     return f"{prefix}{quote}***{quote}"
 
 
+def add_known_values(values: Iterable[str]) -> None:
+    """Mask these exact values in everything mask() handles from now on."""
+    _known_values.update(value for value in values if value)
+
+
 def mask(text: str) -> str:
-    """Hide passwords, keys and tokens in text that goes to the report."""
+    """Hide passwords, keys and tokens in text that goes to the report.
+
+    Known secret values (add_known_values) are masked first, longest first, so a
+    value that contains another is masked whole. Then credential shapes are masked.
+    """
+    for value in sorted(_known_values, key=len, reverse=True):
+        text = text.replace(value, "***")
     text = _PRIVATE_KEY.sub("***", text)
     text = _KNOWN_TOKEN.sub("***", text)
     text = _SECRET_ARG.sub(_mask_secret_field, text)
@@ -100,7 +118,7 @@ def _title_value(value: object) -> str:
 
 
 def step[**P, R](title: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Report each call of the function as an Allure step.
+    """Report each call of the function as an Allure step and log its duration.
 
     `title` is formatted with the call arguments, for example
     "Wait for pod {pod_name}". Arguments are not recorded as step parameters,
@@ -116,8 +134,16 @@ def step[**P, R](title: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
             values = {name: _title_value(value) for name, value in bound.arguments.items()}
-            with allure.step(title.format(**values)):
-                return func(*args, **kwargs)
+            name = title.format(**values)
+            start = time.monotonic()
+            outcome = "failed after"
+            try:
+                with allure.step(name):
+                    result = func(*args, **kwargs)
+                outcome = "done in"
+                return result
+            finally:
+                logger.info(f"{name}: {outcome} {time.monotonic() - start:.0f}s")
 
         return wrapper
 

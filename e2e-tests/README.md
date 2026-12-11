@@ -133,6 +133,32 @@ Test execution produces excessive output. It is recommended to redirect the outp
 ./e2e-tests/run >> /tmp/tests-run.out 2>&1
 ```
 
+## Running e2e tests on a PR from a comment
+
+PR checks run the PR suite of `e2e-tests/tests.yaml` on GKE (cluster-wide mode). A repository collaborator can choose what runs with a PR comment. Jenkins starts a build for the comment within seconds; comments from other users are ignored.
+
+| Comment | What runs |
+| ------- | --------- |
+| `/run arbiter limits` or `/run tests=arbiter,limits` | Only these tests, also when they already passed on this commit |
+| `/run group=backup` or `/run groups=backup,sharding` | The PR suite tests of these groups (`groups:` in `tests.yaml`) |
+| `/run arbiter groups=tls` | Tests and groups together |
+| `/retest` (or plain `/run`) | The tests that did not pass on this commit yet, like Build Now in Jenkins |
+
+Rules:
+
+- Only the first line of the comment counts, and it must start with the command. Text on the next lines is ignored.
+- Some names are both a test and a group (`pitr`, `storage`, `upgrade`, `users`): `/run pitr` runs one test, `/run group=pitr` runs the group.
+- A malformed comment (for example `/run Arbiter` or `/retest arbiter`) starts nothing and gets no reply. An unknown test or group name gets a reply on the PR and starts no tests.
+- A new build stops the build still running on the same PR. Use `/retest` afterwards to run what is left.
+- Editing a command comment starts a new build.
+
+Labels:
+
+- `only-targeted-e2e-tests`: push builds skip e2e tests. The required Jenkins check stays failed until a `/run` or `/retest` build passes on the PR's latest commit, so every new push needs a new run before merge. A push that changes only `.e2eignore` files (docs, README) keeps the previous green result.
+- `skip-e2e-tests`: push builds skip e2e tests, with no merge gate.
+
+A test that failed on a PR keeps the Jenkins check failed until it passes, also after new pushes and when a later `/run` of other tests passes. The test report comment lists these tests with a `/run` command to rerun them. Failures of tests that are no longer in the PR suite (renamed or removed) are ignored. The report also says when a build ran selected tests only.
+
 ## Python development setup
 
 The e2e tests are being migrated to pytest. This section covers setting up the Python environment.
@@ -217,6 +243,7 @@ What the report contains:
 * Steps from the shared helpers in `lib/` and `conftest.py` (deploy operator, apply CR, wait for pods, mongosh calls).
 * On failure: operator logs, Kubernetes resources, events, PBM status and mongod logs. For a bash test, also the last 1000 lines of the script output.
 * Secrets are masked in step titles, attachments and kubectl error messages, and in the failure diagnostics of the HTML report:
+  * the exact values of the users and storage Secrets of the test namespace, read when the test fails, wherever they appear (user names and values shorter than 8 characters stay visible);
   * `user:password@host` and `pwd: ...`;
   * `KEY=value` anywhere, and `key: value` at the start of a line or a JSON field, when the key names a password, secret, token, credentials or a key (for example `AWS_SECRET_ACCESS_KEY=`, `secretAccessKey:`, `tls.key:`);
   * `--password ...`, `mongosh -p ...`, `Bearer ...`, `vault operator unseal ...`;
@@ -279,6 +306,15 @@ images. It defaults to `docker.io`.
 * `UPDATE_COMPARE_FILES=1` - replaces expected resource files with the current Kubernetes output
 * `OPERATOR_NS` - deploys the operator in a separate namespace
 * `CERT_MANAGER_VER`, `SEAWEEDFS_VER`, `CHAOS_MESH_VER`, and `PMM_SERVER_VER` - override dependency versions
+
+### Running several tests on one cluster
+
+The PR check in the `Jenkinsfile` runs several tests at the same time on each cluster. It sets these variables for each test; a serial run, local or in CI, does not set them and behaves as before.
+
+* `SHARED_CLUSTER=1` - other tests run on the same cluster. With `OPERATOR_NS` set, the test's operator gets its own namespace (`<test>-<hex>-op`), a ClusterRole and ClusterRoleBinding named after it, and `WATCH_NAMESPACE` set to the test namespace, so each test has its own operator and tests do not reconcile each other's clusters. Tests tagged `ownCluster` in `tests.yaml` run without it and keep the operator that watches all namespaces. One operator per test, rather than one cluster-wide operator for all tests on the cluster, keeps tests apart: tests restart, upgrade or kill their operator and read its logs, and one operator would reconcile all clusters through one queue (`MAX_CONCURRENT_RECONCILES` is 1 by default).
+* `E2E_NAMESPACE_OWNER` - `create_namespace` (bash) and the `create_namespace` / `create_infra` fixtures (pytest) label each namespace they create with `e2e.percona.com/owner=<value>`. After the test the runner deletes the namespaces with its label, so create test namespaces with these helpers.
+
+Which tests may share a cluster is set by `ownCluster` and `locks` in `tests.yaml`; `uv run e2e-tests/select_tests.py check-placement` finds tests that need them. These tags are for cluster-wide state, not for heavy tests. Load is handled by the start guard in the `Jenkinsfile`: next to running tests, a slot does not start a new test while the busiest node is at 60% CPU or memory, a pod is `Unschedulable` for lack of CPU, memory or pod slots, or a node is lost, in the last two samples (taken every 30s), nor within 120s of the previous start on the cluster. Samples that stop coming keep the cluster busy. A cluster with nothing running always starts a test. The job log prints each wait per cluster, and a test that waited shows "Waited for cluster load" in the Allure report.
 
 ### Using automatic clean-up after testing
 

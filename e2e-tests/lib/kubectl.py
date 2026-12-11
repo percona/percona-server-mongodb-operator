@@ -6,6 +6,7 @@ import subprocess
 import time
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -116,34 +117,111 @@ def kubectl_bin(
     return result.stdout
 
 
+# Container waiting reasons that do not fix themselves. A wait fails once one of them has
+# lasted FATAL_GRACE seconds, instead of running into its full timeout. The grace period
+# covers short-lived cases such as a registry rate limit or a secret created a bit later.
+FATAL_WAIT_REASONS = frozenset(
+    {
+        "ErrImagePull",
+        "ImagePullBackOff",
+        "InvalidImageName",
+        "CreateContainerConfigError",
+        "CreateContainerError",
+    }
+)
+FATAL_GRACE = 120
+PROBLEM_CHECK_INTERVAL = 10
+
+
+@dataclass(frozen=True)
+class Problem:
+    """What a wait found wrong with the resource. `fatal` means it will not recover."""
+
+    detail: str
+    fatal: bool = False
+
+
+# A failed or empty read of the resource. The wait skips it and keeps the grace timer.
+UNKNOWN_PROBLEM = Problem("status unknown")
+
+
 def _wait_for(
     what: str,
     resource: list[str],
     jsonpath: str,
     expected: str,
     timeout: int,
+    find_problem: Callable[[], Problem | None] | None = None,
     every_10s: Callable[[], None] | None = None,
 ) -> None:
-    """Poll `kubectl get` until the jsonpath value equals `expected`, else raise TimeoutError."""
+    """Poll `kubectl get` until the jsonpath value equals `expected`.
+
+    Raises TimeoutError after `timeout` seconds, or RuntimeError once `find_problem`
+    has reported a fatal problem for FATAL_GRACE seconds. Both errors carry the last
+    status and the last problem seen. `every_10s`, when set, runs every 10 polls.
+    """
     logger.info(f"Waiting for {what} to be ready...")
-    deadline = time.time() + timeout
+    start = time.monotonic()
+    deadline = start + timeout
     status = ""
+    problem: Problem | None = None
+    fatal_since: float | None = None
+    next_check = start + PROBLEM_CHECK_INTERVAL
     attempt = 0
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         status = kubectl_bin(
             "get", *resource, "-o", f"jsonpath={jsonpath}", check=False, return_stderr=True
         ).strip("'\n ")
         if status == expected:
             logger.info(f"{what} is ready")
             return
+        now = time.monotonic()
+        if find_problem and now >= next_check:
+            next_check = now + PROBLEM_CHECK_INTERVAL
+            found = find_problem()
+            if found is not UNKNOWN_PROBLEM:
+                problem = found
+                if problem and problem.fatal:
+                    fatal_since = fatal_since or now
+                    if now - fatal_since >= FATAL_GRACE:
+                        raise RuntimeError(
+                            f"{what} cannot become ready, stopped after {now - start:.0f}s: "
+                            f"{problem.detail}. Last status: {status or 'unknown'}"
+                        )
+                else:
+                    fatal_since = None
         attempt += 1
         if every_10s and attempt % 10 == 0:
             every_10s()
         time.sleep(1)
 
+    detail = f". Last problem: {problem.detail}" if problem else ""
     raise TimeoutError(
-        f"Timeout waiting for {what} to be ready. Last status: {status or 'unknown'}"
+        f"Timeout waiting for {what} to be ready after {timeout}s. "
+        f"Last status: {status or 'unknown'}{detail}"
     )
+
+
+def _pod_problem(pod_name: str) -> Problem | None:
+    """Report the containers of a pod that are waiting, and whether any reason is fatal."""
+    out = kubectl_bin("get", "pod", pod_name, "-o", "json", check=False)
+    try:
+        status = json.loads(out).get("status", {})
+    except json.JSONDecodeError:
+        return UNKNOWN_PROBLEM
+    waiting = []
+    fatal = False
+    for container in status.get("initContainerStatuses", []) + status.get("containerStatuses", []):
+        state = container.get("state", {}).get("waiting")
+        if not state or state.get("reason") in (None, "PodInitializing", "ContainerCreating"):
+            continue
+        reason = state["reason"]
+        fatal = fatal or reason in FATAL_WAIT_REASONS
+        message = state.get("message", "")
+        waiting.append(f"{container.get('name')}: {reason}" + (f" ({message})" if message else ""))
+    if not waiting:
+        return None
+    return Problem("; ".join(waiting), fatal)
 
 
 def recreate_failed_certificates() -> None:
@@ -175,13 +253,14 @@ def recreate_failed_certificates() -> None:
 
 @step("Wait for pod {pod_name} to be ready")
 def wait_pod(pod_name: str, timeout: int = 360) -> None:
-    """Wait for pod to be ready."""
+    """Wait for pod to be ready. Fails early when a container cannot start."""
     _wait_for(
         f"pod/{pod_name}",
         ["pod", pod_name],
         "{.status.phase} {.status.conditions[?(@.type=='Ready')].status}",
         "Running True",
         timeout,
+        find_problem=lambda: _pod_problem(pod_name),
         every_10s=recreate_failed_certificates,
     )
 
@@ -242,6 +321,7 @@ def cr_state(kind: str, name: str) -> str:
     return kubectl_bin("get", kind, name, "-o", "jsonpath={.status.state}", check=False).strip()
 
 
+@step("Wait for {kind}/{name} to be {expected}")
 def wait_cr_state(
     kind: str,
     name: str,
@@ -296,6 +376,16 @@ def event_reasons(name: str) -> list[str]:
     return out.split()
 
 
+def label_test_namespace(namespace: str) -> None:
+    """Label a namespace with E2E_NAMESPACE_OWNER, which the CI runner sets when tests share a
+    cluster, so the runner can delete every namespace the test created, whatever its name."""
+    owner = os.environ.get("E2E_NAMESPACE_OWNER")
+    if owner:
+        kubectl_bin(
+            "label", "namespace", namespace, f"e2e.percona.com/owner={owner}", "--overwrite"
+        )
+
+
 def resource_exists(kind: str, name: str) -> bool:
     return bool(
         kubectl_bin("get", kind, name, "-o", "name", "--ignore-not-found", check=False).strip()
@@ -312,6 +402,29 @@ def wait_for_delete(resource: str, timeout: int = 180) -> None:
     except subprocess.CalledProcessError as e:
         raise TimeoutError(f"Resource {resource} was not deleted within {timeout}s") from e
     logger.info(f"{resource} was deleted")
+
+
+@step("Wait for certificate {cert_name} to be ready")
+def wait_certificate(cert_name: str, timeout: int = 600) -> None:
+    """Wait for a cert-manager Certificate to be ready, also while it does not exist yet."""
+    deadline = time.time() + timeout
+    while (remaining := int(deadline - time.time())) > 0:
+        try:
+            kubectl_bin(
+                "wait",
+                "--for=condition=Ready",
+                f"certificate/{cert_name}",
+                f"--timeout={min(60, remaining)}s",
+            )
+            return
+        except subprocess.CalledProcessError:
+            time.sleep(1)
+    conditions = kubectl_bin(
+        "get", f"certificate/{cert_name}", "-o", "jsonpath={.status.conditions}", check=False
+    )
+    raise TimeoutError(
+        f"Certificate {cert_name} not ready within {timeout}s, conditions: {conditions}"
+    )
 
 
 @step("Wait for cluster {cluster_name} to be {target_state}")

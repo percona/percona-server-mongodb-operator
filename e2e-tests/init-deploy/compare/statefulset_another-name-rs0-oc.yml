@@ -108,7 +108,7 @@ spec:
           resources:
             limits:
               cpu: 500m
-              memory: 500M
+              memory: 1G
             requests:
               cpu: 100m
               memory: 100M
@@ -282,6 +282,9 @@ spec:
               name: mongod-data
             - mountPath: /opt/percona
               name: bin
+            - mountPath: /etc/users-secret
+              name: users-secret-file
+              readOnly: true
       dnsPolicy: ClusterFirst
       initContainers:
         - command:
@@ -291,7 +294,7 @@ spec:
           resources:
             limits:
               cpu: 500m
-              memory: 500M
+              memory: 1G
             requests:
               cpu: 100m
               memory: 100M

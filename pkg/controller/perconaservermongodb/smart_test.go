@@ -15,6 +15,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
@@ -191,6 +192,120 @@ func TestSmartUpdateWaitsForReplsetMembers(t *testing.T) {
 	if err := r.smartUpdate(ctx, cr, sts, rs); err != nil {
 		t.Fatalf("smart update should wait for replset members, got error: %v", err)
 	}
+}
+
+func TestSmartUpdateWaitsForObservedStatefulSet(t *testing.T) {
+	data, journal := config.MongodDataVolClaimName, config.MongodJournalVolClaimName
+
+	tests := map[string]struct {
+		observedGeneration int64
+		updateRevision     string
+		wantErrMsg         string
+		wantDeleted        []string
+	}{
+		"status not observed waits": {
+			observedGeneration: 2,
+			updateRevision:     "intermediate-revision",
+		},
+		"status observed starts the rollout": {
+			observedGeneration: 3,
+			updateRevision:     "new-revision",
+			wantErrMsg:         "failed to apply changes: wait pod restart: reach pod wait limit",
+			wantDeleted:        []string{"some-name-rs0-2"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			rs := &api.ReplsetSpec{Name: "rs0", Size: 3, LivenessProbe: &api.LivenessProbeExtended{}}
+			rs.LivenessProbe.InitialDelaySeconds = 1
+
+			pods := []corev1.Pod{claimRolloutPod(0, data, journal), claimRolloutPod(1, data, journal), claimRolloutPod(2, data, journal)}
+			members := make(map[string]api.ReplsetMemberStatus, len(pods))
+			for _, pod := range pods {
+				members[pod.Name] = api.ReplsetMemberStatus{}
+			}
+
+			cr := &api.PerconaServerMongoDB{
+				Name:      "some-name",
+				Namespace: "some-namespace",
+				Spec: api.PerconaServerMongoDBSpec{
+					CRVersion:      version.Version(),
+					UpdateStrategy: api.SmartUpdateStatefulSetStrategyType,
+					Replsets:       []*api.ReplsetSpec{rs},
+				},
+				Status: api.PerconaServerMongoDBStatus{
+					Replsets: map[string]api.ReplsetStatus{"rs0": {Initialized: true, Members: members}},
+				},
+			}
+
+			sts := claimRolloutSts(3)
+			sts.Generation = 3
+			sts.Status.ObservedGeneration = tc.observedGeneration
+			sts.Status.UpdateRevision = tc.updateRevision
+
+			objs := []client.Object{cr, sts}
+			for i := range pods {
+				objs = append(objs, &pods[i])
+			}
+			r := buildFakeClient(objs...)
+			r.mongoClientProvider = &primaryMongoProvider{primary: "some-name-rs0-0"}
+
+			err := r.smartUpdate(t.Context(), cr, sts, rs)
+			if tc.wantErrMsg != "" {
+				require.EqualError(t, err, tc.wantErrMsg)
+			} else {
+				require.NoError(t, err)
+			}
+
+			for _, pod := range pods {
+				getErr := r.client.Get(t.Context(), client.ObjectKeyFromObject(&pod), new(corev1.Pod))
+				if slices.Contains(tc.wantDeleted, pod.Name) {
+					assert.True(t, k8serrors.IsNotFound(getErr), "pod %s should be deleted", pod.Name)
+				} else {
+					assert.NoError(t, getErr, "pod %s should be kept", pod.Name)
+				}
+			}
+		})
+	}
+}
+
+func TestSmartMongosUpdateWaitsForObservedStatefulSet(t *testing.T) {
+	cr := newTestCR()
+	cr.Annotations = map[string]string{api.AnnotationUpdateMongosFirst: "true"}
+	cr.Spec.UpdateStrategy = api.SmartUpdateStatefulSetStrategyType
+	cr.Spec.Sharding = api.Sharding{
+		Enabled: true,
+		Mongos:  &api.MongosSpec{Size: 2},
+	}
+
+	sts := &appsv1.StatefulSet{}
+	sts.Name = cr.Name + "-mongos"
+	sts.Namespace = cr.Namespace
+	sts.Generation = 2
+	sts.Status.ObservedGeneration = 1
+	sts.Status.UpdateRevision = "old-revision"
+
+	objs := []client.Object{cr}
+	for i := range 2 {
+		pod := &corev1.Pod{}
+		pod.Name = cr.Name + "-mongos-" + strconv.Itoa(i)
+		pod.Namespace = cr.Namespace
+		pod.Labels = naming.MongosLabels(cr)
+		pod.Labels["controller-revision-hash"] = "old-revision"
+		objs = append(objs, pod)
+	}
+	r := buildFakeClient(objs...)
+
+	require.NoError(t, r.smartMongosUpdate(t.Context(), cr, sts))
+
+	stored := new(api.PerconaServerMongoDB)
+	require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
+	assert.Contains(t, stored.Annotations, api.AnnotationUpdateMongosFirst)
+
+	pods, err := r.getMongosPods(t.Context(), cr)
+	require.NoError(t, err)
+	assert.Len(t, pods.Items, 2)
 }
 
 func claimRolloutPod(ordinal int, volumes ...string) corev1.Pod {
@@ -492,4 +607,60 @@ func TestSmartUpdateMissingClaims(t *testing.T) {
 			assert.Equal(t, tt.wantEvents, provider.events)
 		})
 	}
+}
+
+func TestWaitPodRestartIgnoresStatusConflict(t *testing.T) {
+	t.Parallel()
+
+	pod := &corev1.Pod{
+		Name:      "some-name-rs0-0",
+		Namespace: "some-namespace",
+		Labels:    map[string]string{"controller-revision-hash": "rev-2"},
+		Status: corev1.PodStatus{
+			Phase:             corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{Name: naming.ContainerMongod, Ready: true}},
+		},
+	}
+	existing := &api.PerconaServerMongoDB{Name: "some-name", Namespace: "some-namespace"}
+	existing.Spec.Replsets = []*api.ReplsetSpec{{Name: "rs0", Size: 3}}
+	r := buildFakeClient(existing, pod)
+	ctx := t.Context()
+
+	cr := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), cr))
+
+	edited := cr.DeepCopy()
+	edited.Annotations = map[string]string{"foo": "bar"}
+	require.NoError(t, r.client.Update(ctx, edited))
+
+	assert.NoError(t, r.waitPodRestart(ctx, cr, "rev-2", pod.DeepCopy(), 3))
+}
+
+func TestWaitPodRestartStopsStatusUpdatesAfterConflict(t *testing.T) {
+	t.Parallel()
+
+	pod := &corev1.Pod{Name: "some-name-rs0-0", Namespace: "some-namespace"}
+	existing := &api.PerconaServerMongoDB{Name: "some-name", Namespace: "some-namespace"}
+	existing.Spec.Replsets = []*api.ReplsetSpec{{Name: "rs0", Size: 3}}
+	r := buildFakeClient(existing, pod)
+	ctx := t.Context()
+
+	cr := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), cr))
+
+	edited := cr.DeepCopy()
+	edited.Annotations = map[string]string{"foo": "bar"}
+	require.NoError(t, r.client.Update(ctx, edited))
+
+	statusWrites := 0
+	r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			statusWrites++
+			return c.SubResource(subResourceName).Update(ctx, obj, opts...)
+		},
+	})
+
+	err := r.waitPodRestart(ctx, cr, "rev-2", pod.DeepCopy(), 3)
+	require.EqualError(t, err, "reach pod wait limit")
+	assert.Equal(t, 1, statusWrites)
 }

@@ -238,6 +238,14 @@ add_arch_to_psmdb() {
 		(select(.kind == "PerconaServerMongoDB" and .spec.sharding != null and .spec.sharding.mongos != null).spec.sharding.mongos) |= (
 			.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
 			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
+		) |
+		(select(.kind == "PerconaServerMongoDB" and .spec.search != null).spec.search) |= (
+			.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
+			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
+		) |
+		(select(.kind == "PerconaServerMongoDB").spec.replsets[]?.search | select(. != null)) |= (
+			.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
+			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
 		)
 	' "$@"
 }
@@ -347,6 +355,15 @@ create_namespace() {
 		desc "create namespace $namespace"
 		kubectl_bin create namespace "$namespace"
 		set_kube_ctx ${namespace}
+	fi
+	label_test_namespace "$namespace"
+}
+
+# E2E_NAMESPACE_OWNER is set by the CI runner when tests share a cluster. The label lets the
+# runner delete every namespace the test created, whatever its name.
+label_test_namespace() {
+	if [[ -n ${E2E_NAMESPACE_OWNER} ]]; then
+		kubectl_bin label namespace "$1" "e2e.percona.com/owner=${E2E_NAMESPACE_OWNER}" --overwrite >/dev/null
 	fi
 }
 
@@ -697,12 +714,32 @@ wait_restore() {
 	fi
 }
 
+# SHARED_CLUSTER=1 means other tests run on the same cluster at the same time. A cluster-wide
+# operator then gets a ClusterRole and ClusterRoleBinding named after OPERATOR_NS and watches
+# only the test namespace, so each test has its own operator.
+shared_cluster_rbac() {
+	if [[ ${SHARED_CLUSTER} != 1 || -z ${OPERATOR_NS} ]]; then
+		cat
+		return
+	fi
+	yq eval '
+		(select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding") | .metadata.name) |= . + "-'"${OPERATOR_NS}"'" |
+		(select(.kind == "ClusterRoleBinding") | .roleRef.name) |= . + "-'"${OPERATOR_NS}"'"' -
+}
+
+operator_watch_namespace() {
+	if [[ ${SHARED_CLUSTER} == 1 ]]; then
+		echo "${namespace}"
+	fi
+}
+
 apply_rbac() {
 	local operator_namespace=${OPERATOR_NS:-'psmdb-operator'}
 	local rbac=${1:-'rbac'}
 
 	cat ${src_dir}/deploy/${rbac}.yaml \
 		| sed -e "s^namespace: .*^namespace: $operator_namespace^" \
+		| shared_cluster_rbac \
 		| kubectl_bin apply ${OPERATOR_NS:+-n $OPERATOR_NS} -f -
 }
 
@@ -722,7 +759,8 @@ deploy_operator() {
 		yq eval '
 			(.spec.template.spec.containers[].image = "'${IMAGE}'") |
 			((.. | select(.[] == "DISABLE_TELEMETRY")) |= .value="true") |
-			((.. | select(.[] == "LOG_LEVEL")) |= .value="DEBUG")' ${src_dir}/deploy/cw-operator.yaml \
+			((.. | select(.[] == "LOG_LEVEL")) |= .value="DEBUG") |
+			((.. | select(.[] == "WATCH_NAMESPACE")) |= .value="'"$(operator_watch_namespace)"'")' ${src_dir}/deploy/cw-operator.yaml \
 			| add_arch_to_podspecs - \
 			| kubectl_bin apply ${OPERATOR_NS:+-n $OPERATOR_NS} -f -
 	else
@@ -1154,10 +1192,19 @@ compare_kubectl() {
 			del(.metadata.resourceVersion) |
 			del(.spec.template.spec.containers[].env[] | select(.name == "NAMESPACE")) |
 			del(.metadata.selfLink) |
+			del(.metadata.annotations."cloud.google.com/l4-rbs") |
 			del(.metadata.annotations."cloud.google.com/neg") |
+			del(.metadata.annotations."cloud.google.com/neg-status") |
 			del(.metadata.annotations."field.cattle.io/publicEndpoints") |
 			del(.metadata.annotations."metallb.io/ip-allocated-from-pool") |
+			del(.metadata.annotations."networking.gke.io/rbs-defaulted") |
 			del(.metadata.annotations."networking.gke.io/target-pool") |
+			del(.metadata.annotations."service.kubernetes.io/backend-service") |
+			del(.metadata.annotations."service.kubernetes.io/firewall-rule") |
+			del(.metadata.annotations."service.kubernetes.io/firewall-rule-deny") |
+			del(.metadata.annotations."service.kubernetes.io/firewall-rule-for-hc") |
+			del(.metadata.annotations."service.kubernetes.io/healthcheck") |
+			del(.metadata.annotations."service.kubernetes.io/tcp-forwarding-rule") |
 			del(.metadata.annotations."kubectl.kubernetes.io/last-applied-configuration") |
 			del(.. | select(has("image")).image) |
 			del(.. | select(has("clusterIP")).clusterIP) |
@@ -2090,10 +2137,7 @@ apply_cluster() {
 			| kubectl_bin apply -f -
 	else
 		cat_config "$1" \
-			| yq eval '
-				del(.spec.backup.tasks.[1]) |
-				del(.spec.backup.tasks.[1]) |
-				del(.spec.backup.tasks.[1])' - \
+			| yq eval 'del(.spec.backup.tasks[] | select(key > 0))' - \
 			| kubectl_bin apply -f -
 	fi
 }
@@ -3522,10 +3566,17 @@ get_volume_snapshot_class() {
 	kubectl_bin get volumesnapshotclass -o jsonpath='{.items[0].metadata.name}' 2>/dev/null
 }
 
+# create_runtime_class creates the cluster-wide RuntimeClass container-rc. Tests that share a
+# cluster may use it at the same time, so an existing one is kept.
 create_runtime_class() {
-	kubectl_bin delete runtimeclass container-rc --ignore-not-found
+	if kubectl get runtimeclass container-rc >/dev/null 2>&1; then
+		return 0
+	fi
 
 	local handler="runc"
+	if [[ -n "$OPENSHIFT" ]]; then
+		handler="crun"
+	fi
 	desc "Create RuntimeClass with handler $handler"
 	yq eval ".handler = \"$handler\"" "$conf_dir/container-rc.yaml" \
 		| kubectl_bin apply -f -
