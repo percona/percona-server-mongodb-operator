@@ -49,6 +49,8 @@ platformSkips:
       reason: requires GKE Workload Identity
     - name: multi-cluster-service
       reason: requires GKE Multi-Cluster Services
+    - name: split-horizon-manual-tls
+      reason: destroys cert-manager, which Rancher requires
 
 mongoVersionSkips:
   - version: [6, 0]
@@ -183,6 +185,7 @@ tests:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup]
+    ownCluster: true
 
   demand-backup-if-unhealthy:
     suites: [pr, release, backups]
@@ -235,7 +238,7 @@ tests:
     groups: [backup, sharding]
 
   demand-backup-incremental-sharded-s3-compatible:
-    suites: [pr, release, minikube, backups, distro]
+    suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup, sharding]
 
@@ -579,7 +582,7 @@ tests:
     suites: [pr, release, minikube]
     operatorModes: [cluster-wide, namespaced]
     groups: [security]
-    locks: [cluster-rbac]
+    ownCluster: true
 
   self-healing-chaos:
     suites: [pr, release, minikube]
