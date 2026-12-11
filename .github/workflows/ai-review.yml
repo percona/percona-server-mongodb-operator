@@ -4,13 +4,20 @@ name: AI review
 # (.agents/skills/review-pr/SKILL.md) and posts its report as one comment.
 # Adding the label again reviews the new head and edits that comment.
 # Only pull requests from branches of this repository are reviewed: GitHub
-# gives pull requests from forks no secrets.
+# gives pull requests from forks no OIDC token.
 #
 # Limits, as repository variables: AI_REVIEW_MAX_USD per run (default 15),
 # AI_REVIEW_MAX_LINES changed lines per pull request (default 3000) and
 # AI_REVIEW_MONTHLY_RUNS reviews per calendar month (default 40).
 # AI_REVIEW_SUBAGENT_MODEL and AI_REVIEW_SUBAGENT_EFFORT set the model and
-# effort of the reviewer subagents (default claude-opus-5-5, medium).
+# effort of the reviewer subagents (default us.anthropic.claude-opus-5-5,
+# medium).
+#
+# Claude runs on Amazon Bedrock. The review job trades a GitHub OIDC token for
+# short-lived credentials of an IAM role that may only invoke Anthropic models
+# on Bedrock. The role trusts pull_request runs of this repository and is
+# managed in percona/percona-cd-platform
+# (terraform/iam-gha-psmdb-operator-ai-review.tf).
 on:
   pull_request:
     types: [labeled]
@@ -77,6 +84,7 @@ jobs:
       issues: read
       checks: read
       actions: read
+      id-token: write
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,6 +100,12 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
 
+      - name: Get AWS credentials
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::119175775298:role/percona-ci-platform-gha-psmdb-operator-ai-review
+          aws-region: us-east-1
+
       - name: Review
         id: claude
         uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
@@ -99,18 +113,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # The reviewers run as subagents at medium effort; Sonnet missed Majors
           # on the large review-set cases R1 and R3, Opus at medium did not.
-          CLAUDE_CODE_SUBAGENT_MODEL: ${{ vars.AI_REVIEW_SUBAGENT_MODEL || 'claude-opus-5-5' }}
+          CLAUDE_CODE_SUBAGENT_MODEL: ${{ vars.AI_REVIEW_SUBAGENT_MODEL || 'us.anthropic.claude-opus-5-5' }}
           CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1"
           CLAUDE_CODE_SUBAGENT_EFFORT: ${{ vars.AI_REVIEW_SUBAGENT_EFFORT || 'medium' }}
         with:
-          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          use_bedrock: "true"
           github_token: ${{ github.token }}
           prompt: |
             Review pull request #${{ github.event.pull_request.number }} of ${{ github.repository }}, head commit ${{ github.event.pull_request.head.sha }}.
             Follow `.agents/skills/review-pr/SKILL.md`, including its section "Without a user".
             Write the review to `ai-review/review.md` in the repository root.
           claude_args: |
-            --model claude-opus-5-5
+            --model us.anthropic.claude-opus-5-5
             --max-budget-usd ${{ vars.AI_REVIEW_MAX_USD || '15' }}
             --allowedTools "Read,Glob,Grep,Agent,Write,Edit,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh api:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git worktree:*),Bash(git rev-parse:*),Bash(go build:*),Bash(go vet:*),Bash(go test:*),Bash(make test),Bash(make py-check),Bash(curl -s https://perconadev.atlassian.net/rest/api/3/issue/*)"
             --disallowedTools "Bash(git push:*)"
