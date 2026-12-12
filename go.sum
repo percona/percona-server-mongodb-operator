@@ -439,8 +439,8 @@ github.com/opencontainers/image-spec v1.1.1/go.mod h1:qpqAh3Dmcf36wStyyWU+kCeDgr
 github.com/oracle/oci-go-sdk/v65 v65.126.1 h1:WmQ2Igq7/L/cHlR2jZnJkBC2UI51Ams4DJZW3CZGVBo=
 github.com/oracle/oci-go-sdk/v65 v65.126.1/go.mod h1:YmvgbsnUfrsiJ410XAGQ1BRsrUYJJ7W3O5wUikmeI8w=
 github.com/pborman/getopt v0.0.0-20170112200414-7148bc3a4c30/go.mod h1:85jBQOZwpVEaDAr341tbn15RS4fCAsIst0qp7i8ex1o=
-github.com/percona/percona-backup-mongodb v1.8.1-0.20261014170341-e7f0a0f3210a h1:6qv6JwmCVZM4OBRHTVXt6Xf3scrazGTAg4HyupV9Csg=
-github.com/percona/percona-backup-mongodb v1.8.1-0.20261014170341-e7f0a0f3210a/go.mod h1:0tkpWEMrhUx0A/e7DkXv+zxcUEYyBUIAXm4LhOIrOZc=
+github.com/percona/percona-backup-mongodb v1.8.1-0.20261211113614-ecdd766a9505 h1:LoqNE5p2pPslztamMaskW9CqkQNhP/yT2CiB4aLgb6c=
+github.com/percona/percona-backup-mongodb v1.8.1-0.20261211113614-ecdd766a9505/go.mod h1:nAP3h9uuSRcLuCc8p3tV5s3hD2qeDu24nqIY6Vn0/w4=
 github.com/philhofer/fwd v1.2.0 h1:e6DnBTl7vGY+Gz322/ASL4Gyp1FspeMvx1RNDoToZuM=
 github.com/philhofer/fwd v1.2.0/go.mod h1:RqIHx9QI14HlwKwm98g9Re5prTQ6LdeRQn+gXJFxsJM=
 github.com/pierrec/lz4 v2.6.1+incompatible h1:9UY3+iC23yxF0UfGaYrGplQ+79Rg+h/q9FV9ix19jjM=

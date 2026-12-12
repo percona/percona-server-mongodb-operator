@@ -480,30 +480,35 @@ func (r *ReconcilePerconaServerMongoDBBackup) ensureReleaseLockFinalizer(
 func (r *ReconcilePerconaServerMongoDBBackup) getPBMStorage(ctx context.Context, cluster *psmdbv1.PerconaServerMongoDB, cr *psmdbv1.PerconaServerMongoDBBackup) (storage.Storage, error) {
 	switch {
 	case cr.Status.Azure != nil:
-		if cr.Status.Azure.CredentialsSecret == "" {
-			return nil, errors.New("no azure credentials specified for the secret name")
-		}
-		azureSecret, err := secret(ctx, r.client, cr.Namespace, cr.Status.Azure.CredentialsSecret)
-		if err != nil {
-			return nil, errors.Wrap(err, "get azure credentials secret")
-		}
-		account := string(azureSecret.Data[backup.AzureStorageAccountNameSecretKey])
-		key := string(azureSecret.Data[backup.AzureStorageAccountKeySecretKey])
-
-		if connStr := string(azureSecret.Data[backup.AzureStorageConnectionStringSecretKey]); connStr != "" {
-			account, key, err = backup.ParseAzureConnectionString(connStr)
-			if err != nil {
-				return nil, errors.Wrap(err, "parse azure connection string")
-			}
-		}
 		azureConf := &azure.Config{
-			Account:     account,
 			Container:   cr.Status.Azure.Container,
 			EndpointURL: cr.Status.Azure.EndpointURL,
 			Prefix:      cr.Status.Azure.Prefix,
-			Credentials: azure.Credentials{
+		}
+
+		if cr.Status.Azure.CredentialsSecret == "" {
+			// No credentials secret — use WorkloadIdentity (AKS Workload Identity / Managed Identity).
+			azureConf.Credentials = azure.Credentials{
+				WorkloadIdentity: true,
+			}
+		} else {
+			azureSecret, err := secret(ctx, r.client, cr.Namespace, cr.Status.Azure.CredentialsSecret)
+			if err != nil {
+				return nil, errors.Wrap(err, "get azure credentials secret")
+			}
+			account := string(azureSecret.Data[backup.AzureStorageAccountNameSecretKey])
+			key := string(azureSecret.Data[backup.AzureStorageAccountKeySecretKey])
+
+			if connStr := string(azureSecret.Data[backup.AzureStorageConnectionStringSecretKey]); connStr != "" {
+				account, key, err = backup.ParseAzureConnectionString(connStr)
+				if err != nil {
+					return nil, errors.Wrap(err, "parse azure connection string")
+				}
+			}
+			azureConf.Account = account
+			azureConf.Credentials = azure.Credentials{
 				Key: storage.MaskedString([]byte(key)),
-			},
+			}
 		}
 		return azure.New(azureConf, "", nil)
 	case cr.Status.GCS != nil:
