@@ -1976,13 +1976,14 @@ pipeline {
                 sh """
                     mkdir -p $WORKSPACE/src/github.com/percona
                     ln -s $WORKSPACE $WORKSPACE/src/github.com/percona/percona-server-mongodb-operator
+                    GO_IMAGE_TAG=\$(grep '^go ' $WORKSPACE/go.mod | cut -d' ' -f2 | cut -d. -f1,2)
                     sg docker -c "
                         docker run \
                             --rm \
                             -v $WORKSPACE/src/github.com/percona/percona-server-mongodb-operator:/go/src/github.com/percona/percona-server-mongodb-operator \
                             -w /go/src/github.com/percona/percona-server-mongodb-operator \
                             -e GOFLAGS='-buildvcs=false' \
-                            golang:1.27 sh -c '
+                            golang:\${GO_IMAGE_TAG} sh -c '
                                 go install github.com/google/go-licenses@v1.6.0;
                                 /go/bin/go-licenses csv github.com/percona/percona-server-mongodb-operator/cmd/manager \
                                     | cut -d , -f 3 \
@@ -2004,13 +2005,14 @@ pipeline {
                 sh '''
                     mkdir -p $WORKSPACE/src/github.com/percona
                     ln -s $WORKSPACE $WORKSPACE/src/github.com/percona/percona-server-mongodb-operator
+                    GO_IMAGE_TAG=$(grep '^go ' $WORKSPACE/go.mod | cut -d' ' -f2 | cut -d. -f1,2)
                     sg docker -c "
                         docker run \
                             --rm \
                             -v $WORKSPACE/src/github.com/percona/percona-server-mongodb-operator:/go/src/github.com/percona/percona-server-mongodb-operator \
                             -w /go/src/github.com/percona/percona-server-mongodb-operator \
                             -e GOFLAGS='-buildvcs=false' \
-                            golang:1.27 sh -c 'go build -v -o percona-server-mongodb-operator github.com/percona/percona-server-mongodb-operator/cmd/manager'
+                            golang:${GO_IMAGE_TAG} sh -c 'go build -v -o percona-server-mongodb-operator github.com/percona/percona-server-mongodb-operator/cmd/manager'
                     "
                 '''
 
