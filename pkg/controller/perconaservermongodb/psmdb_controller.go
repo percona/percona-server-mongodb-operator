@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -711,11 +712,18 @@ func (r *ReconcilePerconaServerMongoDB) handleShardingToggle(ctx context.Context
 	if err != nil {
 		return errors.Wrap(err, "get member pods")
 	}
+	// Config server pods are not waited for. Enabling sharding creates the
+	// config server while the cluster is paused, and disabling it removes the
+	// config server afterwards (deleteCfgIfNeeded): waiting for its pods would
+	// scale a config server that has just been created down to zero and back.
+	shardPods := slices.DeleteFunc(memberPods.Items, func(pod corev1.Pod) bool {
+		return pod.Labels[naming.LabelKubernetesReplset] == api.ConfigReplSetName
+	})
 	mongosPods, err := r.getMongosPods(ctx, cr)
 	if err != nil {
 		return errors.Wrap(err, "get mongos pods")
 	}
-	if len(memberPods.Items) != 0 || len(mongosPods.Items) != 0 {
+	if len(shardPods) != 0 || len(mongosPods.Items) != 0 {
 		return nil
 	}
 
