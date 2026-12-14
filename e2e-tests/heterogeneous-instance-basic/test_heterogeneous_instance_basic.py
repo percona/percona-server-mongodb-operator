@@ -318,8 +318,7 @@ class TestHeterogeneousInstanceBasic:
     def test_swap_votes_from_inst1_to_inst2(
         self, config: HeterogeneousConfig, psmdb_client: MongoManager
     ) -> None:
-        """Hand every vote from inst1 to inst2 in a single edit
-        """
+        """Hand every vote from inst1 to inst2 in a single edit"""
         inst1, inst2 = groups(config)["inst1"], groups(config)["inst2"]
 
         instances.set_rs_configs(
@@ -350,8 +349,7 @@ class TestHeterogeneousInstanceBasic:
         depends=["TestHeterogeneousInstanceBasic::test_swap_votes_from_inst1_to_inst2"]
     )
     def test_remove_inst1(self, config: HeterogeneousConfig, psmdb_client: MongoManager) -> None:
-        """Drop inst1 from instances[] and check its workload and members go
-        """
+        """Drop inst1 from instances[] and check its workload and members go"""
         retired = groups(config)["inst1"]
 
         instances.remove_instance(config.psmdb, "inst1")

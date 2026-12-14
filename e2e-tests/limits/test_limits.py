@@ -72,4 +72,4 @@ class TestLimits:
             check=False,
             return_stderr=True,
         )
-        assert "volumeSpec: Required value" in result
+        assert "exactly one of volumeSpec or instances[] must be set" in result
