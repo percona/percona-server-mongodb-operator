@@ -2,6 +2,7 @@ name: AI review
 
 # Adding the ai-review label to a pull request runs the review-pr skill
 # (.agents/skills/review-pr/SKILL.md) and posts its report as one comment.
+# Findings that point at one line of the diff also go on that line.
 # Adding the label again reviews the new head and edits that comment.
 # Only pull requests from branches of this repository are reviewed: GitHub
 # gives pull requests from forks no OIDC token.
@@ -135,6 +136,7 @@ jobs:
             Write the review to `ai-review/review.md` in the repository root.
             This checkout is at the head commit and `main` points at the base branch, so review it in place: no worktree, and run every command from the repository root without `cd` or `git -C`.
             Run the reviewers in the foreground and finish only after `ai-review/review.md` is written.
+            Also write `ai-review/inline.json`, a JSON array with one object per finding that points at one line the pull request adds or keeps as context: {"path": "<file>", "line": <line number in the head commit>, "body": "<severity emoji, severity and title in bold, then what is wrong and the fix in a few lines>"}. When the fix replaces that one line, end the body with a ```suggestion block that holds the new line. Leave out findings that have no such line, and write [] when there are none.
           claude_args: |
             --model us.anthropic.claude-opus-5-5
             --max-budget-usd ${{ vars.AI_REVIEW_MAX_USD || '15' }}
@@ -197,9 +199,19 @@ jobs:
       && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: write
       issues: write
     steps:
+      # Only the script that checks the line comments, at the commit the
+      # workflow itself comes from.
+      - name: Check out the line comment script
+        if: needs.review.result == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Download the review
         if: needs.review.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -208,6 +220,7 @@ jobs:
           path: ai-review
 
       - name: Post or update the comment
+        id: summary
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           REFUSED: ${{ needs.check.outputs.reason }}
@@ -234,10 +247,71 @@ jobs:
               ...context.repo, issue_number, per_page: 100,
             });
             const old = comments.find(c => c.user.type === 'Bot' && c.body.startsWith(marker));
-            if (old) {
-              await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
-            } else {
-              await github.rest.issues.createComment({ ...context.repo, issue_number, body });
+            const { data } = old
+              ? await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body })
+              : await github.rest.issues.createComment({ ...context.repo, issue_number, body });
+            core.setOutput('url', data.html_url);
+
+      # Findings that point at one line of the diff also go on that line, as
+      # one review. The comments of the previous run are hidden as outdated.
+      - name: Post the line comments
+        if: needs.review.result == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SUMMARY_URL: ${{ steps.summary.outputs.url }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { commentableLines, selectComments } = require('./.github/scripts/ai-review-inline.cjs');
+            const marker = '<!-- ai-review-inline -->';
+            const pr = context.payload.pull_request;
+            const pull_number = pr.number;
+
+            let raw = [];
+            try {
+              raw = JSON.parse(fs.readFileSync('ai-review/inline.json', 'utf8'));
+            } catch (e) {
+              core.warning(`No line comments: ai-review/inline.json is missing or not valid JSON (${e.message}).`);
+            }
+            const { data: current } = await github.rest.pulls.get({ ...context.repo, pull_number });
+            if (current.head.sha !== pr.head.sha) {
+              core.notice('The pull request has new commits since the review, so no line comments were posted.');
+              return;
+            }
+            const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number, per_page: 100 });
+            const { comments, dropped } = selectComments(raw, commentableLines(files));
+            core.info(`Line comments: ${comments.length} to post, ${dropped} not on a diff line or over the limit.`);
+
+            // Post first, so a failed post leaves the previous comments visible.
+            let reviewId = null;
+            if (comments.length > 0) {
+              try {
+                const { data: review } = await github.rest.pulls.createReview({
+                  ...context.repo,
+                  pull_number,
+                  commit_id: pr.head.sha,
+                  event: 'COMMENT',
+                  body: `Line comments from the [AI review](${process.env.SUMMARY_URL}). The summary lists every finding.`,
+                  comments: comments.map(c => ({ ...c, body: `${c.body}\n\n${marker}` })),
+                });
+                reviewId = review.id;
+              } catch (e) {
+                core.setFailed(`The line comments were not posted: ${e.message}`);
+                return;
+              }
+            }
+
+            const previous = await github.paginate(github.rest.pulls.listReviewComments, { ...context.repo, pull_number, per_page: 100 });
+            const old = previous.filter(c => c.user.type === 'Bot' && c.body.includes(marker) && c.pull_request_review_id !== reviewId);
+            for (const c of old) {
+              try {
+                await github.graphql(
+                  'mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { clientMutationId } }',
+                  { id: c.node_id },
+                );
+              } catch (e) {
+                core.warning(`Could not hide line comment ${c.html_url}: ${e.message}`);
+              }
             }
 
       - name: Remove the label

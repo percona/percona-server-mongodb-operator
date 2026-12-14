@@ -48,6 +48,7 @@ These are the checks CI runs on every PR. Run the ones that match your change.
 | CRD types (`pkg/apis/`) | `make generate manifests`, then commit the generated files |
 | RBAC | edit `deploy/rbac.yaml` and `deploy/cw-rbac.yaml`, then `make manifests` to rebuild the bundles |
 | Python under `e2e-tests/` | `make py-fmt` and `make py-check` (ruff and mypy) |
+| Workflow scripts under `.github/scripts/` | `node --test .github/scripts/ai-review-inline.test.cjs` |
 | Shell scripts | `shellcheck`, and `shfmt -bn -ci -s` (the CI formatter flags) |
 
 ## Conventions
@@ -100,8 +101,9 @@ To run a skill in Claude Code, type its name as a command, for example
 after every small commit.
 
 To get the `review-pr` report as a comment on a pull request from a branch of
-this repository, add the `ai-review` label. The workflow removes the label
-when it is done; add it again to review a new head. Pull requests from forks
+this repository, add the `ai-review` label. Findings that point at one line of
+the diff are also posted on that line. The workflow removes the label when it
+is done; add it again to review a new head. Pull requests from forks
 are not reviewed: remove the label by hand and run the skill locally.
 
 ## Commands
