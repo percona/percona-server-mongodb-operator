@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/pkg/errors"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,14 +42,15 @@ func HasActiveJobs(ctx context.Context, newPBMFunc NewPBMFunc, cl client.Client,
 	l.V(1).Info("Checking for active jobs", "currentJob", current)
 
 	rstrs := &api.PerconaServerMongoDBRestoreList{}
-	err := cl.List(ctx,
+	err := cl.List(context.Background(),
 		rstrs,
 		&client.ListOptions{
 			Namespace: cluster.Namespace,
 		},
 	)
 	if err != nil {
-		return false, errors.Wrap(err, "get restore list")
+		l.Error(err, "list restores")
+		return false, fmt.Errorf("get restore list: %w", err)
 	}
 	for _, r := range rstrs.Items {
 		if r.Name == current.Name && (current.Type == TypeRestore || current.Type == TypePITRestore) {
