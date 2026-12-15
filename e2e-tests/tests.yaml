@@ -9,6 +9,8 @@ platformSkips:
       reason: requires EKS credentials integration
     - name: demand-backup-eks-credentials-irsa
       reason: requires EKS IRSA
+    - name: multi-cluster-service
+      reason: gke-mcs-importer does not tolerate the kubernetes.io/arch=arm64 taint on GKE ARM64 nodes
     - name: upgrade
       reason: upgrade images are unavailable for ARM64
     - name: upgrade-sharded
