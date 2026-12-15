@@ -47,4 +47,14 @@ function selectComments(raw, lines, { maxComments = 15, maxBody = 3000 } = {}) {
   return { comments, dropped: items.length - comments.length };
 }
 
-module.exports = { commentableLines, selectComments };
+// The review body: header, summary and footer, kept under GitHub's 65,536
+// character limit. A summary that does not fit is cut and links to the run,
+// whose artifact holds the full report.
+function fitReviewBody(header, summary, footer, runUrl, max = 65000) {
+  const room = max - header.length - footer.length;
+  if (summary.length <= room) return header + summary + footer;
+  const note = `\n\n(The summary was cut to fit; the [run](${runUrl}) has the full report.)`;
+  return header + summary.slice(0, room - note.length) + note + footer;
+}
+
+module.exports = { commentableLines, selectComments, fitReviewBody };

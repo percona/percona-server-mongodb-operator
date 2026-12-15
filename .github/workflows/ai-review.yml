@@ -1,9 +1,10 @@
 name: AI review
 
 # Adding the ai-review label to a pull request runs the review-pr skill
-# (.agents/skills/review-pr/SKILL.md) and posts its report as one comment.
-# Findings that point at one line of the diff also go on that line.
-# Adding the label again reviews the new head and edits that comment.
+# (.agents/skills/review-pr/SKILL.md) and posts its report as one pull request
+# review: the summary is the review body, and findings that point at one line
+# of the diff are its line comments. Adding the label again reviews the new
+# head and collapses the previous review.
 # Only pull requests from branches of this repository are reviewed: GitHub
 # gives pull requests from forks no OIDC token.
 #
@@ -219,8 +220,12 @@ jobs:
           name: ai-review-report
           path: ai-review
 
-      - name: Post or update the comment
-        id: summary
+      # A finished review is posted as one pull request review: its body is
+      # the summary, and findings that point at one line of the diff are its
+      # line comments. The previous review is collapsed to a link and its
+      # line comments are hidden as outdated. A refused or failed run gets a
+      # status comment instead, edited in place.
+      - name: Post the review
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           REFUSED: ${{ needs.check.outputs.reason }}
@@ -229,81 +234,76 @@ jobs:
           script: |
             const fs = require('fs');
             const marker = '<!-- ai-review -->';
+            const inlineMarker = '<!-- ai-review-inline -->';
             const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const issue_number = context.payload.pull_request.number;
-            let body;
-            if (process.env.REFUSED) {
-              body = `AI review skipped: ${process.env.REFUSED}`;
-            } else if (process.env.REVIEW_RESULT === 'success' && fs.existsSync('ai-review/review.md')) {
-              body = fs.readFileSync('ai-review/review.md', 'utf8')
-                + '\n\nReact 👍 or 👎 to rate this review. Adding the label again replaces it.';
-            } else {
-              body = `AI review did not finish (${process.env.REVIEW_RESULT}). See the [run](${run}).`;
-            }
-            const sha = context.payload.pull_request.head.sha.slice(0, 9);
-            const when = new Date().toISOString().slice(0, 16).replace('T', ' ');
-            body = `${marker}\n<sub>Commit \`${sha}\`, ${when} UTC, [run](${run}). Each run replaces this comment.</sub>\n\n${body}`;
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              ...context.repo, issue_number, per_page: 100,
-            });
-            const old = comments.find(c => c.user.type === 'Bot' && c.body.startsWith(marker));
-            const { data } = old
-              ? await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body })
-              : await github.rest.issues.createComment({ ...context.repo, issue_number, body });
-            core.setOutput('url', data.html_url);
-
-      # Findings that point at one line of the diff also go on that line, as
-      # one review. The comments of the previous run are hidden as outdated.
-      - name: Post the line comments
-        if: needs.review.result == 'success'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
-        env:
-          SUMMARY_URL: ${{ steps.summary.outputs.url }}
-        with:
-          script: |
-            const fs = require('fs');
-            const { commentableLines, selectComments } = require('./.github/scripts/ai-review-inline.cjs');
-            const marker = '<!-- ai-review-inline -->';
             const pr = context.payload.pull_request;
             const pull_number = pr.number;
+            const sha = pr.head.sha.slice(0, 9);
+            const when = new Date().toISOString().slice(0, 16).replace('T', ' ');
+            const statusComments = (await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: pull_number, per_page: 100,
+            })).filter(c => c.user.type === 'Bot' && c.body.startsWith(marker));
 
+            const finished = process.env.REVIEW_RESULT === 'success' && fs.existsSync('ai-review/review.md');
+            if (process.env.REFUSED || !finished) {
+              const text = process.env.REFUSED
+                ? `AI review skipped: ${process.env.REFUSED}`
+                : `AI review did not finish (${process.env.REVIEW_RESULT}). See the [run](${run}).`;
+              const body = `${marker}\n<sub>Commit \`${sha}\`, ${when} UTC, [run](${run}).</sub>\n\n${text}`;
+              if (statusComments.length > 0) {
+                await github.rest.issues.updateComment({ ...context.repo, comment_id: statusComments[0].id, body });
+              } else {
+                await github.rest.issues.createComment({ ...context.repo, issue_number: pull_number, body });
+              }
+              return;
+            }
+
+            const { commentableLines, selectComments, fitReviewBody } = require('./.github/scripts/ai-review-inline.cjs');
             let raw = [];
             try {
               raw = JSON.parse(fs.readFileSync('ai-review/inline.json', 'utf8'));
             } catch (e) {
               core.warning(`No line comments: ai-review/inline.json is missing or not valid JSON (${e.message}).`);
             }
+            let comments = [];
             const { data: current } = await github.rest.pulls.get({ ...context.repo, pull_number });
-            if (current.head.sha !== pr.head.sha) {
-              core.notice('The pull request has new commits since the review, so no line comments were posted.');
-              return;
-            }
-            const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number, per_page: 100 });
-            const { comments, dropped } = selectComments(raw, commentableLines(files));
-            core.info(`Line comments: ${comments.length} to post, ${dropped} not on a diff line or over the limit.`);
-
-            // Post first, so a failed post leaves the previous comments visible.
-            let reviewId = null;
-            if (comments.length > 0) {
-              try {
-                const { data: review } = await github.rest.pulls.createReview({
-                  ...context.repo,
-                  pull_number,
-                  commit_id: pr.head.sha,
-                  event: 'COMMENT',
-                  body: `Line comments from the [AI review](${process.env.SUMMARY_URL}). The summary lists every finding.`,
-                  comments: comments.map(c => ({ ...c, body: `${c.body}\n\n${marker}` })),
-                });
-                reviewId = review.id;
-              } catch (e) {
-                core.setFailed(`The line comments were not posted: ${e.message}`);
-                return;
-              }
+            if (current.head.sha === pr.head.sha) {
+              const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number, per_page: 100 });
+              const selected = selectComments(raw, commentableLines(files));
+              comments = selected.comments.map(c => ({ ...c, body: `${c.body}\n\n${inlineMarker}` }));
+              core.info(`Line comments: ${comments.length} to post, ${selected.dropped} not on a diff line or over the limit.`);
+            } else {
+              core.notice('The pull request has new commits since the review, so the review has no line comments.');
             }
 
-            const previous = await github.paginate(github.rest.pulls.listReviewComments, { ...context.repo, pull_number, per_page: 100 });
-            const old = previous.filter(c => c.user.type === 'Bot' && c.body.includes(marker) && c.pull_request_review_id !== reviewId);
-            for (const c of old) {
+            const header = `${marker}\n<sub>Commit \`${sha}\`, ${when} UTC, [run](${run}). Adding the label again posts a new review and collapses this one.</sub>\n\n`;
+            const footer = '\n\nReact 👍 or 👎 to rate this review.';
+            const review = fs.readFileSync('ai-review/review.md', 'utf8');
+            const post = (body, lineComments) => github.rest.pulls.createReview({
+              ...context.repo, pull_number, commit_id: pr.head.sha, event: 'COMMENT', body, comments: lineComments,
+            });
+            let posted;
+            try {
+              posted = (await post(fitReviewBody(header, review, footer, run), comments)).data;
+            } catch (e) {
+              if (comments.length === 0) throw e;
+              core.warning(`The line comments were rejected, so the review is posted without them: ${e.message}`);
+              const note = '\n\n> The line comments could not be posted; the findings above list every one.';
+              posted = (await post(fitReviewBody(header, review + note, footer, run), [])).data;
+            }
+
+            // Collapse the previous reviews and hide their line comments.
+            const reviews = await github.paginate(github.rest.pulls.listReviews, { ...context.repo, pull_number, per_page: 100 });
+            for (const r of reviews.filter(r => r.user.type === 'Bot' && r.body?.startsWith(marker) && r.id !== posted.id)) {
+              if (r.body.includes('Superseded by')) continue;
+              const old = r.commit_id.slice(0, 9);
+              await github.rest.pulls.updateReview({
+                ...context.repo, pull_number, review_id: r.id,
+                body: `${marker}\nSuperseded by the [AI review of \`${sha}\`](${posted.html_url}). This one reviewed \`${old}\`.`,
+              });
+            }
+            const lineComments = await github.paginate(github.rest.pulls.listReviewComments, { ...context.repo, pull_number, per_page: 100 });
+            for (const c of lineComments.filter(c => c.user.type === 'Bot' && c.body.includes(inlineMarker) && c.pull_request_review_id !== posted.id)) {
               try {
                 await github.graphql(
                   'mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { clientMutationId } }',
@@ -312,6 +312,10 @@ jobs:
               } catch (e) {
                 core.warning(`Could not hide line comment ${c.html_url}: ${e.message}`);
               }
+            }
+            // A status comment from an earlier refused or failed run is out of date now.
+            for (const c of statusComments) {
+              await github.rest.issues.deleteComment({ ...context.repo, comment_id: c.id });
             }
 
       - name: Remove the label

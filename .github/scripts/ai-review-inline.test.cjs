@@ -1,7 +1,7 @@
 // Run: node --test .github/scripts/
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { commentableLines, selectComments } = require('./ai-review-inline.cjs');
+const { commentableLines, selectComments, fitReviewBody } = require('./ai-review-inline.cjs');
 
 const patch = [
   '@@ -10,4 +10,5 @@ func HasActiveJobs(',
@@ -106,4 +106,16 @@ test('selectComments accepts something other than an array as no comments', () =
   const { comments, dropped } = selectComments({ path: 'x' }, new Map());
   assert.deepEqual(comments, []);
   assert.equal(dropped, 0);
+});
+
+test('fitReviewBody keeps a summary that fits as it is', () => {
+  assert.equal(fitReviewBody('H\n', 'summary', '\nF', 'https://run'), 'H\nsummary\nF');
+});
+
+test('fitReviewBody cuts a long summary, links the run and stays under the limit', () => {
+  const body = fitReviewBody('H\n', 'x'.repeat(500), '\nF', 'https://run', 200);
+  assert.ok(body.length <= 200);
+  assert.ok(body.startsWith('H\n'));
+  assert.ok(body.endsWith('\nF'));
+  assert.ok(body.includes('[run](https://run)'));
 });
