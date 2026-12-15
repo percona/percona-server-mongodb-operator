@@ -39,6 +39,7 @@ import groovy.transform.Field
 //   are no longer in the PR suite (renamed or removed) are ignored.
 // - A new build stops the running one (abortPrevious), so the trigger matches only well-formed
 //   commands; a typo such as "/run Arbiter" starts nothing. Unknown test or group names get a reply.
+// - The PR keeps one report comment with the results of earlier builds collapsed (see reportMarker).
 @Field String targetedTestsLabel = 'only-targeted-e2e-tests'
 @Field def requestedTests = []
 @Field def requestedGroups = []
@@ -1010,7 +1011,18 @@ String formatTime(def time) {
     }
 }
 
-@Field def TestsReport = '| Test Name | Result | Time |\r\n| ----------- | -------- | ------ |'
+@Field def TestsReport = ''
+// One line about this build for the "Earlier runs" list of the next report.
+@Field def RunSummary = ''
+
+// The PR keeps one e2e report comment. Each build replaces it and carries over the earlier
+// runs: the replaced comment's own run line (in runLineMarker) goes on top of its history
+// (between historyStart and historyEnd). Only the last maxHistoryRuns runs are kept.
+@Field def reportMarker = '<!-- psmdb-e2e-report -->'
+@Field def runLineMarker = '<!-- psmdb-e2e-run: '
+@Field def historyStart = '<!-- psmdb-e2e-history -->'
+@Field def historyEnd = '<!-- /psmdb-e2e-history -->'
+@Field def maxHistoryRuns = 20
 
 String resultIcon(def result) {
     switch (result) {
@@ -1027,6 +1039,12 @@ void makeReport() {
     def failedTestAmount = 0
     def erroredTestAmount = 0
     def totalTestTime = 0
+    def tableHeader = '| Test Name | Result | Time |\r\n| ----------- | -------- | ------ |'
+    def shownRows = ''
+    def collapsedRows = ''
+    def passedAmount = 0
+    def skippedAmount = 0
+    def notPassed = []
 
     for (int i=0; i<tests.size(); i++) {
         def testName = tests[i]["name"]
@@ -1047,14 +1065,93 @@ void makeReport() {
         if (testResult == "error") {
             erroredTestAmount++
         }
-        TestsReport = TestsReport + "\r\n| [" + testName + "](" + testUrl + ") | " + resultIcon(testResult) + " | " + formatTime(testTime) + " |"
+        def row = "\r\n| [" + testName + "](" + testUrl + ") | " + resultIcon(testResult) + " | " + formatTime(testTime) + " |"
+        // Passed tests and tests that did not run in this build go into a collapsed table,
+        // so the comment shows what needs attention.
+        if (testResult == "passed" || testResult == "skipped") {
+            collapsedRows += row
+            if (testResult == "passed") {
+                passedAmount++
+            } else {
+                skippedAmount++
+            }
+        } else {
+            shownRows += row
+            notPassed << testName
+        }
     }
-    TestsReport = TestsReport + "\r\n\r\n| Summary | Value |\r\n| ------- | ----- |"
+    if (shownRows) {
+        TestsReport += tableHeader + shownRows + "\r\n\r\n"
+    }
+    if (collapsedRows) {
+        def label = "${passedAmount} passed" + (skippedAmount ? ", ${skippedAmount} not run in this build" : "")
+        TestsReport += "<details><summary>${label}</summary>\r\n\r\n" + tableHeader + collapsedRows + "\r\n\r\n</details>\r\n"
+    }
+    TestsReport = TestsReport + "\r\n| Summary | Value |\r\n| ------- | ----- |"
     TestsReport = TestsReport + "\r\n| Tests Run | $startedTestAmount/$wholeTestAmount |"
     TestsReport = TestsReport + "\r\n| Tests Failed | $failedTestAmount/$wholeTestAmount  |"
     TestsReport = TestsReport + "\r\n| Tests Errored | $erroredTestAmount/$wholeTestAmount  |"
     TestsReport = TestsReport + "\r\n| Job Duration | " + formatTime(currentBuild.duration / 1000) + " |"
     TestsReport = TestsReport + "\r\n| Total Test Time | "  + formatTime(totalTestTime) + " |"
+
+    // No @mention here: the line is reposted with every report and would notify each time.
+    def trigger = isCommentBuild() ? "`${env.GITHUB_COMMENT.trim().split('\n')[0].trim()}` by ${env.GITHUB_COMMENT_AUTHOR}" : "push"
+    def finishedAt = sh(returnStdout: true, script: "date -u '+%Y-%m-%d %H:%M UTC'").trim()
+    RunSummary = "${finishedAt}, `${env.GIT_SHORT_COMMIT}`, ${trigger}: ${passedAmount}/${startedTestAmount} passed"
+    if (notPassed) {
+        RunSummary += ", not passed: ${notPassed.join(', ')}"
+    }
+    RunSummary += ", [build #${env.BUILD_NUMBER}](${env.BUILD_URL})"
+}
+
+boolean isReportComment(def comment) {
+    return comment.user.equals('JNKPercona') && comment.body.contains(reportMarker)
+}
+
+// Earlier runs for the new report: the run line of the current report comment, then its history.
+List earlierRuns() {
+    def runs = []
+    for (comment in pullRequest.comments) {
+        if (!isReportComment(comment)) {
+            continue
+        }
+        def body = comment.body
+        def lines = []
+        def runStart = body.indexOf(runLineMarker)
+        if (runStart >= 0) {
+            def runEnd = body.indexOf(' -->', runStart)
+            if (runEnd > runStart) {
+                lines << body.substring(runStart + runLineMarker.length(), runEnd).trim()
+            }
+        }
+        def start = body.indexOf(historyStart)
+        def end = body.indexOf(historyEnd)
+        if (start >= 0 && end > start) {
+            lines.addAll(body.substring(start + historyStart.length(), end).split('\n').collect { it.trim() }.findAll { it.startsWith('- ') }.collect { it.substring(2) })
+        }
+        // Several report comments can exist after an interrupted build; the newest one wins.
+        runs = lines
+    }
+    return runs.size() > maxHistoryRuns ? runs.subList(0, maxHistoryRuns) : runs
+}
+
+String earlierRunsSection(List runs) {
+    if (!runs) {
+        return ''
+    }
+    def items = runs.collect { "- ${it}" }.join('\r\n')
+    return "\r\n<details><summary>Earlier runs on this PR (${runs.size()})</summary>\r\n\r\n${historyStart}\r\n${items}\r\n${historyEnd}\r\n\r\n</details>\r\n"
+}
+
+// Deletes the Jenkins comments of earlier builds. keepReport leaves the e2e report comment, so
+// the PR shows the last results while a new build runs.
+void deleteJenkinsComments(boolean keepReport) {
+    for (comment in pullRequest.comments) {
+        if (comment.user.equals('JNKPercona') && !(keepReport && isReportComment(comment))) {
+            println("delete comment by ${comment.user}")
+            comment.delete()
+        }
+    }
 }
 
 void normalizeReports() {
@@ -1923,13 +2020,7 @@ pipeline {
                     if (AUTHOR_NAME == 'null') {
                         AUTHOR_NAME = sh(script: "git show -s --pretty=%ae | awk -F'@' '{print \$1}'", returnStdout: true).trim()
                     }
-                    for (comment in pullRequest.comments) {
-                        println("Author: ${comment.user}, Comment: ${comment.body}")
-                        if (comment.user.equals('JNKPercona')) {
-                            println("delete comment")
-                            comment.delete()
-                        }
-                    }
+                    deleteJenkinsComments(true)
                 }
                 withCredentials([file(credentialsId: 'cloud-secret-file-psmdb', variable: 'CLOUD_SECRET_FILE')]) {
                     sh '''
@@ -2090,13 +2181,7 @@ pipeline {
                 }
                 if (needToRunTests) {
                     if (isPRJob && currentBuild.nextBuild == null) {
-                        for (comment in pullRequest.comments) {
-                            println("Author: ${comment.user}, Comment: ${comment.body}")
-                            if (comment.user.equals('JNKPercona')) {
-                                println("delete comment")
-                                comment.delete()
-                            }
-                        }
+                        def earlier = earlierRuns()
                         makeReport()
                         normalizeReports()
 
@@ -2135,12 +2220,15 @@ pipeline {
                             def reportUrl = "${testUrlPrefix}/${env.GIT_BRANCH}/${env.GIT_SHORT_COMMIT}/${reportHtml}"
                             currentBuild.description = "<a href=\"${reportUrl}\">Test report</a>"
                             TestsReport = TestsReport + "Test report: [report](${reportUrl})\r\n"
+                            RunSummary += ", [report](${reportUrl})"
                         } else {
                             echo "No pytest-html reports in e2e-tests/reports, skipping the HTML report merge"
                         }
                         if (allurePublished) {
                             TestsReport = TestsReport + "Allure report: [allure](${env.BUILD_URL}allure/) (tests that ran and finished in this build only; see the table above for timeouts)\r\n"
                         }
+                        TestsReport = reportMarker + "\r\n" + runLineMarker + RunSummary + " -->\r\n" + TestsReport + earlierRunsSection(earlier)
+                        deleteJenkinsComments(false)
                         pullRequest.comment(TestsReport)
                     }
                     deleteOldClusters("$CLUSTER_NAME")
