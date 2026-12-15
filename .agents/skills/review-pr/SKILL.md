@@ -94,5 +94,9 @@ The `ai-review` label runs this skill in CI
 - Write the review to the file the prompt names, in the format above, and
   post nothing: the workflow posts it as one pull request review, with the
   line comments the prompt asks for.
+- The workflow collapses its earlier reviews and hides their line comments
+  when it posts this one, so do not drop findings an earlier `ai-review`
+  review raised: report each one still open at the head commit again, with
+  its line comment. Drop only findings people raised.
 - Say in the footer that the review ran in CI, which commit it reviewed and
   what was run to confirm findings.
