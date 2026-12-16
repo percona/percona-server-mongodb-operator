@@ -342,6 +342,13 @@ build_examples() {
 					| .pmm.image = $images.pmm3
 					| .backup.image = $images.backup
 					| .logcollector.image = $images.logcollector
+					| if .sharding.configsvrReplSet then
+						.sharding.configsvrReplSet |= (
+							.arbiter //= {"enabled": false, "size": 0}
+							| .hidden //= {"enabled": false, "size": 0}
+							| .nonvoting //= {"enabled": false, "size": 0}
+						)
+					else . end
 				)
 			'
 	)"

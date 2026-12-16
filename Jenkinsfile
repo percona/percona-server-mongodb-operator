@@ -1633,23 +1633,25 @@ void runTest(Integer TEST_ID, String slotExports, String operatorNs, Boolean fai
         tests[TEST_ID]["result"] = "failure"
 
         timeout(time: 100, unit: 'MINUTES') {
-            sh """
-                export DEBUG_TESTS=1
-                export SKIP_DELETE=0
-                export COLUMNS=200
-                export KUBECONFIG=/tmp/${CLUSTER_NAME}-${clusterSuffix}
-                export PYTEST_NAMESPACE_FILE=/tmp/pytest_current_namespace-${testName}-${clusterSuffix}
-                export GCP_PROJECT=\$GCP_PROJECT
-                export GCS_WI_SERVICE_ACCOUNT=percona-psmdb-operator-wi@\$GCP_PROJECT.iam.gserviceaccount.com
-                export PATH="\$HOME/.local/bin:\$PATH"
-                ${slotExports}
-                mkdir -p e2e-tests/logs
-                bash -o pipefail <<BASH
-                {
-                    make e2e-test TEST=${testName}
-                } 2>&1 | tee e2e-tests/logs/${testName}.log
+            withCredentials([string(credentialsId: 'GCP_PROJECT_ID', variable: 'GCP_PROJECT')]) {
+                sh """
+                    export DEBUG_TESTS=1
+                    export SKIP_DELETE=0
+                    export COLUMNS=200
+                    export KUBECONFIG=/tmp/${CLUSTER_NAME}-${clusterSuffix}
+                    export PYTEST_NAMESPACE_FILE=/tmp/pytest_current_namespace-${testName}-${clusterSuffix}
+                    export GCP_PROJECT=\$GCP_PROJECT
+                    export GCS_WI_SERVICE_ACCOUNT=percona-psmdb-operator-wi@\$GCP_PROJECT.iam.gserviceaccount.com
+                    export PATH="\$HOME/.local/bin:\$PATH"
+                    ${slotExports}
+                    mkdir -p e2e-tests/logs
+                    bash -o pipefail <<BASH
+                    {
+                        make e2e-test TEST=${testName}
+                    } 2>&1 | tee e2e-tests/logs/${testName}.log
 BASH
-            """
+                """
+            }
         }
         pushArtifactFile("${env.GIT_BRANCH}-${env.GIT_SHORT_COMMIT}-$testName")
         clearTestFailed(testName)
