@@ -32,6 +32,9 @@ BUNDLE_PACKAGE_CHANNEL ?= stable
 BUNDLE_SKIP_DIGEST_FAILURE ?= 0
 BUNDLE_DEV_REPO ?= $(REGISTRY)/$(DEV_REPOSITORY)/$(NAME)
 BUNDLE_PROD_REPO ?= $(REGISTRY)/$(PROD_REPOSITORY)/$(NAME)
+# Catalog images and rebuilt previous bundles of dev and release targets.
+# Never point it at percona.
+CATALOG_REPO ?= $(BUNDLE_DEV_REPO)
 
 CATALOG_BUNDLE_LIMIT ?= 2
 CATALOG_PREVIOUS_MINORS ?=
@@ -159,7 +162,7 @@ $(BUNDLE_TYPES:%=bundle/%): bundle/%: check-version check-csv-version
 		PACKAGE_NAME_OVERRIDE="$${package}" \
 		CSV_NAME_OVERRIDE="$${csv_name}"
 
-## Build and push all development catalog images to DEV_REPOSITORY
+## Build and push all development catalog images to CATALOG_REPO
 .PHONY: catalog-build-push $(BUNDLE_TYPES:%=catalog-build-push/%)
 catalog-build-push: ## Build and push all development catalog images
 catalog-build-push: $(BUNDLE_TYPES:%=catalog-build-push/%)
@@ -178,7 +181,7 @@ $(BUNDLE_TYPES:%=catalog-build-push/%): catalog-build-push/%: tools check-versio
 		CATALOG_ENV=dev \
 		./build-catalog.sh build \
 			'$*' \
-			'$(BUNDLE_DEV_REPO)' \
+			'$(CATALOG_REPO)' \
 			'$(BUNDLE_DEV_REPO)'; \
 	else \
 		echo "[olm] Skipping catalog build and push"; \
@@ -200,7 +203,7 @@ $(BUNDLE_TYPES:%=deploy/%): deploy/%: tools check-version check-csv-version
 	CATALOG_NAMESPACE='$(CATALOG_NAMESPACE)' \
 	NAME='$(NAME)' \
 	CATALOG_ENV=dev \
-	bash ./build-catalog.sh apply '$*' '$(BUNDLE_DEV_REPO)'
+	bash ./build-catalog.sh apply '$*' '$(CATALOG_REPO)'
 
 # ==============================================================================
 # Production Rules
@@ -239,7 +242,7 @@ $(BUNDLE_TYPES:%=deploy-prod/%): deploy-prod/%: tools check-version check-csv-ve
 		CATALOG_ENV=prod \
 		bash ./build-catalog.sh build \
 			'$*' \
-			'$(BUNDLE_DEV_REPO)' \
+			'$(CATALOG_REPO)' \
 			'$(BUNDLE_PROD_REPO)'; \
 	else \
 		echo "[olm] Skipping catalog build and push"; \
@@ -247,7 +250,7 @@ $(BUNDLE_TYPES:%=deploy-prod/%): deploy-prod/%: tools check-version check-csv-ve
 	CATALOG_NAMESPACE='$(CATALOG_NAMESPACE)' \
 	NAME='$(NAME)' \
 	CATALOG_ENV=prod \
-	bash ./build-catalog.sh apply '$*' '$(BUNDLE_DEV_REPO)'
+	bash ./build-catalog.sh apply '$*' '$(CATALOG_REPO)'
 
 # ==============================================================================
 # Image Rules

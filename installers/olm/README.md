@@ -59,9 +59,10 @@ Useful optional variables:
 | `CSV_VERSION` | CSV version. Defaults to the `x.y.z` parsed from `VERSION`. | `1.23.0` |
 | `REGISTRY` | Registry used for operator, bundle, and catalog images. | `docker.io` |
 | `PROD_REPOSITORY` | Repository namespace used for production bundle images. | `percona` |
-| `DEV_REPOSITORY` | Repository namespace used for development bundle images and all catalog images. | `perconalab` |
+| `DEV_REPOSITORY` | Repository namespace used for development bundle images and, through `BUNDLE_DEV_REPO`, catalog images. | `perconalab` |
 | `BUNDLE_DEV_REPO` | Repository used by development bundle images. | `docker.io/perconalab/percona-server-mongodb-operator` |
 | `BUNDLE_PROD_REPO` | Repository used by production bundle images. | `docker.io/percona/percona-server-mongodb-operator` |
+| `CATALOG_REPO` | Repository for catalog images and the rebuilt previous-version bundle images, for both development and release targets. The current bundle stays in `BUNDLE_DEV_REPO` or `BUNDLE_PROD_REPO`. Never point it at `percona`. | `BUNDLE_DEV_REPO` |
 | `BUNDLE_PLATFORM` | Platform used when building current bundle images locally. | `linux/amd64` |
 | `BUNDLE_PACKAGE_CHANNEL` | Package channel used for the generated current bundle. | `stable` |
 | `CONFIRM_PUSH` | Ask for confirmation before pushing bundle and catalog images. Set to `0` for non-interactive runs. | `1` |
@@ -146,7 +147,7 @@ make push/community
 
 ## Build catalogs
 
-Catalog build targets render and push the catalog image to `BUNDLE_DEV_REPO`
+Catalog build targets render and push the catalog image to `CATALOG_REPO`
 with the `-dev-catalog` suffix. The current release bundle image must already
 exist in `BUNDLE_DEV_REPO` with the normal bundle tag.
 
@@ -199,7 +200,11 @@ make catalog-build-push/certified VERSION=1.23.0
 ## Personal catalog testing
 
 Override `DEV_REPOSITORY` to build and push development bundles and catalog
-images to a personal repository namespace. Use `CATALOG_NAMESPACE=olm` on
+images to a personal repository namespace. To move only the catalog and
+previous-version bundle images, for example for a release catalog with the
+production bundle, set
+`CATALOG_REPO=docker.io/<you>/percona-server-mongodb-operator`. The cluster
+must be able to pull from both repositories. Use `CATALOG_NAMESPACE=olm` on
 clusters where the OpenShift console reads the software catalog from `olm`.
 
 ```bash
@@ -261,7 +266,7 @@ make bundle-prod/certified VERSION=1.23.0
 Release deploy targets generate production bundles, build and push production
 bundle images, and build and push catalog images through
 `build-catalog.sh build` when `CATALOG_BUILD_PUSH=1`. Catalog images use
-`BUNDLE_DEV_REPO` with the `-prod-catalog` suffix; production deploys switch the
+`CATALOG_REPO` with the `-prod-catalog` suffix; production deploys switch the
 bundle image repository to `BUNDLE_PROD_REPO`. They set `CATALOG_ENV=prod`, so
 the catalog image is `<type>-prod-catalog` and the CatalogSource is
 `<type>-prod`; the dev catalogs and CatalogSources are left as they are.

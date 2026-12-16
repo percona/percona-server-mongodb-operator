@@ -35,8 +35,9 @@ catalog through a **Subscription** and **InstallPlans**.
   `x.y.z`. Do not hardcode a release number in scripts.
 - Dev targets push to `DEV_REPOSITORY` (default `perconalab`). Use a personal
   namespace for experiments, `make deploy/community DEV_REPOSITORY=<you>`, and
-  never point dev targets at `percona`. Keep `CONFIRM_PUSH=1` for interactive
-  runs.
+  never point dev targets at `percona`. Catalog images of all targets go to
+  `CATALOG_REPO` (default `BUNDLE_DEV_REPO`), never to `percona`. Keep
+  `CONFIRM_PUSH=1` for interactive runs.
 - Dev catalogs have the layout of the published Red Hat catalogs: one
   `stable` channel with every bundle. Add other catalog content behind a
   variable (such as `CATALOG_PREVIOUS_MINORS`) and leave the old content when
