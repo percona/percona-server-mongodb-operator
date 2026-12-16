@@ -534,6 +534,8 @@ func TestStartupProbeDefaults(t *testing.T) {
 }
 
 func TestBackupTaskCompressionDefaults(t *testing.T) {
+	t.Parallel()
+
 	tests := map[string]struct {
 		crVersion   string
 		compression compress.CompressionType
@@ -546,6 +548,10 @@ func TestBackupTaskCompressionDefaults(t *testing.T) {
 		},
 		"1.26.0": {
 			crVersion: "1.26.0",
+			want:      compress.CompressionTypeS2,
+		},
+		"1.27.0": {
+			crVersion: "1.27.0",
 			want:      compress.CompressionTypeS2,
 		},
 		"1.26.0 with a level only": {
@@ -567,6 +573,8 @@ func TestBackupTaskCompressionDefaults(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			cr, err := readDefaultCR()
 			require.NoError(t, err)
 			cr.Spec.CRVersion = tt.crVersion

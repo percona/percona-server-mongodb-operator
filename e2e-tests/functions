@@ -302,7 +302,7 @@ version_gt() {
 default_backup_extension() {
 	# print the extension of backup files when compressionType is not set, for the
 	# given crVersion; mirrors DefaultBackupCompression in pkg/apis/psmdb/v1
-	local cr_version=${1:-$OPERATOR_VERSION}
+	local cr_version=${1-$OPERATOR_VERSION}
 
 	if [[ -z $cr_version ]]; then
 		echo "default_backup_extension: crVersion is empty" >&2

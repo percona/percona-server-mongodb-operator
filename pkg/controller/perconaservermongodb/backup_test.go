@@ -11,6 +11,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/percona/percona-backup-mongodb/pbm/compress"
+	"github.com/percona/percona-backup-mongodb/pbm/defs"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
@@ -94,7 +95,7 @@ func TestOldScheduledBackups(t *testing.T) {
 	}
 }
 
-func TestCreateOrUpdateBackupTaskCompression(t *testing.T) {
+func TestCreateOrUpdateBackupTaskRefresh(t *testing.T) {
 	t.Parallel()
 
 	base := api.BackupTaskSpec{
@@ -103,6 +104,9 @@ func TestCreateOrUpdateBackupTaskCompression(t *testing.T) {
 		StorageName:      "s3",
 		CompressionType:  compress.CompressionTypeGZIP,
 		CompressionLevel: new(6),
+		Retention: &api.BackupTaskSpecRetention{
+			Count: 3, Type: api.BackupTaskSpecRetentionTypeCount, DeleteFromStorage: true,
+		},
 	}
 
 	tests := map[string]struct {
@@ -110,7 +114,10 @@ func TestCreateOrUpdateBackupTaskCompression(t *testing.T) {
 		wantRefresh bool
 	}{
 		"unchanged": {
-			modify: func(task *api.BackupTaskSpec) { task.CompressionLevel = new(6) },
+			modify: func(task *api.BackupTaskSpec) {
+				task.CompressionLevel = new(6)
+				task.Retention = task.Retention.DeepCopy()
+			},
 		},
 		"type changed": {
 			modify:      func(task *api.BackupTaskSpec) { task.CompressionType = compress.CompressionTypeS2 },
@@ -124,6 +131,22 @@ func TestCreateOrUpdateBackupTaskCompression(t *testing.T) {
 			modify:      func(task *api.BackupTaskSpec) { task.CompressionLevel = nil },
 			wantRefresh: true,
 		},
+		"backup type changed": {
+			modify:      func(task *api.BackupTaskSpec) { task.Type = defs.PhysicalBackup },
+			wantRefresh: true,
+		},
+		"volume snapshot class changed": {
+			modify:      func(task *api.BackupTaskSpec) { task.VolumeSnapshotClass = new("other") },
+			wantRefresh: true,
+		},
+		"delete from storage changed": {
+			modify: func(task *api.BackupTaskSpec) {
+				task.Retention = &api.BackupTaskSpecRetention{
+					Count: 3, Type: api.BackupTaskSpecRetentionTypeCount,
+				}
+			},
+			wantRefresh: true,
+		},
 	}
 
 	for name, tt := range tests {
@@ -135,7 +158,7 @@ func TestCreateOrUpdateBackupTaskCompression(t *testing.T) {
 				Spec: api.PerconaServerMongoDBSpec{CRVersion: version.Version()},
 			}
 			r := buildFakeClient(cr)
-			r.crons = NewCronRegistry()
+			r.crons = stoppedCronRegistry()
 
 			load := func() BackupScheduleJob {
 				job, ok := r.crons.backupJobs.Load(base.JobName(cr))
