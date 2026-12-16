@@ -7,6 +7,8 @@ test_dir=$(realpath "$(dirname "$0")")
 . "${test_dir}/../functions"
 set_debug
 
+backup_ext=$(default_backup_extension)
+
 custom_port='27019'
 
 check_data() {
@@ -160,9 +162,9 @@ if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
 	backup_dest_aws=$(get_backup_dest "$backup_name_aws")
 	_aws_env_save
 	setup_aws_credentials
-	check_backup_existence_aws "$backup_dest_aws" "/rs0/myApp.test.gz"
-	check_backup_existence_aws "$backup_dest_aws" "/rs1/myApp1.test.gz"
-	check_backup_existence_aws "$backup_dest_aws" "/rs2/myApp2.test.gz"
+	check_backup_existence_aws "$backup_dest_aws" "/rs0/myApp.test.${backup_ext}"
+	check_backup_existence_aws "$backup_dest_aws" "/rs1/myApp1.test.${backup_ext}"
+	check_backup_existence_aws "$backup_dest_aws" "/rs2/myApp2.test.${backup_ext}"
 	_aws_env_restore
 	insert_data_mongos "100501" "myApp" "" "$custom_port"
 	insert_data_mongos "100501" "myApp1" "" "$custom_port"
@@ -175,9 +177,9 @@ if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
 	desc 'check backup and restore -- gcp-cs'
 	backup_dest_gcp=$(get_backup_dest "$backup_name_gcp")
 	setup_gcs_credentials
-	check_backup_existence_gcs "$backup_dest_gcp" "/rs0/myApp.test.gz"
-	check_backup_existence_gcs "$backup_dest_gcp" "/rs1/myApp1.test.gz"
-	check_backup_existence_gcs "$backup_dest_gcp" "/rs2/myApp2.test.gz"
+	check_backup_existence_gcs "$backup_dest_gcp" "/rs0/myApp.test.${backup_ext}"
+	check_backup_existence_gcs "$backup_dest_gcp" "/rs1/myApp1.test.${backup_ext}"
+	check_backup_existence_gcs "$backup_dest_gcp" "/rs2/myApp2.test.${backup_ext}"
 	insert_data_mongos "100501" "myApp" "" "$custom_port"
 	insert_data_mongos "100501" "myApp1" "" "$custom_port"
 	insert_data_mongos "100501" "myApp2" "" "$custom_port"
@@ -189,9 +191,9 @@ if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
 	desc 'check backup and restore -- azure-blob'
 	backup_dest_azure=$(get_backup_dest "$backup_name_azure")
 	setup_azure_credentials
-	check_backup_existence_azure "$backup_dest_azure" "/rs0/myApp.test.gz"
-	check_backup_existence_azure "$backup_dest_azure" "/rs1/myApp1.test.gz"
-	check_backup_existence_azure "$backup_dest_azure" "/rs2/myApp2.test.gz"
+	check_backup_existence_azure "$backup_dest_azure" "/rs0/myApp.test.${backup_ext}"
+	check_backup_existence_azure "$backup_dest_azure" "/rs1/myApp1.test.${backup_ext}"
+	check_backup_existence_azure "$backup_dest_azure" "/rs2/myApp2.test.${backup_ext}"
 	insert_data_mongos "100501" "myApp" "" "$custom_port"
 	insert_data_mongos "100501" "myApp1" "" "$custom_port"
 	insert_data_mongos "100501" "myApp2" "" "$custom_port"
@@ -204,9 +206,9 @@ if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
 	backup_dest_oss_native=$(get_backup_dest "$backup_name_oss_native")
 	backup_endpoint_oss_native=$(get_backup_storage_oss_field "$backup_name_oss_native" "endpointUrl")
 	backup_region_oss_native=$(get_backup_storage_oss_field "$backup_name_oss_native" "region")
-	check_backup_in_storage ${backup_name_oss_native} oss rs0 'myApp.test.gz'
-	check_backup_in_storage ${backup_name_oss_native} oss rs1 'myApp1.test.gz'
-	check_backup_in_storage ${backup_name_oss_native} oss rs2 'myApp2.test.gz'
+	check_backup_in_storage ${backup_name_oss_native} oss rs0 "myApp.test.${backup_ext}"
+	check_backup_in_storage ${backup_name_oss_native} oss rs1 "myApp1.test.${backup_ext}"
+	check_backup_in_storage ${backup_name_oss_native} oss rs2 "myApp2.test.${backup_ext}"
 	insert_data_mongos "100501" "myApp" "" "$custom_port"
 	insert_data_mongos "100501" "myApp1" "" "$custom_port"
 	insert_data_mongos "100501" "myApp2" "" "$custom_port"
@@ -217,7 +219,7 @@ if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
 fi
 
 desc 'check backup and restore -- local-s3'
-check_backup_in_storage ${backup_name_local_s3} local-s3 rs0 'myApp.test.gz'
+check_backup_in_storage ${backup_name_local_s3} local-s3 rs0 "myApp.test.${backup_ext}"
 insert_data_mongos "100501" "myApp" "" "$custom_port"
 insert_data_mongos "100501" "myApp1" "" "$custom_port"
 insert_data_mongos "100501" "myApp2" "" "$custom_port"
@@ -237,10 +239,10 @@ if [[ $backup_exists -eq 1 ]]; then
 fi
 
 if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then
-	check_backup_deletion_aws "$backup_dest_aws" "/rs0/myApp.test.gz"
-	check_backup_deletion_gcs "$backup_dest_gcp" "/rs0/myApp.test.gz"
-	check_backup_deletion_azure "$backup_dest_azure" "/rs0/myApp.test.gz"
-	check_backup_deletion_oss "$backup_dest_oss_native" "/rs0/myApp.test.gz" "$backup_endpoint_oss_native" "$backup_region_oss_native"
+	check_backup_deletion_aws "$backup_dest_aws" "/rs0/myApp.test.${backup_ext}"
+	check_backup_deletion_gcs "$backup_dest_gcp" "/rs0/myApp.test.${backup_ext}"
+	check_backup_deletion_azure "$backup_dest_azure" "/rs0/myApp.test.${backup_ext}"
+	check_backup_deletion_oss "$backup_dest_oss_native" "/rs0/myApp.test.${backup_ext}" "$backup_endpoint_oss_native" "$backup_region_oss_native"
 fi
 
 # Temporarily skipping this check

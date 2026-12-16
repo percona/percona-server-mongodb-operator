@@ -113,7 +113,8 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateBackupTaskAt(ctx context.C
 	if ok {
 		t = bj.(BackupScheduleJob)
 
-		if t.Schedule == task.Schedule && t.StorageName == task.StorageName {
+		if t.Schedule == task.Schedule && t.StorageName == task.StorageName &&
+			t.CompressionType == task.CompressionType && ptr.Equal(t.CompressionLevel, task.CompressionLevel) {
 			return nil
 		}
 	}

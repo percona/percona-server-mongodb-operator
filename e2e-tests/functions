@@ -299,6 +299,23 @@ version_gt() {
 	fi
 }
 
+default_backup_extension() {
+	# print the extension of backup files when compressionType is not set, for the
+	# given crVersion; mirrors DefaultBackupCompression in pkg/apis/psmdb/v1
+	local cr_version=${1:-$OPERATOR_VERSION}
+
+	if [[ -z $cr_version ]]; then
+		echo "default_backup_extension: crVersion is empty" >&2
+		return 1
+	fi
+
+	if [[ $(printf '%s\n' "1.26.0" "$cr_version" | sort -V | head -n1) == "1.26.0" ]]; then
+		echo "s2"
+	else
+		echo "gz"
+	fi
+}
+
 apply_s3_storage_secrets() {
 	desc 'create secrets for cloud storages'
 	if [ -z "$SKIP_BACKUPS_TO_AWS_GCP_AZURE" ]; then

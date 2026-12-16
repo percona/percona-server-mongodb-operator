@@ -10,6 +10,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/percona/percona-backup-mongodb/pbm/compress"
+
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
@@ -88,6 +90,70 @@ func TestOldScheduledBackups(t *testing.T) {
 				names = append(names, backup.Name)
 			}
 			assert.Equal(t, tt.wantDeleted, names)
+		})
+	}
+}
+
+func TestCreateOrUpdateBackupTaskCompression(t *testing.T) {
+	t.Parallel()
+
+	base := api.BackupTaskSpec{
+		Name:             "daily",
+		Schedule:         "0 0 * * *",
+		StorageName:      "s3",
+		CompressionType:  compress.CompressionTypeGZIP,
+		CompressionLevel: new(6),
+	}
+
+	tests := map[string]struct {
+		modify      func(*api.BackupTaskSpec)
+		wantRefresh bool
+	}{
+		"unchanged": {
+			modify: func(task *api.BackupTaskSpec) { task.CompressionLevel = new(6) },
+		},
+		"type changed": {
+			modify:      func(task *api.BackupTaskSpec) { task.CompressionType = compress.CompressionTypeS2 },
+			wantRefresh: true,
+		},
+		"level changed": {
+			modify:      func(task *api.BackupTaskSpec) { task.CompressionLevel = new(9) },
+			wantRefresh: true,
+		},
+		"level removed": {
+			modify:      func(task *api.BackupTaskSpec) { task.CompressionLevel = nil },
+			wantRefresh: true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr := &api.PerconaServerMongoDB{
+				Name: "cluster", Namespace: "ns",
+				Spec: api.PerconaServerMongoDBSpec{CRVersion: version.Version()},
+			}
+			r := buildFakeClient(cr)
+			r.crons = NewCronRegistry()
+
+			load := func() BackupScheduleJob {
+				job, ok := r.crons.backupJobs.Load(base.JobName(cr))
+				require.True(t, ok)
+				return job.(BackupScheduleJob)
+			}
+
+			require.NoError(t, r.createOrUpdateBackupTask(t.Context(), cr, base))
+			before := load()
+
+			task := base
+			tt.modify(&task)
+			require.NoError(t, r.createOrUpdateBackupTask(t.Context(), cr, task))
+			after := load()
+
+			assert.Equal(t, tt.wantRefresh, before.JobID != after.JobID)
+			assert.Equal(t, task, after.BackupTaskSpec)
+			assert.Len(t, r.crons.crons.Entries(), 1)
 		})
 	}
 }

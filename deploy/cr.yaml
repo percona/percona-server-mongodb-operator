@@ -1049,8 +1049,8 @@ spec:
       enabled: false
       oplogOnly: false
 #      oplogSpanMin: 10
-      compressionType: gzip
-      compressionLevel: 6
+      compressionType: s2
+#      compressionLevel: 2
 #    configuration:
 #      backupOptions:
 #        priority:
@@ -1080,8 +1080,8 @@ spec:
 #          type: count
 #          deleteFromStorage: true
 #        storageName: s3-us-west
-#        compressionType: gzip
-#        compressionLevel: 6
+#        compressionType: s2
+#        compressionLevel: 2
 #      - name: weekly-s3-us-west
 #        enabled: false
 #        schedule: "0 0 * * 0"
@@ -1090,8 +1090,8 @@ spec:
 #          type: count
 #          deleteFromStorage: true
 #        storageName: s3-us-west
-#        compressionType: gzip
-#        compressionLevel: 6
+#        compressionType: s2
+#        compressionLevel: 2
 #      - name: weekly-s3-us-west-physical
 #        enabled: false
 #        schedule: "0 5 * * 0"
@@ -1101,15 +1101,15 @@ spec:
 #          deleteFromStorage: true
 #        type: physical
 #        storageName: s3-us-west
-#        compressionType: gzip
-#        compressionLevel: 6
+#        compressionType: s2
+#        compressionLevel: 2
 #      - name: weekly-s3-us-west-incremental
 #        enabled: false
 #        schedule: "0 1 * * *"
 #        type: incremental
 #        storageName: s3-us-west
-#        compressionType: gzip
-#        compressionLevel: 6
+#        compressionType: s2
+#        compressionLevel: 2
 #      - name: weekly-s3-us-west-incremental-base
 #        enabled: false
 #        schedule: "0 5 * * 0"
@@ -1119,8 +1119,8 @@ spec:
 #          deleteFromStorage: true
 #        type: incremental-base
 #        storageName: s3-us-west
-#        compressionType: gzip
-#        compressionLevel: 6
+#        compressionType: s2
+#        compressionLevel: 2
 #      - name: daily-snapshot
 #        enabled: false
 #        schedule: "0 0 * * *"

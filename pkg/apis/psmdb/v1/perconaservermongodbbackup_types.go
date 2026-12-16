@@ -158,9 +158,6 @@ func (p *PerconaServerMongoDBBackup) CheckFields() error {
 	if string(p.Spec.Type) == "" {
 		p.Spec.Type = defs.LogicalBackup
 	}
-	if string(p.Spec.Compression) == "" {
-		p.Spec.Compression = compress.CompressionTypeGZIP
-	}
 	return nil
 }
 

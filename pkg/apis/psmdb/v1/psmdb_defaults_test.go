@@ -12,6 +12,8 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
 
+	"github.com/percona/percona-backup-mongodb/pbm/compress"
+
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -527,6 +529,58 @@ func TestStartupProbeDefaults(t *testing.T) {
 				require.Equal(t, wantCommand, p.Exec.Command)
 			}
 			require.Equal(t, wantCommand, cfg.StartupProbe.Exec.Command)
+		})
+	}
+}
+
+func TestBackupTaskCompressionDefaults(t *testing.T) {
+	tests := map[string]struct {
+		crVersion   string
+		compression compress.CompressionType
+		level       *int
+		want        compress.CompressionType
+	}{
+		"before 1.26.0": {
+			crVersion: "1.25.0",
+			want:      compress.CompressionTypeGZIP,
+		},
+		"1.26.0": {
+			crVersion: "1.26.0",
+			want:      compress.CompressionTypeS2,
+		},
+		"1.26.0 with a level only": {
+			crVersion: "1.26.0",
+			level:     new(6),
+			want:      compress.CompressionTypeGZIP,
+		},
+		"explicit type before 1.26.0": {
+			crVersion:   "1.25.0",
+			compression: compress.CompressionTypeS2,
+			want:        compress.CompressionTypeS2,
+		},
+		"explicit type in 1.26.0": {
+			crVersion:   "1.26.0",
+			compression: compress.CompressionTypeGZIP,
+			want:        compress.CompressionTypeGZIP,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr, err := readDefaultCR()
+			require.NoError(t, err)
+			cr.Spec.CRVersion = tt.crVersion
+			cr.Spec.Backup.Enabled = true
+			cr.Spec.Backup.Tasks = []api.BackupTaskSpec{{
+				Name:             "daily",
+				CompressionType:  tt.compression,
+				CompressionLevel: tt.level,
+			}}
+
+			require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+			assert.Equal(t, tt.want, cr.Spec.Backup.Tasks[0].CompressionType)
+			assert.Equal(t, tt.level, cr.Spec.Backup.Tasks[0].CompressionLevel)
 		})
 	}
 }

@@ -11,6 +11,6 @@ spec:
   storageName: s3-us-west
 #  volumeSnapshotClass: YOUR-VOLUME-SNAPSHOT-CLASS
 #  type: physical
-#  compressionType: gzip
-#  compressionLevel: 6
+#  compressionType: s2
+#  compressionLevel: 2
 #  startingDeadlineSeconds: 300

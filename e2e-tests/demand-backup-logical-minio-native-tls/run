@@ -6,6 +6,8 @@ test_dir=$(realpath "$(dirname "$0")")
 . "${test_dir}/../functions"
 set_debug
 
+backup_ext=$(default_backup_extension)
+
 create_infra "${namespace}"
 
 desc 'Deploy cert-manager for proper certificate generation'
@@ -120,7 +122,7 @@ backup_name_single="backup-local-s3"
 run_backup local-s3 ${backup_name_single} 'logical'
 wait_backup "${backup_name_single}"
 
-check_backup_in_storage ${backup_name_single} local-s3 rs0 myApp.test.gz https
+check_backup_in_storage ${backup_name_single} local-s3 rs0 "myApp.test.${backup_ext}" https
 
 run_mongo_tls \
 	'db.getSiblingDB("myApp").test.drop()' \

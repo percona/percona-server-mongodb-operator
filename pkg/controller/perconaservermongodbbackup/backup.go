@@ -103,13 +103,18 @@ func (b *managedBackups) Start(
 		compLevel = &l
 	}
 
+	compression := cr.Spec.Compression
+	if compression == "" {
+		compression = cluster.DefaultBackupCompression(compLevel)
+	}
+
 	cmd := ctrl.Cmd{
 		Cmd: ctrl.CmdBackup,
 		Backup: &ctrl.BackupCmd{
 			Name:             name,
 			Type:             cr.PBMBackupType(),
 			IncrBase:         cr.IsBackupTypeIncrementalBase(),
-			Compression:      cr.Spec.Compression,
+			Compression:      compression,
 			CompressionLevel: compLevel,
 		},
 	}

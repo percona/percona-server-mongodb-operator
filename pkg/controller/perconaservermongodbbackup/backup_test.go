@@ -9,10 +9,13 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	bsonv2 "go.mongodb.org/mongo-driver/v2/bson"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	pbmBackup "github.com/percona/percona-backup-mongodb/pbm/backup"
+	"github.com/percona/percona-backup-mongodb/pbm/compress"
+	pbmCtrl "github.com/percona/percona-backup-mongodb/pbm/ctrl"
 	"github.com/percona/percona-backup-mongodb/pbm/defs"
 	pbmErrors "github.com/percona/percona-backup-mongodb/pbm/errors"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
@@ -72,6 +75,78 @@ func TestBackupStartOSSStorageDestination(t *testing.T) {
 	assert.Equal(t, "oss", status.StorageName)
 	assert.NotNil(t, status.OSS)
 	assert.Equal(t, "oss://some-bucket/some-prefix/"+status.PBMname, status.Destination)
+}
+
+func TestBackupStartCompression(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		crVersion   string
+		compression compress.CompressionType
+		level       *int
+		want        compress.CompressionType
+	}{
+		"default before 1.26.0": {
+			crVersion: "1.25.0",
+			want:      compress.CompressionTypeGZIP,
+		},
+		"default in 1.26.0": {
+			crVersion: "1.26.0",
+			want:      compress.CompressionTypeS2,
+		},
+		"level only in 1.26.0": {
+			crVersion: "1.26.0",
+			level:     new(6),
+			want:      compress.CompressionTypeGZIP,
+		},
+		"explicit type in 1.26.0": {
+			crVersion:   "1.26.0",
+			compression: compress.CompressionTypeZstandard,
+			want:        compress.CompressionTypeZstandard,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var got pbmCtrl.Cmd
+			mockPBM := NewMockPBM(gomock.NewController(t))
+			mockPBM.EXPECT().SendCmd(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, cmd pbmCtrl.Cmd) error {
+					got = cmd
+					return nil
+				})
+
+			cluster := &api.PerconaServerMongoDB{
+				Spec: api.PerconaServerMongoDBSpec{
+					CRVersion: tt.crVersion,
+					Backup: api.BackupSpec{
+						Storages: map[string]api.BackupStorageSpec{
+							"fs": {Type: api.BackupStorageFilesystem, Main: true},
+						},
+					},
+				},
+			}
+			bcp := &api.PerconaServerMongoDBBackup{
+				Spec: api.PerconaServerMongoDBBackupSpec{
+					ClusterName:      "some-cluster",
+					StorageName:      "fs",
+					Compression:      tt.compression,
+					CompressionLevel: tt.level,
+				},
+			}
+			require.NoError(t, bcp.CheckFields())
+
+			executor := &managedBackups{pbm: mockPBM, spec: cluster.Spec.Backup}
+			_, err := executor.Start(t.Context(), nil, cluster, bcp)
+			require.NoError(t, err)
+
+			require.NotNil(t, got.Backup)
+			assert.Equal(t, tt.want, got.Backup.Compression)
+			assert.Equal(t, tt.level, got.Backup.CompressionLevel)
+		})
+	}
 }
 
 func TestBackup_Status(t *testing.T) {
