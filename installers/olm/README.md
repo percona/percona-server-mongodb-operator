@@ -89,8 +89,10 @@ Development bundle targets generate bundle directories only. Build bundle
 images explicitly with `make build/<type>` and push existing local images with
 `make push/<type>`.
 
-Development catalog sources use `CATALOG_ENV=dev` by default, while package
-names keep the production names. Release targets override `CATALOG_ENV=prod`.
+Development catalog sources use `CATALOG_ENV=dev`, while package names keep
+the production names. Development targets always use `dev` and release targets
+always use `prod`, whatever `CATALOG_ENV` is set to. To run the tests against a
+deployed prod catalog, use `make tests CATALOG_ENV=prod`.
 
 Packages:
 
@@ -109,6 +111,10 @@ make bundles VERSION=1.23.0
 make bundle/community VERSION=1.23.0
 make bundle/certified VERSION=1.23.0
 ```
+
+Bundle types are generated one at a time, also under `make -j`: `generate.sh`
+writes shared files in `installers/olm` and `config/`. Do not run two
+generate targets from separate shells at the same time.
 
 ## Build bundle images
 
@@ -256,7 +262,9 @@ Release deploy targets generate production bundles, build and push production
 bundle images, and build and push catalog images through
 `build-catalog.sh build` when `CATALOG_BUILD_PUSH=1`. Catalog images use
 `BUNDLE_DEV_REPO` with the `-prod-catalog` suffix; production deploys switch the
-bundle image repository to `BUNDLE_PROD_REPO`.
+bundle image repository to `BUNDLE_PROD_REPO`. They set `CATALOG_ENV=prod`, so
+the catalog image is `<type>-prod-catalog` and the CatalogSource is
+`<type>-prod`; the dev catalogs and CatalogSources are left as they are.
 
 ```bash
 make deploy-prod/community VERSION=1.23.0

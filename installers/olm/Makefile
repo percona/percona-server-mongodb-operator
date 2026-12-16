@@ -4,6 +4,8 @@
 
 .DEFAULT_GOAL := help
 .SUFFIXES:
+# generate.sh writes shared files (operator_*.yaml, config/*/namespace), so bundle types must not run in parallel.
+.NOTPARALLEL:
 SHELL := /bin/bash
 
 REGISTRY ?= docker.io
@@ -173,6 +175,7 @@ $(BUNDLE_TYPES:%=catalog-build-push/%): catalog-build-push/%: tools check-versio
 		CATALOG_PLATFORM='$(CATALOG_PLATFORM)' \
 		CONTAINER='$(CONTAINER)' \
 		CONFIRM_PUSH='$(CONFIRM_PUSH)' \
+		CATALOG_ENV=dev \
 		./build-catalog.sh build \
 			'$*' \
 			'$(BUNDLE_DEV_REPO)' \
@@ -196,6 +199,7 @@ $(BUNDLE_TYPES:%=deploy/%): deploy/%: tools check-version check-csv-version
 	$(MAKE) catalog-build-push/$*
 	CATALOG_NAMESPACE='$(CATALOG_NAMESPACE)' \
 	NAME='$(NAME)' \
+	CATALOG_ENV=dev \
 	bash ./build-catalog.sh apply '$*' '$(BUNDLE_DEV_REPO)'
 
 # ==============================================================================
@@ -232,6 +236,7 @@ $(BUNDLE_TYPES:%=deploy-prod/%): deploy-prod/%: tools check-version check-csv-ve
 		CATALOG_PLATFORM='$(CATALOG_PLATFORM)' \
 		CONTAINER='$(CONTAINER)' \
 		CONFIRM_PUSH='$(CONFIRM_PUSH)' \
+		CATALOG_ENV=prod \
 		bash ./build-catalog.sh build \
 			'$*' \
 			'$(BUNDLE_DEV_REPO)' \
@@ -241,6 +246,7 @@ $(BUNDLE_TYPES:%=deploy-prod/%): deploy-prod/%: tools check-version check-csv-ve
 	fi
 	CATALOG_NAMESPACE='$(CATALOG_NAMESPACE)' \
 	NAME='$(NAME)' \
+	CATALOG_ENV=prod \
 	bash ./build-catalog.sh apply '$*' '$(BUNDLE_DEV_REPO)'
 
 # ==============================================================================
