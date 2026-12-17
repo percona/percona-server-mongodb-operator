@@ -1467,7 +1467,7 @@ type BackupStorageGCSSpec struct {
 type BackupStorageAzureSpec struct {
 	Container         string `json:"container,omitempty"`
 	Prefix            string `json:"prefix,omitempty"`
-	CredentialsSecret string `json:"credentialsSecret"`
+	CredentialsSecret string `json:"credentialsSecret,omitempty"`
 	EndpointURL       string `json:"endpointUrl,omitempty"`
 }
 
