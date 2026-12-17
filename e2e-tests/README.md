@@ -159,7 +159,7 @@ Labels:
 
 A test that failed on a PR keeps the Jenkins check failed until it passes, also after new pushes and when a later `/run` of other tests passes. The test report comment lists these tests with a `/run` command to rerun them. Failures of tests that are no longer in the PR suite (renamed or removed) are ignored. The report also says when a build ran selected tests only.
 
-The PR has one test report comment. Each build replaces it with a new one at the bottom of the PR. The report lists failed and errored tests; passed tests and tests that did not run in the build are in a collapsed table. A collapsed "Earlier runs on this PR" list keeps one line per earlier build (time, commit, trigger, passed count, tests that did not pass, links), newest first, up to 20 builds.
+The PR has one test report comment. Each build replaces it with a new one at the bottom of the PR. The report lists failed and errored tests; passed tests and tests that did not run in the build are in a collapsed table. A collapsed "Earlier runs on this PR" list keeps one line per earlier build (time, commit, trigger, passed count, tests that did not pass, job duration and total test time, links), newest first, up to 20 builds.
 
 ## Python development setup
 

@@ -1091,8 +1091,10 @@ void makeReport() {
     TestsReport = TestsReport + "\r\n| Tests Run | $startedTestAmount/$wholeTestAmount |"
     TestsReport = TestsReport + "\r\n| Tests Failed | $failedTestAmount/$wholeTestAmount  |"
     TestsReport = TestsReport + "\r\n| Tests Errored | $erroredTestAmount/$wholeTestAmount  |"
-    TestsReport = TestsReport + "\r\n| Job Duration | " + formatTime(currentBuild.duration / 1000) + " |"
-    TestsReport = TestsReport + "\r\n| Total Test Time | "  + formatTime(totalTestTime) + " |"
+    def jobDuration = formatTime(currentBuild.duration / 1000)
+    def testTime = formatTime(totalTestTime)
+    TestsReport = TestsReport + "\r\n| Job Duration | " + jobDuration + " |"
+    TestsReport = TestsReport + "\r\n| Total Test Time | "  + testTime + " |"
 
     // No @mention here: the line is reposted with every report and would notify each time.
     def trigger = isCommentBuild() ? "`${env.GITHUB_COMMENT.trim().split('\n')[0].trim()}` by ${env.GITHUB_COMMENT_AUTHOR}" : "push"
@@ -1101,6 +1103,7 @@ void makeReport() {
     if (notPassed) {
         RunSummary += ", not passed: ${notPassed.join(', ')}"
     }
+    RunSummary += ", job ${jobDuration}, test time ${testTime}"
     RunSummary += ", [build #${env.BUILD_NUMBER}](${env.BUILD_URL})"
 }
 
