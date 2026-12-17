@@ -9,6 +9,8 @@ platformSkips:
       reason: requires EKS credentials integration
     - name: demand-backup-eks-credentials-irsa
       reason: requires EKS IRSA
+    - name: multi-cluster-service
+      reason: gke-mcs-importer does not tolerate the kubernetes.io/arch=arm64 taint on GKE ARM64 nodes
     - name: upgrade
       reason: upgrade images are unavailable for ARM64
     - name: upgrade-sharded
@@ -49,6 +51,8 @@ platformSkips:
       reason: requires GKE Workload Identity
     - name: multi-cluster-service
       reason: requires GKE Multi-Cluster Services
+    - name: split-horizon-manual-tls
+      reason: destroys cert-manager, which Rancher requires
 
 mongoVersionSkips:
   - version: [6, 0]
@@ -183,6 +187,7 @@ tests:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup]
+    ownCluster: true
 
   demand-backup-if-unhealthy:
     suites: [pr, release, backups]
@@ -235,7 +240,7 @@ tests:
     groups: [backup, sharding]
 
   demand-backup-incremental-sharded-s3-compatible:
-    suites: [pr, release, minikube, backups, distro]
+    suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup, sharding]
 
@@ -605,7 +610,7 @@ tests:
     suites: [pr, release, minikube]
     operatorModes: [cluster-wide, namespaced]
     groups: [security]
-    locks: [cluster-rbac]
+    ownCluster: true
 
   self-healing-chaos:
     suites: [pr, release, minikube]
@@ -698,13 +703,13 @@ tests:
     groups: [upgrade, sharding, tls]
     ownCluster: true
 
-  upgrade-consistency-sharded-tls-upgrade-1:
+  upgrade-consistency-sharded-tls-one-step:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [upgrade, sharding, tls]
     ownCluster: true
 
-  upgrade-consistency-sharded-tls-upgrade-2:
+  upgrade-consistency-sharded-tls-two-steps:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [upgrade, sharding, tls]

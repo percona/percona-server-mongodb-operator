@@ -14,7 +14,7 @@ fi
 CLUSTER='some-name'
 
 # The upgrade path, oldest first. `make update-upgrade-consistency-test` rewrites these versions.
-VERSIONS=(1.22.0 1.23.1 1.24.0)
+VERSIONS=(1.23.1 1.24.0 1.25.0)
 
 wait_cluster() {
 	wait_for_running ${CLUSTER}-rs0 3
@@ -60,12 +60,20 @@ start_cluster() {
 	compare_generation "1" "statefulset" "${CLUSTER}-cfg"
 }
 
+# Sets crVersion and checks the StatefulSet generation after it. An upgrade that does not change the
+# StatefulSets keeps the generation: then the test waits for one reconcile and checks it did not
+# change.
 upgrade_to() {
 	local version=$1
 	local generation=$2
+	local current
 
 	desc "test ${version}"
+	current=$(kubectl_bin get statefulset "${CLUSTER}-rs0" -o jsonpath='{.metadata.generation}')
 	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{"spec": {"crVersion": "'"${version}"'"}}'
+	if [[ ${generation} == "${current}" ]]; then
+		sleep 20
+	fi
 	wait_generation "${generation}"
 }
 
@@ -97,12 +105,14 @@ check_config() {
 	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
 }
 
-# The test runs in three parts, so that none takes more than 25 minutes in CI. Each part starts a
-# new cluster:
-# - upgrade-consistency-sharded-tls: the oldest version, certificate renewals.
-# - upgrade-consistency-sharded-tls-upgrade-1 (E2E_TEST_PART=upgrade-1): oldest to middle version.
-# - upgrade-consistency-sharded-tls-upgrade-2 (E2E_TEST_PART=upgrade-2): oldest to middle to newest
+# The test runs in three parts, to shorten the longest test in CI. Each part starts a new cluster
+# at the oldest version and ends with certificate renewals:
+# - upgrade-consistency-sharded-tls: no upgrade.
+# - upgrade-consistency-sharded-tls-one-step (E2E_TEST_PART=one-step): oldest to middle version.
+# - upgrade-consistency-sharded-tls-two-steps (E2E_TEST_PART=two-steps): oldest to middle to newest
 #   version, so the newest StatefulSets come from a cluster created at the oldest version.
+# The generations follow the operator: the upgrade to the newest version does not change the
+# StatefulSets, so it keeps generation 2.
 main() {
 	create_infra "$namespace"
 	deploy_cert_manager
@@ -118,21 +128,21 @@ main() {
 			renew_certificates 1
 			check_config "${VERSIONS[0]}" 3
 			;;
-		upgrade-1)
+		one-step)
 			start_cluster "${VERSIONS[0]}"
 			upgrade_to "${VERSIONS[1]}" 2
 			renew_certificates 2
 			check_config "${VERSIONS[1]}" 4
 			;;
-		upgrade-2)
+		two-steps)
 			start_cluster "${VERSIONS[0]}"
 			upgrade_to "${VERSIONS[1]}" 2
-			upgrade_to "${VERSIONS[2]}" 3
-			renew_certificates 3
-			check_config "${VERSIONS[2]}" 5
+			upgrade_to "${VERSIONS[2]}" 2
+			renew_certificates 2
+			check_config "${VERSIONS[2]}" 4
 			;;
 		*)
-			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected oldest, upgrade-1 or upgrade-2"
+			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected oldest, one-step or two-steps"
 			exit 1
 			;;
 	esac

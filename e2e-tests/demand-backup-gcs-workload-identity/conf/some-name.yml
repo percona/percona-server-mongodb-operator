@@ -18,9 +18,9 @@ spec:
         gcs:
           bucket: operator-testing
           prefix: psmdb-demand-backup-gcs-wi
-          # pre-migration state: key-based credentials (HMAC); the test removes
+          # pre-migration state: key-based credentials (service account key); the test removes
           # this field to migrate the storage to Workload Identity
-          credentialsSecret: gcp-cs-secret
+          credentialsSecret: gcp-cs-sa-key-secret
   replsets:
   - name: rs0
     affinity:
