@@ -1,8 +1,0 @@
-#!/bin/bash
-
-# Two crVersion upgrades (oldest to middle to newest version) of upgrade-consistency-sharded-tls,
-# split off to shorten the longest test in CI. The steps, versions, conf and compare files are in
-# ../upgrade-consistency-sharded-tls.
-set -o errexit
-export E2E_TEST_PART=two-steps
-exec "$(dirname "$0")/../upgrade-consistency-sharded-tls/run"
