@@ -697,19 +697,13 @@ tests:
     operatorModes: [cluster-wide, namespaced]
     groups: [upgrade]
 
-  upgrade-consistency-sharded-tls:
+  upgrade-consistency-sharded:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
-    groups: [upgrade, sharding, tls]
+    groups: [upgrade, sharding]
     ownCluster: true
 
-  upgrade-consistency-sharded-tls-one-step:
-    suites: [pr, release]
-    operatorModes: [cluster-wide, namespaced]
-    groups: [upgrade, sharding, tls]
-    ownCluster: true
-
-  upgrade-consistency-sharded-tls-two-steps:
+  upgrade-minor-sharded-tls:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [upgrade, sharding, tls]

@@ -241,7 +241,7 @@ update-upgrade-consistency-test:
 	@set -eu; \
 	for test in \
 		e2e-tests/upgrade-consistency \
-		e2e-tests/upgrade-consistency-sharded-tls; do \
+		e2e-tests/upgrade-consistency-sharded; do \
 		echo "Updating $$test..."; \
 		cd "$$test"; \
 		versions=($$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' run | awk '!seen[$$0]++')); \

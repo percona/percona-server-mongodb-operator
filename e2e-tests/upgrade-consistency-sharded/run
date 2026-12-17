@@ -105,14 +105,14 @@ check_config() {
 	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
 }
 
-# The test runs in three parts, to shorten the longest test in CI. Each part starts a new cluster
-# at the oldest version and ends with certificate renewals:
-# - upgrade-consistency-sharded-tls: no upgrade.
-# - upgrade-consistency-sharded-tls-one-step (E2E_TEST_PART=one-step): oldest to middle version.
-# - upgrade-consistency-sharded-tls-two-steps (E2E_TEST_PART=two-steps): oldest to middle to newest
-#   version, so the newest StatefulSets come from a cluster created at the oldest version.
-# The generations follow the operator: the upgrade to the newest version does not change the
-# StatefulSets, so it keeps generation 2.
+# The test runs in two parts, one per feature, each on its own cluster:
+# - upgrade-consistency-sharded: created at the oldest version and upgraded to the middle and the
+#   newest one, with the config compared at each version. The newest StatefulSets come from a
+#   cluster created at the oldest version.
+# - upgrade-minor-sharded-tls (E2E_TEST_PART=minor-tls): created at the middle version, upgraded to
+#   the newest one, then both certificates renewed.
+# The generations follow the operator: the upgrade from the middle to the newest version does not
+# change the StatefulSets, so it keeps the generation.
 main() {
 	create_infra "$namespace"
 	deploy_cert_manager
@@ -120,29 +120,25 @@ main() {
 	desc 'create secrets and start client'
 	kubectl_bin apply -f "$conf_dir/secrets.yml"
 	kubectl_bin apply -f "$conf_dir/client_with_tls.yml"
-	deploy_cmctl
 
-	case "${E2E_TEST_PART:-oldest}" in
-		oldest)
+	case "${E2E_TEST_PART:-consistency}" in
+		consistency)
 			start_cluster "${VERSIONS[0]}"
-			renew_certificates 1
-			check_config "${VERSIONS[0]}" 3
-			;;
-		one-step)
-			start_cluster "${VERSIONS[0]}"
+			check_config "${VERSIONS[0]}" 1
 			upgrade_to "${VERSIONS[1]}" 2
-			renew_certificates 2
-			check_config "${VERSIONS[1]}" 4
-			;;
-		two-steps)
-			start_cluster "${VERSIONS[0]}"
-			upgrade_to "${VERSIONS[1]}" 2
+			check_config "${VERSIONS[1]}" 2
 			upgrade_to "${VERSIONS[2]}" 2
-			renew_certificates 2
-			check_config "${VERSIONS[2]}" 4
+			check_config "${VERSIONS[2]}" 2
+			;;
+		minor-tls)
+			deploy_cmctl
+			start_cluster "${VERSIONS[1]}"
+			upgrade_to "${VERSIONS[2]}" 1
+			renew_certificates 1
+			check_config "${VERSIONS[2]}" 3
 			;;
 		*)
-			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected oldest, one-step or two-steps"
+			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected consistency or minor-tls"
 			exit 1
 			;;
 	esac

@@ -1,0 +1,8 @@
+#!/bin/bash
+
+# The certificate renewals of upgrade-consistency-sharded, after an upgrade from the previous to the
+# current version. The steps, versions, conf and compare files are in ../upgrade-consistency-sharded.
+set -o errexit
+
+export E2E_TEST_PART=minor-tls
+exec "$(dirname "$0")/../upgrade-consistency-sharded/run"
