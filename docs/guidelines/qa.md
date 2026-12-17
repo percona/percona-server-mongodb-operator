@@ -77,6 +77,12 @@ Each item is a Major finding when missing, unless marked otherwise.
   `compare_mongo_cmd` connect with `replicaSet=` and read the primary every
   time, so a per-member check through them passes with a broken secondary.
   Critical when the per-member check is the step under test.
+- A test over 25 minutes in CI is split by feature, or its PR says why not.
+  A split runs each operation that restarts every pod or creates a cluster
+  (certificate renewal, `crVersion` upgrade, expose type change, restore,
+  cluster creation) in one part only, and its PR gives the total cluster time
+  before and after. Major when the parts take more cluster time than the test
+  they replace; Minor otherwise.
 - A new test's PR says what the test leaves out (a sharded cluster, a CR
   upgrade, backups), so the gap is a decision. Minor.
 - Bash: `set -o errexit` kept, variables quoted, helpers from `functions`
