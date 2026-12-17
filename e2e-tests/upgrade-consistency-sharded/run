@@ -6,11 +6,6 @@ test_dir=$(realpath "$(dirname "$0")")
 . "${test_dir}/../functions"
 set_debug
 
-# A part started from another directory (E2E_TEST_PART) gets its own namespace name.
-if [[ -n ${E2E_TEST_PART:-} ]]; then
-	namespace="$(basename "$test_dir")-${E2E_TEST_PART}-${RANDOM}"
-fi
-
 CLUSTER='some-name'
 
 # The upgrade path, oldest first. `make update-upgrade-consistency-test` rewrites these versions.
@@ -77,16 +72,6 @@ upgrade_to() {
 	wait_generation "${generation}"
 }
 
-# Each certificate renewal restarts the pods once, so it bumps the generation by one.
-renew_certificates() {
-	local generation=$1
-
-	renew_certificate "some-name-ssl"
-	wait_generation "$((generation + 1))"
-	renew_certificate "some-name-ssl-internal"
-	wait_generation "$((generation + 2))"
-}
-
 check_config() {
 	local version=$1
 	local generation=$2
@@ -105,14 +90,10 @@ check_config() {
 	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
 }
 
-# The test runs in two parts, one per feature, each on its own cluster:
-# - upgrade-consistency-sharded: created at the oldest version and upgraded to the middle and the
-#   newest one, with the config compared at each version. The newest StatefulSets come from a
-#   cluster created at the oldest version.
-# - upgrade-minor-sharded-tls (E2E_TEST_PART=minor-tls): created at the middle version, upgraded to
-#   the newest one, then both certificates renewed.
-# The generations follow the operator: the upgrade from the middle to the newest version does not
-# change the StatefulSets, so it keeps the generation.
+# The cluster is created at the oldest version and upgraded to the middle and the newest one, with
+# the config compared at each version. The upgrade from the middle to the newest version does not
+# change the StatefulSets, so it keeps the generation. upgrade-minor-sharded-tls covers the upgrade
+# to the newest version with certificate renewal.
 main() {
 	create_infra "$namespace"
 	deploy_cert_manager
@@ -121,27 +102,12 @@ main() {
 	kubectl_bin apply -f "$conf_dir/secrets.yml"
 	kubectl_bin apply -f "$conf_dir/client_with_tls.yml"
 
-	case "${E2E_TEST_PART:-consistency}" in
-		consistency)
-			start_cluster "${VERSIONS[0]}"
-			check_config "${VERSIONS[0]}" 1
-			upgrade_to "${VERSIONS[1]}" 2
-			check_config "${VERSIONS[1]}" 2
-			upgrade_to "${VERSIONS[2]}" 2
-			check_config "${VERSIONS[2]}" 2
-			;;
-		minor-tls)
-			deploy_cmctl
-			start_cluster "${VERSIONS[1]}"
-			upgrade_to "${VERSIONS[2]}" 1
-			renew_certificates 1
-			check_config "${VERSIONS[2]}" 3
-			;;
-		*)
-			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected consistency or minor-tls"
-			exit 1
-			;;
-	esac
+	start_cluster "${VERSIONS[0]}"
+	check_config "${VERSIONS[0]}" 1
+	upgrade_to "${VERSIONS[1]}" 2
+	check_config "${VERSIONS[1]}" 2
+	upgrade_to "${VERSIONS[2]}" 2
+	check_config "${VERSIONS[2]}" 2
 
 	destroy "$namespace"
 

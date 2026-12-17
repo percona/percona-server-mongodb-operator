@@ -44,11 +44,12 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. These rules cover
   `upgrade-minor-sharded-tls` (certificate renewals): 22 minutes at most and
   39 cluster-minutes, where three parts that each repeated the renewals took
   78.
-- Each part has its own cluster. A pytest test gets a directory per part,
-  with shared steps in `lib/` and its own copies of the conf and compare files
-  it reads. A bash test keeps its steps in one `run` that picks the part from
-  `E2E_TEST_PART`; every other part is a directory whose `run` only sets
-  `E2E_TEST_PART` and starts it (example: `pitr-backup-source`).
+- Each part has its own cluster and its own directory with its own test
+  code, not a call into another test's `run`. Write a new part in pytest,
+  also when it splits a bash test, with shared steps in `lib/` and its own
+  copies of the conf and compare files it reads. Older bash parts such as
+  `pitr-backup-source` still start a shared `run` through `E2E_TEST_PART`;
+  do not add new ones.
 
 ## Running locally
 
