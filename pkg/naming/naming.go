@@ -59,15 +59,26 @@ func MongodContainerName(component string) string {
 }
 
 func MongodStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return fmt.Sprintf("%s-%s", cr.Name, rs.Name)
+	return GroupStatefulSetName(cr, rs, GroupMongod)
 }
 
 func MongodCustomConfigName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return fmt.Sprintf("%s-%s-%s", cr.Name, rs.Name, ComponentMongod)
+	return GroupConfigMapName(cr, rs, GroupMongod)
 }
 
 func MongosStatefulSetName(cr *psmdbv1.PerconaServerMongoDB) string {
 	return fmt.Sprintf("%s-%s", cr.Name, ComponentMongos)
+}
+
+// ReplsetPDBName is the name of the PodDisruptionBudget covering every member
+// of a replset.
+func ReplsetPDBName(cr *psmdbv1.PerconaServerMongoDB, rsName string) string {
+	return cr.Name + "-" + rsName
+}
+
+// MongosPDBName is the name of the PodDisruptionBudget covering the mongos pods.
+func MongosPDBName(cr *psmdbv1.PerconaServerMongoDB) string {
+	return cr.Name + "-" + ComponentMongos
 }
 
 func SearchStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
@@ -83,40 +94,27 @@ func MongosCustomConfigName(cr *psmdbv1.PerconaServerMongoDB) string {
 }
 
 func NonVotingStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return fmt.Sprintf("%s-%s-%s", cr.Name, rs.Name, ComponentNonVotingShort)
+	return GroupStatefulSetName(cr, rs, GroupNonVoting)
 }
 
 func NonVotingPodName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec, idx int) string {
-	return fmt.Sprintf("%s-%d", NonVotingStatefulSetName(cr, rs), idx)
+	return GroupPodName(cr, rs, GroupNonVoting, idx)
 }
 
 func NonVotingConfigMapName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return NonVotingStatefulSetName(cr, rs)
+	return GroupConfigMapName(cr, rs, GroupNonVoting)
 }
 
 func HiddenStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return fmt.Sprintf("%s-%s-%s", cr.Name, rs.Name, ComponentHidden)
+	return GroupStatefulSetName(cr, rs, GroupHidden)
 }
 
 func HiddenConfigMapName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return HiddenStatefulSetName(cr, rs)
-}
-
-func HiddenPodName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec, idx int) string {
-	return fmt.Sprintf("%s-%d", HiddenStatefulSetName(cr, rs), idx)
-}
-
-// ReplsetMemberStatefulSetNames returns the names of the statefulsets that run data-bearing members of rs.
-func ReplsetMemberStatefulSetNames(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) []string {
-	return []string{
-		MongodStatefulSetName(cr, rs),
-		NonVotingStatefulSetName(cr, rs),
-		HiddenStatefulSetName(cr, rs),
-	}
+	return GroupConfigMapName(cr, rs, GroupHidden)
 }
 
 func ArbiterStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return fmt.Sprintf("%s-%s-%s", cr.Name, rs.Name, ComponentArbiter)
+	return GroupStatefulSetName(cr, rs, GroupArbiter)
 }
 
 func HookScriptConfigMapName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec, component string) string {
@@ -141,10 +139,6 @@ func VolumeSnapshotName(bcp *psmdbv1.PerconaServerMongoDBBackup, rsName string) 
 
 func JournalVolumeSnapshotName(bcp *psmdbv1.PerconaServerMongoDBBackup, rsName string) string {
 	return VolumeSnapshotName(bcp, rsName) + "-journal"
-}
-
-func ReplsetNamespacedName(cr *psmdbv1.PerconaServerMongoDB, rsName string) types.NamespacedName {
-	return types.NamespacedName{Name: cr.Name + "-" + rsName, Namespace: cr.Namespace}
 }
 
 func MongosNamespacedName(cr *psmdbv1.PerconaServerMongoDB) types.NamespacedName {

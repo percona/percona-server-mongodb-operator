@@ -31,7 +31,7 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 		Expect(cr.Spec.Replsets).NotTo(BeEmpty())
 
 		replset := cr.Spec.Replsets[0]
-		replset.Size = 1
+		replset.Size = new(int32(1))
 		replset.VolumeSpec.PersistentVolumeClaim.Labels = map[string]string{
 			"custom.percona.com/volume-label": "desired",
 		}
@@ -50,7 +50,7 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 		Expect(k8sClient.Create(ctx, sts)).To(Succeed())
 		Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 
-		Expect(reconciler().reconcilePVCs(ctx, cr, sts)).To(Succeed())
+		Expect(reconciler().reconcilePVCs(ctx, cr, sts, mustStsGroup(cr, sts))).To(Succeed())
 
 		updated := &corev1.PersistentVolumeClaim{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pvc), updated)).To(Succeed())
@@ -75,7 +75,7 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 		Expect(cr.Spec.Replsets).NotTo(BeEmpty())
 
 		replset := cr.Spec.Replsets[0]
-		replset.Size = 1
+		replset.Size = new(int32(1))
 		replset.VolumeSpec.PersistentVolumeClaim.Annotations = map[string]string{
 			"custom.percona.com/volume-annotation": "desired",
 		}
@@ -87,7 +87,7 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 		Expect(k8sClient.Create(ctx, sts)).To(Succeed())
 		Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 
-		Expect(reconciler().reconcilePVCs(ctx, cr, sts)).To(Succeed())
+		Expect(reconciler().reconcilePVCs(ctx, cr, sts, mustStsGroup(cr, sts))).To(Succeed())
 
 		updated := &corev1.PersistentVolumeClaim{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pvc), updated)).To(Succeed())

@@ -117,6 +117,11 @@ func TestJournalStorage(t *testing.T) {
 				cr.Spec.CRVersion = tt.crVersion
 			}
 			tt.setup(cr)
+			// the groups exist only while their role is enabled
+			cr.Spec.Replsets[0].NonVoting.Enabled = true
+			cr.Spec.Replsets[0].Hidden.Enabled = true
+			cr.Spec.Replsets[0].Arbiter.Enabled = true
+			cr.Spec.Sharding.ConfigsvrReplSet.ClusterRole = api.ClusterRoleConfigSvr
 
 			sts := &appsv1.StatefulSet{
 				Labels: map[string]string{
@@ -269,7 +274,7 @@ func TestReconcileJournalPVCs(t *testing.T) {
 
 			r := buildFakeClient(cr, sts, pod, journalPVC, dataPVC)
 
-			err = r.reconcileExtraPVCs(t.Context(), cr, sts, ls, config.MongodJournalVolClaimName, journalStorage(cr, sts))
+			err = r.reconcileExtraPVCs(t.Context(), cr, sts, mustStsGroup(cr, sts), config.MongodJournalVolClaimName, journalStorage(cr, sts))
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 			} else {
