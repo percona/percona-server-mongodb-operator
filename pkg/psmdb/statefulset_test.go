@@ -574,27 +574,6 @@ func rorfsSecurityContext(enabled bool) *corev1.SecurityContext {
 	return &corev1.SecurityContext{ReadOnlyRootFilesystem: &enabled}
 }
 
-func TestReadOnlyRootFilesystemEnabled(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		sc   *corev1.SecurityContext
-		want bool
-	}{
-		{name: "nil context", sc: nil, want: false},
-		{name: "nil flag", sc: &corev1.SecurityContext{}, want: false},
-		{name: "explicitly false", sc: rorfsSecurityContext(false), want: false},
-		{name: "explicitly true", sc: rorfsSecurityContext(true), want: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, readOnlyRootFilesystemEnabled(tt.sc))
-		})
-	}
-}
-
 func TestNeedsTmpVolume(t *testing.T) {
 	t.Parallel()
 
@@ -665,7 +644,7 @@ func TestContainerReadOnlyRootFilesystemTmpMount(t *testing.T) {
 	t.Parallel()
 
 	allowInvalidCerts := true
-	tmpMount := corev1.VolumeMount{Name: tmpVolumeName, MountPath: tmpMountPath}
+	tmpMount := corev1.VolumeMount{Name: config.TmpVolumeName, MountPath: config.TmpMountPath}
 
 	newCR := func(crVersion string) *api.PerconaServerMongoDB {
 		return &api.PerconaServerMongoDB{
@@ -771,7 +750,7 @@ func TestContainerStartupProbe(t *testing.T) {
 func TestBackupAgentContainerReadOnlyRootFilesystemTmpMount(t *testing.T) {
 	t.Parallel()
 
-	tmpMount := corev1.VolumeMount{Name: tmpVolumeName, MountPath: tmpMountPath}
+	tmpMount := corev1.VolumeMount{Name: config.TmpVolumeName, MountPath: config.TmpMountPath}
 
 	newCR := func() *api.PerconaServerMongoDB {
 		return &api.PerconaServerMongoDB{
@@ -839,9 +818,9 @@ func TestBackupAgentContainerReadOnlyRootFilesystemTmpMount(t *testing.T) {
 func TestAddPMMTmpVolume(t *testing.T) {
 	t.Parallel()
 
-	tmpMount := corev1.VolumeMount{Name: tmpVolumeName, MountPath: tmpMountPath}
+	tmpMount := corev1.VolumeMount{Name: config.TmpVolumeName, MountPath: config.TmpMountPath}
 	tmpVolume := corev1.Volume{
-		Name:     tmpVolumeName,
+		Name:     config.TmpVolumeName,
 		EmptyDir: &corev1.EmptyDirVolumeSource{},
 	}
 
@@ -1190,6 +1169,76 @@ func TestStatefulSpecLogStoragePerComponent(t *testing.T) {
 				got := spec.VolumeClaimTemplates[idx].Spec.Resources.Requests[corev1.ResourceStorage]
 				assert.Equal(t, want, got.String(), component)
 			}
+		})
+	}
+}
+
+func TestStatefulSpecLogCollectorReadOnlyRootFilesystemTmp(t *testing.T) {
+	t.Parallel()
+
+	readOnly := func() *corev1.SecurityContext {
+		return &corev1.SecurityContext{ReadOnlyRootFilesystem: new(true)}
+	}
+
+	tests := map[string]struct {
+		crVersion      string
+		logCollectorSC *corev1.SecurityContext
+		mongodSC       *corev1.SecurityContext
+		wantVolumes    int
+		wantMounters   []string
+	}{
+		"writable root filesystem": {
+			wantVolumes: 0,
+		},
+		"log collector read-only": {
+			logCollectorSC: readOnly(),
+			wantVolumes:    1,
+			wantMounters:   []string{"logs", "logrotate"},
+		},
+		"mongod and log collector read-only share one volume": {
+			logCollectorSC: readOnly(),
+			mongodSC:       readOnly(),
+			wantVolumes:    1,
+			wantMounters:   []string{naming.ContainerMongod, "logs", "logrotate"},
+		},
+		// a volume added here would restart every pod with the log collector
+		// on operator upgrade
+		"log collector read-only ignored before 1.24.0": {
+			crVersion:      "1.23.1",
+			logCollectorSC: readOnly(),
+			wantVolumes:    0,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr, err := readDefaultCR("test-cr", "test-ns")
+			require.NoError(t, err)
+			if tt.crVersion != "" {
+				cr.Spec.CRVersion = tt.crVersion
+			}
+			cr.Spec.LogCollector.Enabled = true
+			cr.Spec.LogCollector.ContainerSecurityContext = tt.logCollectorSC
+			cr.Spec.Backup.Enabled = false
+
+			rs := cr.Spec.Replsets[0]
+			rs.ContainerSecurityContext = tt.mongodSC
+			require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+			spec, err := StatefulSpec(t.Context(), cr, rs, naming.MongodLabels(cr, rs), cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
+			require.NoError(t, err)
+
+			containers := map[string]bool{}
+			for _, c := range spec.Template.Spec.Containers {
+				containers[c.Name] = true
+			}
+			require.True(t, containers["logs"] && containers["logrotate"], "log collector containers must be present")
+
+			volumes, mounters := tmpUsage(spec.Template.Spec)
+			assert.Equal(t, tt.wantVolumes, volumes)
+			assert.ElementsMatch(t, tt.wantMounters, mounters)
 		})
 	}
 }

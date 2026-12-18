@@ -18,7 +18,7 @@ dump_security_context_diagnostics() {
 	fi
 
 	while IFS= read -r pod; do
-		[[ "${pod}" == "pod/${cluster_name}-rs0-"* ]] || continue
+		[[ "${pod}" == "pod/${cluster_name}-"* ]] || continue
 
 		echo "Recent logs for ${pod}"
 		if ! kubectl_bin logs "${pod}" --all-containers=true --tail=200 --prefix=true; then
@@ -67,6 +67,119 @@ wait_for_cluster_ready() {
 	return 1
 }
 
+# check_uid_not_in_passwd fails unless the logrotate container in the pod runs
+# as a UID that /etc/passwd doesn't have, with nss_wrapper serving one, so the
+# test really exercises the entrypoint's nss_wrapper path.
+check_uid_not_in_passwd() {
+	local pod="$1"
+
+	if kubectl_bin exec "${pod}" -c logrotate -- sh -c 'grep -q "^[^:]*:[^:]*:$(id -u):" /etc/passwd'; then
+		echo "The logrotate UID in ${pod} is in /etc/passwd, the nss_wrapper path is not tested"
+		return 1
+	fi
+	if ! kubectl_bin exec "${pod}" -c logrotate -- sh -c 'tr "\0" "\n" </proc/1/environ | grep -q "^LD_PRELOAD=.*libnss_wrapper"'; then
+		echo "logrotate in ${pod} runs without nss_wrapper"
+		return 1
+	fi
+}
+
+# check_read_only_pods fails unless every container of the cluster, init
+# containers included, runs with readOnlyRootFilesystem and none has
+# restarted, so a container that crashed on a read-only /tmp and came back
+# still fails the test.
+check_read_only_pods() {
+	local cluster_name="$1"
+	local expected_pods="$2"
+	local pods
+	local count
+	local writable
+	local restarted
+	local pod
+	local container
+
+	pods=$(kubectl_bin get pods -l "app.kubernetes.io/instance=${cluster_name}" -o json)
+	count=$(jq '.items | length' <<<"${pods}")
+	if [[ ${count} -ne ${expected_pods} ]]; then
+		echo "Expected ${expected_pods} pods of ${cluster_name}, found ${count}"
+		return 1
+	fi
+
+	# the test is only meaningful if every component it covers is running
+	for pod in "${cluster_name}-rs0-0" "${cluster_name}-cfg-0" "${cluster_name}-mongos-0"; do
+		for container in logs logrotate; do
+			if ! jq -e --arg p "${pod}" --arg c "${container}" \
+				'.items[] | select(.metadata.name == $p) | .spec.containers[] | select(.name == $c)' \
+				<<<"${pods}" >/dev/null; then
+				echo "Container ${container} is missing in pod ${pod}"
+				return 1
+			fi
+		done
+	done
+	if ! jq -e --arg p "${cluster_name}-rs0-0" \
+		'.items[] | select(.metadata.name == $p) | .spec.containers[] | select(.name == "backup-agent")' \
+		<<<"${pods}" >/dev/null; then
+		echo "Container backup-agent is missing in pod ${cluster_name}-rs0-0"
+		return 1
+	fi
+
+	writable=$(jq -r '.items[] | .metadata.name as $p
+		| ((.spec.initContainers // []) + .spec.containers)[]
+		| select(.securityContext.readOnlyRootFilesystem != true)
+		| "\($p)/\(.name)"' <<<"${pods}")
+	if [[ -n ${writable} ]]; then
+		echo "Containers without readOnlyRootFilesystem:"
+		echo "${writable}"
+		return 1
+	fi
+
+	restarted=$(jq -r '.items[] | .metadata.name as $p
+		| ((.status.initContainerStatuses // []) + (.status.containerStatuses // []))[]
+		| select(.restartCount > 0)
+		| "\($p)/\(.name): \(.restartCount) restarts, last: \(.lastState.terminated // {} | "\(.reason // "") \(.message // "")")"' <<<"${pods}")
+	if [[ -n ${restarted} ]]; then
+		echo "Containers restarted on a read-only root filesystem:"
+		echo "${restarted}"
+		return 1
+	fi
+}
+
+# pods_snapshot prints every rs0 and cfg pod of the cluster with its UID and
+# the restart count of each container, so a pod replaced later in the test
+# shows up as a difference even though a new pod starts at zero restarts.
+# mongos is left out: a restore deletes the mongos StatefulSet by design and
+# the operator recreates it.
+pods_snapshot() {
+	local cluster_name="$1"
+
+	kubectl_bin get pods -l "app.kubernetes.io/instance=${cluster_name},app.kubernetes.io/component!=mongos" -o json \
+		| jq -r '.items[] | .metadata.name as $p | .metadata.uid as $u
+			| ((.status.initContainerStatuses // []) + (.status.containerStatuses // []))[]
+			| "\($p) \($u) \(.name) \(.restartCount)"' \
+		| sort
+}
+
+# force_logrotate runs the log rotation the logrotate container schedules,
+# with its config, so the postrotate mongosh call and the retention script run
+# on the read-only root filesystem instead of only at the next full hour. It
+# takes the nss_wrapper variables from the container's main process, as the
+# scheduled run inherits them; kubectl exec doesn't. The config has missingok
+# and notifempty, so logrotate exits 0 without rotating; the rotated file
+# proves it did rotate.
+force_logrotate() {
+	local pod="$1"
+	local log_file="$2"
+
+	kubectl_bin exec "${pod}" -c logrotate -- bash -c '
+		while IFS= read -r -d "" var; do
+			case "${var}" in LD_PRELOAD=* | NSS_WRAPPER_*) export "${var?}" ;; esac
+		done </proc/1/environ
+		logrotate -f -s /data/db/logs/logrotate.status /opt/percona/logcollector/logrotate/logrotate.conf'
+	if ! kubectl_bin exec "${pod}" -c logrotate -- test -s "/data/db/logs/${log_file}.1"; then
+		echo "logrotate did not rotate /data/db/logs/${log_file} in ${pod}"
+		return 1
+	fi
+}
+
 collect_diagnostics_on_failure() {
 	local status=$?
 	trap - EXIT
@@ -111,6 +224,82 @@ wait_for_cluster_ready "${cluster}"
 
 desc 'check if statefulset created with expected config'
 compare_kubectl "statefulset/${cluster}-rs0" $postfix
+trap - EXIT
+
+desc 'delete replset cluster to free resources for the sharded one'
+kubectl_bin delete psmdb "${cluster}"
+for i in 0 1 2; do
+	wait_for_delete "pod/${cluster}-rs0-${i}" 300
+done
+
+cluster='sec-context-ro'
+desc "create sharded cluster ${cluster} with every container on a read-only root filesystem"
+trap collect_diagnostics_on_failure EXIT
+cluster_conf="$test_dir/conf/${cluster}-sharded.yml"
+if [[ -z $OPENSHIFT ]]; then
+	# Run the cfg pods as a UID the images' /etc/passwd doesn't have, so
+	# logrotate needs nss_wrapper. OpenShift's restricted SCC rejects a fixed
+	# UID, and its random UID already covers this case.
+	tmp_conf_dir=$(mktemp -d)
+	yq eval '.spec.sharding.configsvrReplSet.podSecurityContext = {"runAsUser": 2002, "fsGroup": 1001}' \
+		"${cluster_conf}" >"${tmp_conf_dir}/${cluster}-sharded.yml"
+	cluster_conf="${tmp_conf_dir}/${cluster}-sharded.yml"
+fi
+apply_cluster "${cluster_conf}"
+wait_for_running "${cluster}-rs0" 3 false
+wait_for_running "${cluster}-cfg" 3 false
+wait_for_running "${cluster}-mongos" 2 false
+wait_for_cluster_ready "${cluster}"
+
+desc 'check that every container is read-only and none restarted'
+check_read_only_pods "${cluster}" 8
+pods_before=$(pods_snapshot "${cluster}")
+# an empty snapshot would make the comparison at the end pass on its own
+if [[ $(cut -d' ' -f1 <<<"${pods_before}" | sort -u | wc -l) -ne 6 ]]; then
+	echo "Snapshot does not cover the 6 rs0 and cfg pods:"
+	echo "${pods_before}"
+	exit 1
+fi
+
+desc 'rotate mongod and mongos logs on the read-only root filesystem'
+if [[ -z $OPENSHIFT ]]; then
+	check_uid_not_in_passwd "${cluster}-cfg-0"
+fi
+force_logrotate "${cluster}-rs0-0" mongod.full.log
+force_logrotate "${cluster}-cfg-0" mongod.full.log
+force_logrotate "${cluster}-mongos-0" mongos.full.log
+
+desc 'write data through mongos and read it back'
+run_mongos \
+	'db.createUser({user:"myApp",pwd:"myPass",roles:[{db:"myApp",role:"readWrite"}]})' \
+	"userAdmin:userAdmin123456@${cluster}-mongos.${namespace}"
+insert_data_mongos "100500" "myApp"
+compare_mongos_cmd "find" "myApp:myPass@${cluster}-mongos.${namespace}"
+
+desc 'take a logical backup with the read-only backup agent'
+backup_name='backup-ro'
+run_backup local-s3 "${backup_name}"
+wait_backup "${backup_name}"
+
+desc 'drop data and restore it from the backup'
+run_mongos \
+	'use myApp\n db.test.drop()' \
+	"myApp:myPass@${cluster}-mongos.${namespace}"
+compare_mongos_cmd "find" "myApp:myPass@${cluster}-mongos.${namespace}" "-empty"
+run_restore "${backup_name}"
+wait_restore "${backup_name}" "${cluster}"
+compare_mongos_cmd "find" "myApp:myPass@${cluster}-mongos.${namespace}"
+
+desc 'check that no mongod pod was replaced and no container restarted'
+pods_after=$(pods_snapshot "${cluster}")
+if [[ "${pods_before}" != "${pods_after}" ]]; then
+	echo "Pods or container restart counts changed during the test"
+	diff <(echo "${pods_before}") <(echo "${pods_after}") || :
+	exit 1
+fi
+# the mongos pods the restore recreated must be read-only and not restarted too
+wait_for_running "${cluster}-mongos" 2 false
+check_read_only_pods "${cluster}" 8
 trap - EXIT
 
 if [[ -n "$OPENSHIFT" ]]; then

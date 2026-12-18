@@ -99,6 +99,11 @@ func MongosTemplateSpec(cr *api.PerconaServerMongoDB, initImage string, log logr
 		initContainers[i].Resources = c.Resources
 	}
 
+	podVolumes := volumes(cr, configs, mountKeyFile)
+	if mongosTmpVolumeRequired(cr) {
+		podVolumes = config.AddTmpVolume(podVolumes)
+	}
+
 	containers, ok := cr.Spec.Sharding.Mongos.MultiAZ.WithSidecars(c)
 	if !ok {
 		log.Info("Wrong sidecar container name, it is skipped", "containerName", c.Name)
@@ -109,6 +114,7 @@ func MongosTemplateSpec(cr *api.PerconaServerMongoDB, initImage string, log logr
 		if err != nil {
 			return corev1.PodTemplateSpec{}, errors.Wrap(err, "prepare logcollector containers for mongos")
 		}
+		podVolumes = addLogCollectorTmpVolume(cr, logCollectorCs, podVolumes)
 		containers = append(containers, logCollectorCs...)
 	}
 
@@ -141,7 +147,7 @@ func MongosTemplateSpec(cr *api.PerconaServerMongoDB, initImage string, log logr
 			ImagePullSecrets:              cr.Spec.ImagePullSecrets,
 			Containers:                    containers,
 			InitContainers:                initContainers,
-			Volumes:                       volumes(cr, configs, mountKeyFile),
+			Volumes:                       podVolumes,
 			SchedulerName:                 cr.Spec.SchedulerName,
 			RuntimeClassName:              cr.Spec.Sharding.Mongos.MultiAZ.RuntimeClassName,
 		},
@@ -223,6 +229,13 @@ func mongosContainer(cr *api.PerconaServerMongoDB, useConfigFile bool, cfgInstan
 		})
 	}
 
+	// ps-entry.sh writes /tmp/tls.pem and the mongosh home to /tmp, so mongos
+	// needs a writable /tmp when the root filesystem is read-only. The matching
+	// emptyDir volume is added to the pod in MongosTemplateSpec.
+	if mongosTmpVolumeRequired(cr) {
+		volumes = append(volumes, config.TmpVolumeMount())
+	}
+
 	container := corev1.Container{
 		Name:            "mongos",
 		Image:           cr.Spec.Image,
@@ -280,6 +293,14 @@ func mongosContainer(cr *api.PerconaServerMongoDB, useConfigFile bool, cfgInstan
 	}
 
 	return container, nil
+}
+
+// mongosTmpVolumeRequired reports whether the mongos container runs with a
+// read-only root filesystem and so needs the writable /tmp emptyDir.
+func mongosTmpVolumeRequired(cr *api.PerconaServerMongoDB) bool {
+	return cr.CompareVersion("1.24.0") >= 0 &&
+		cr.Spec.Sharding.Mongos != nil &&
+		config.ReadOnlyRootFilesystem(cr.Spec.Sharding.Mongos.ContainerSecurityContext)
 }
 
 func mongosContainerArgs(cr *api.PerconaServerMongoDB, useConfigFile bool, cfgInstances []string) []string {
