@@ -1,0 +1,334 @@
+name: AI review
+
+# Adding the ai-review label to a pull request runs the review-pr skill
+# (.agents/skills/review-pr/SKILL.md) and posts its report as one pull request
+# review: the summary is the review body, and findings that point at one line
+# of the diff are its line comments. Adding the label again reviews the new
+# head and collapses the previous review.
+# Only pull requests from branches of this repository are reviewed: GitHub
+# gives pull requests from forks no OIDC token.
+#
+# Limits, as repository variables: AI_REVIEW_MAX_USD per run (default 15),
+# AI_REVIEW_MAX_LINES changed lines per pull request (default 3000) and
+# AI_REVIEW_MONTHLY_RUNS reviews per calendar month (default 40).
+# AI_REVIEW_SUBAGENT_MODEL and AI_REVIEW_SUBAGENT_EFFORT set the model and
+# effort of the reviewer subagents (default us.anthropic.claude-opus-5-5,
+# medium).
+#
+# Claude runs on Amazon Bedrock. The review job trades a GitHub OIDC token for
+# short-lived credentials of an IAM role that may only invoke Anthropic models
+# on Bedrock. The role trusts pull_request runs of this repository and is
+# managed in percona/percona-cd-platform
+# (terraform/iam-gha-psmdb-operator-ai-review.tf).
+on:
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.event.label.name == 'ai-review'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.limits.outputs.run }}
+      reason: ${{ steps.limits.outputs.reason }}
+    steps:
+      - name: Check the limits
+        id: limits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          ADDITIONS: ${{ github.event.pull_request.additions }}
+          DELETIONS: ${{ github.event.pull_request.deletions }}
+          MAX_LINES: ${{ vars.AI_REVIEW_MAX_LINES || '3000' }}
+          MONTHLY_RUNS: ${{ vars.AI_REVIEW_MONTHLY_RUNS || '40' }}
+        run: |
+          refuse() {
+            echo "run=false" >>"$GITHUB_OUTPUT"
+            echo "reason=$1" >>"$GITHUB_OUTPUT"
+            echo "::notice::$1"
+            exit 0
+          }
+          if [[ $HEAD_REPO != "$REPO" ]]; then
+            refuse "Pull requests from forks are not reviewed in CI. Run the review-pr skill locally."
+          fi
+          lines=$((ADDITIONS + DELETIONS))
+          if ((lines > MAX_LINES)); then
+            refuse "The pull request changes $lines lines, over the limit of $MAX_LINES. Run the review-pr skill locally."
+          fi
+          # Every review uploads one ai-review-report artifact, kept for 35 days.
+          since=$(date -u +%Y-%m-01T00:00:00Z)
+          used=$(gh api --paginate "repos/$REPO/actions/artifacts?name=ai-review-report&per_page=100" \
+            --jq ".artifacts[] | select(.created_at >= \"$since\") | .id" | wc -l)
+          if ((used >= MONTHLY_RUNS)); then
+            refuse "This month's limit of $MONTHLY_RUNS AI reviews is used up. Run the review-pr skill locally."
+          fi
+          echo "Changed lines: $lines of $MAX_LINES. Reviews this month: $used of $MONTHLY_RUNS."
+          echo "run=true" >>"$GITHUB_OUTPUT"
+
+  review:
+    needs: check
+    if: needs.check.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: ai-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # Read-only: the report is posted by the next job, so the session that
+    # reads the pull request cannot write to the repository.
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      # The review skills diff against main. The checkout has remote branches
+      # only, so main is created here, at the base of the pull request.
+      - name: Point main at the base branch
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: git branch -f main "origin/$BASE_REF"
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+
+      - name: Get AWS credentials
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: arn:aws:iam::119175775298:role/percona-ci-platform-gha-psmdb-operator-ai-review
+          aws-region: us-east-1
+
+      - name: Review
+        id: claude
+        uses: anthropics/claude-code-action@d305b0f28abc435c6c13fb5a49abec683fbfc74f # v1.0.296
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # The reviewers run as subagents at medium effort; Sonnet missed Majors
+          # on the large review-set cases R1 and R3, Opus at medium did not.
+          CLAUDE_CODE_SUBAGENT_MODEL: ${{ vars.AI_REVIEW_SUBAGENT_MODEL || 'us.anthropic.claude-opus-5-5' }}
+          CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1"
+          CLAUDE_CODE_SUBAGENT_EFFORT: ${{ vars.AI_REVIEW_SUBAGENT_EFFORT || 'medium' }}
+          # The action ends the run at the first result message, so a reviewer
+          # started in the background would never report back.
+          CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1"
+        with:
+          use_bedrock: "true"
+          github_token: ${{ github.token }}
+          prompt: |
+            Review pull request #${{ github.event.pull_request.number }} of ${{ github.repository }}, head commit ${{ github.event.pull_request.head.sha }}.
+            Follow `.agents/skills/review-pr/SKILL.md`, including its section "Without a user".
+            Write the review to `ai-review/review.md` in the repository root.
+            This checkout is at the head commit and `main` points at the base branch, so review it in place: no worktree, and run every command from the repository root without `cd` or `git -C`.
+            Run the reviewers in the foreground and finish only after `ai-review/review.md` is written.
+            Also write `ai-review/inline.json`, a JSON array with one object per finding that points at one line the pull request adds or keeps as context: {"path": "<file>", "line": <line number in the head commit>, "body": "<severity emoji, severity and title in bold, then what is wrong and the fix in a few lines>"}. When the fix replaces that one line, end the body with a ```suggestion block that holds the new line. Leave out findings that have no such line, and write [] when there are none.
+          claude_args: |
+            --model us.anthropic.claude-opus-5-5
+            --max-budget-usd ${{ vars.AI_REVIEW_MAX_USD || '15' }}
+            --allowedTools "Read,Glob,Grep,Agent,Write,Edit,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr checks:*),Bash(gh api:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git rev-parse:*),Bash(go build:*),Bash(go vet:*),Bash(go test:*),Bash(make test),Bash(make py-check),Bash(curl -s https://perconadev.atlassian.net/rest/api/3/issue/*),Bash(curl -s \"https://perconadev.atlassian.net/rest/api/3/issue/*)"
+
+      - name: Write the run summary
+        if: always()
+        env:
+          EXECUTION_FILE: ${{ steps.claude.outputs.execution_file }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mkdir -p ai-review
+          echo "$HEAD_SHA" >ai-review/head-sha
+          {
+            echo "## AI review"
+            echo
+            if [[ -s ai-review/review.md ]]; then
+              echo "| Critical | Major | Minor | Suggestion |"
+              echo "| -------- | ----- | ----- | ---------- |"
+              printf '| %s | %s | %s | %s |\n' \
+                "$(grep -c '<summary>🔴' ai-review/review.md)" \
+                "$(grep -c '<summary>🟠' ai-review/review.md)" \
+                "$(grep -c '<summary>🔵' ai-review/review.md)" \
+                "$(grep -c '<summary>⚪' ai-review/review.md)"
+            else
+              echo "No review was written."
+            fi
+            if [[ -f $EXECUTION_FILE ]]; then
+              jq -r '[.[] | select(.type == "result")] | last
+                | "",
+                  "Cost: $\(.total_cost_usd // "unknown"), wall time: \((.duration_ms // 0) / 60000 | floor) min, turns: \(.num_turns // "unknown"), denied tool calls: \(.permission_denials // [] | length)",
+                  "",
+                  "| Model | Input | Output | Cache read | Cache write |",
+                  "| ----- | ----- | ------ | ---------- | ----------- |",
+                  (.modelUsage // {} | to_entries[]
+                    | "| \(.key) | \(.value.inputTokens) | \(.value.outputTokens) | \(.value.cacheReadInputTokens) | \(.value.cacheCreationInputTokens) |")' \
+                "$EXECUTION_FILE"
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the review
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ai-review-report
+          path: ai-review/
+          retention-days: 35
+
+      - name: Fail when no review was written
+        run: |
+          if [[ ! -s ai-review/review.md ]]; then
+            echo "::error::Claude finished without writing ai-review/review.md"
+            exit 1
+          fi
+
+  post:
+    needs: [check, review]
+    if: >-
+      always() && needs.check.result == 'success'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      # Only the script that checks the line comments, at the commit the
+      # workflow itself comes from.
+      - name: Check out the line comment script
+        if: needs.review.result == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Download the review
+        if: needs.review.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ai-review-report
+          path: ai-review
+
+      # A finished review is posted as one pull request review: its body is
+      # the summary, and findings that point at one line of the diff are its
+      # line comments. The previous review is collapsed to a link and its
+      # line comments are hidden as outdated. A refused or failed run gets a
+      # status comment instead, edited in place.
+      - name: Post the review
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          REFUSED: ${{ needs.check.outputs.reason }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- ai-review -->';
+            const inlineMarker = '<!-- ai-review-inline -->';
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const pr = context.payload.pull_request;
+            const pull_number = pr.number;
+            const sha = pr.head.sha.slice(0, 9);
+            const when = new Date().toISOString().slice(0, 16).replace('T', ' ');
+            const statusComments = (await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: pull_number, per_page: 100,
+            })).filter(c => c.user.type === 'Bot' && c.body.startsWith(marker));
+
+            const finished = process.env.REVIEW_RESULT === 'success' && fs.existsSync('ai-review/review.md');
+            if (process.env.REFUSED || !finished) {
+              const text = process.env.REFUSED
+                ? `AI review skipped: ${process.env.REFUSED}`
+                : `AI review did not finish (${process.env.REVIEW_RESULT}). See the [run](${run}).`;
+              const body = `${marker}\n<sub>Commit \`${sha}\`, ${when} UTC, [run](${run}).</sub>\n\n${text}`;
+              if (statusComments.length > 0) {
+                await github.rest.issues.updateComment({ ...context.repo, comment_id: statusComments[0].id, body });
+              } else {
+                await github.rest.issues.createComment({ ...context.repo, issue_number: pull_number, body });
+              }
+              return;
+            }
+
+            const { commentableLines, selectComments, fitReviewBody } = require('./.github/scripts/ai-review-inline.cjs');
+            let raw = [];
+            try {
+              raw = JSON.parse(fs.readFileSync('ai-review/inline.json', 'utf8'));
+            } catch (e) {
+              core.warning(`No line comments: ai-review/inline.json is missing or not valid JSON (${e.message}).`);
+            }
+            let comments = [];
+            const { data: current } = await github.rest.pulls.get({ ...context.repo, pull_number });
+            if (current.head.sha === pr.head.sha) {
+              const files = await github.paginate(github.rest.pulls.listFiles, { ...context.repo, pull_number, per_page: 100 });
+              const selected = selectComments(raw, commentableLines(files));
+              comments = selected.comments.map(c => ({ ...c, body: `${c.body}\n\n${inlineMarker}` }));
+              core.info(`Line comments: ${comments.length} to post, ${selected.dropped} not on a diff line or over the limit.`);
+            } else {
+              core.notice('The pull request has new commits since the review, so the review has no line comments.');
+            }
+
+            const header = `${marker}\n<sub>Commit \`${sha}\`, ${when} UTC, [run](${run}). Adding the label again posts a new review and collapses this one.</sub>\n\n`;
+            const footer = '\n\nReact 👍 or 👎 to rate this review.';
+            const review = fs.readFileSync('ai-review/review.md', 'utf8');
+            const post = (body, lineComments) => github.rest.pulls.createReview({
+              ...context.repo, pull_number, commit_id: pr.head.sha, event: 'COMMENT', body, comments: lineComments,
+            });
+            let posted;
+            try {
+              posted = (await post(fitReviewBody(header, review, footer, run), comments)).data;
+            } catch (e) {
+              if (comments.length === 0) throw e;
+              core.warning(`The line comments were rejected, so the review is posted without them: ${e.message}`);
+              const note = '\n\n> The line comments could not be posted; the findings above list every one.';
+              posted = (await post(fitReviewBody(header, review + note, footer, run), [])).data;
+            }
+
+            // Collapse the previous reviews and hide their line comments.
+            const reviews = await github.paginate(github.rest.pulls.listReviews, { ...context.repo, pull_number, per_page: 100 });
+            for (const r of reviews.filter(r => r.user.type === 'Bot' && r.body?.startsWith(marker) && r.id !== posted.id)) {
+              if (r.body.includes('Superseded by')) continue;
+              const old = r.commit_id.slice(0, 9);
+              await github.rest.pulls.updateReview({
+                ...context.repo, pull_number, review_id: r.id,
+                body: `${marker}\nSuperseded by the [AI review of \`${sha}\`](${posted.html_url}). This one reviewed \`${old}\`.`,
+              });
+            }
+            const lineComments = await github.paginate(github.rest.pulls.listReviewComments, { ...context.repo, pull_number, per_page: 100 });
+            for (const c of lineComments.filter(c => c.user.type === 'Bot' && c.body.includes(inlineMarker) && c.pull_request_review_id !== posted.id)) {
+              try {
+                await github.graphql(
+                  'mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) { clientMutationId } }',
+                  { id: c.node_id },
+                );
+              } catch (e) {
+                core.warning(`Could not hide line comment ${c.html_url}: ${e.message}`);
+              }
+            }
+            // A status comment from an earlier refused or failed run is out of date now.
+            for (const c of statusComments) {
+              await github.rest.issues.deleteComment({ ...context.repo, comment_id: c.id });
+            }
+
+      - name: Remove the label
+        if: always()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            try {
+              await github.rest.issues.removeLabel({
+                ...context.repo,
+                issue_number: context.payload.pull_request.number,
+                name: 'ai-review',
+              });
+            } catch (e) {
+              if (e.status !== 404) throw e;
+            }
