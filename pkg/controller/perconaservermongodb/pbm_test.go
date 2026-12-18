@@ -1,9 +1,25 @@
 package perconaservermongodb
 
 import (
+	"context"
+	"fmt"
+	"maps"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/pkg/errors"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
 	"github.com/percona/percona-backup-mongodb/pbm/config"
 	"github.com/percona/percona-backup-mongodb/pbm/storage"
 	"github.com/percona/percona-backup-mongodb/pbm/storage/azure"
@@ -11,16 +27,11 @@ import (
 	"github.com/percona/percona-backup-mongodb/pbm/storage/gcs"
 	"github.com/percona/percona-backup-mongodb/pbm/storage/mio"
 	"github.com/percona/percona-backup-mongodb/pbm/storage/s3"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	corev1 "k8s.io/api/core/v1"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	"sigs.k8s.io/controller-runtime/pkg/client"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
@@ -874,4 +885,497 @@ func TestResyncPBMIfNeededStaleCR(t *testing.T) {
 	l := r.lockers.LoadOrCreate(stale.NamespacedName().String())
 	require.True(t, l.resyncMutex.TryLock(), "resync lock must be released after a failed patch")
 	l.resyncMutex.Unlock()
+}
+
+type resyncStubPBM struct {
+	backup.PBM
+	mainErr      error
+	profileErr   error
+	duringMain   func(context.Context)
+	profileCalls atomic.Int32
+}
+
+func (p *resyncStubPBM) ResyncMainStorageAndWait(ctx context.Context) error {
+	if p.duringMain != nil {
+		p.duringMain(ctx)
+	}
+	return p.mainErr
+}
+
+func (p *resyncStubPBM) ResyncProfileAndWait(context.Context, string) error {
+	p.profileCalls.Add(1)
+	return p.profileErr
+}
+
+func (p *resyncStubPBM) Close(context.Context) error { return nil }
+
+type countingReader struct {
+	client.Reader
+	gets atomic.Int32
+}
+
+func (c *countingReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	c.gets.Add(1)
+	return c.Reader.Get(ctx, key, obj, opts...)
+}
+
+func resyncTestCR(annotations map[string]string, storages int) *psmdbv1.PerconaServerMongoDB {
+	cr := &psmdbv1.PerconaServerMongoDB{Name: "cluster", Namespace: "ns"}
+	cr.Annotations = maps.Clone(annotations)
+	cr.Spec.Backup.Enabled = true
+	cr.Spec.Backup.Storages = map[string]psmdbv1.BackupStorageSpec{}
+	for i := range max(storages, 1) {
+		cr.Spec.Backup.Storages[fmt.Sprintf("s3-%d", i)] = psmdbv1.BackupStorageSpec{Type: psmdbv1.BackupStorageS3}
+	}
+	cr.Spec.Replsets = []*psmdbv1.ReplsetSpec{{Name: "rs0", Size: 3}}
+	return cr
+}
+
+func resyncOnce(t *testing.T, r *ReconcilePerconaServerMongoDB, key client.ObjectKey) (*psmdbv1.PerconaServerMongoDB, error) {
+	t.Helper()
+
+	current := &psmdbv1.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(t.Context(), key, current))
+	current.Status.State = psmdbv1.AppStateReady
+
+	err := r.resyncPBMIfNeeded(t.Context(), current)
+
+	l := r.lockers.LoadOrCreate(key.String())
+	require.Eventually(t, func() bool {
+		if !l.resyncMutex.TryLock() {
+			return false
+		}
+		l.resyncMutex.Unlock()
+		return true
+	}, 5*time.Second, 10*time.Millisecond, "resync goroutine did not finish")
+
+	return current, err
+}
+
+func TestResyncPBMIfNeeded(t *testing.T) {
+	t.Parallel()
+
+	inProgress := map[string]string{psmdbv1.AnnotationResyncInProgress: "true"}
+	needed := map[string]string{psmdbv1.AnnotationResyncPBM: "true"}
+
+	tests := map[string]struct {
+		annotations       map[string]string
+		storages          int
+		apiAnnotations    map[string]string
+		apiReaderFails    bool
+		mainErr           error
+		profileErr        error
+		pbmErr            error
+		userAnnotates     bool
+		wantErr           func(error) bool
+		wantPBMCalls      int32
+		wantProfileResync bool
+		wantAPIReads      int32
+		wantAnnotations   map[string]string
+	}{
+		"no resync requested": {},
+		"resync succeeds": {
+			annotations:  needed,
+			wantPBMCalls: 1,
+		},
+		"single storage does not resync profiles": {
+			annotations:  needed,
+			profileErr:   errors.New("profile resync must not run"),
+			wantPBMCalls: 1,
+		},
+		"resync of main storage and profiles succeeds": {
+			annotations:       needed,
+			storages:          2,
+			wantPBMCalls:      1,
+			wantProfileResync: true,
+		},
+		"CR changes while the resync runs": {
+			annotations:     needed,
+			userAnnotates:   true,
+			wantPBMCalls:    1,
+			wantAnnotations: map[string]string{"user": "x"},
+		},
+		"PBM is unreachable": {
+			annotations:     needed,
+			pbmErr:          backup.ErrNoReplsetAddrs,
+			wantPBMCalls:    1,
+			wantAnnotations: needed,
+		},
+		"main storage resync fails": {
+			annotations:     needed,
+			mainErr:         errors.New("resync is not started until deadline"),
+			wantPBMCalls:    1,
+			wantAnnotations: needed,
+		},
+		"profile resync fails": {
+			annotations:       needed,
+			storages:          2,
+			profileErr:        errors.New("resync is not finished until deadline"),
+			wantPBMCalls:      1,
+			wantProfileResync: true,
+			wantAnnotations:   needed,
+		},
+		"resync interrupted by an operator restart is restarted": {
+			annotations:  inProgress,
+			wantPBMCalls: 1,
+			wantAPIReads: 1,
+		},
+		"cache still shows a resync that already finished": {
+			annotations:     inProgress,
+			apiAnnotations:  map[string]string{},
+			wantAPIReads:    1,
+			wantAnnotations: inProgress,
+		},
+		"API server read fails": {
+			annotations:     inProgress,
+			apiReaderFails:  true,
+			wantErr:         k8serrors.IsNotFound,
+			wantAPIReads:    1,
+			wantAnnotations: inProgress,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+
+			cr := resyncTestCR(tt.annotations, tt.storages)
+			r := fakeReconciler(t, cr)
+
+			reader := &countingReader{Reader: r.client}
+			switch {
+			case tt.apiReaderFails:
+				reader.Reader = fakeReconciler(t).client
+			case tt.apiAnnotations != nil:
+				fresh := cr.DeepCopy()
+				fresh.Annotations = tt.apiAnnotations
+				reader.Reader = fakeReconciler(t, fresh).client
+			}
+			r.apiReader = reader
+
+			stub := &resyncStubPBM{mainErr: tt.mainErr, profileErr: tt.profileErr}
+			if tt.userAnnotates {
+				stub.duringMain = func(ctx context.Context) {
+					c := &psmdbv1.PerconaServerMongoDB{}
+					if !assert.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(cr), c)) {
+						return
+					}
+					c.Annotations["user"] = "x"
+					assert.NoError(t, r.client.Update(ctx, c))
+				}
+			}
+
+			var pbmCalls atomic.Int32
+			var pbmCR *psmdbv1.PerconaServerMongoDB
+			r.newPBM = func(_ context.Context, _ client.Client, c *psmdbv1.PerconaServerMongoDB) (backup.PBM, error) {
+				pbmCalls.Add(1)
+				pbmCR = c
+				if tt.pbmErr != nil {
+					return nil, tt.pbmErr
+				}
+				return stub, nil
+			}
+
+			current, err := resyncOnce(t, r, client.ObjectKeyFromObject(cr))
+			if tt.wantErr != nil {
+				require.Error(t, err)
+				assert.True(t, tt.wantErr(err), "unexpected error: %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, tt.wantPBMCalls, pbmCalls.Load())
+			assert.Equal(t, tt.wantAPIReads, reader.gets.Load())
+			assert.Equal(t, tt.wantProfileResync, stub.profileCalls.Load() > 0)
+			if tt.wantPBMCalls > 0 {
+				assert.NotSame(t, current, pbmCR, "the resync goroutine must not share the reconcile's CR")
+				assert.NotSame(t, current.Spec.Replsets[0], pbmCR.Spec.Replsets[0], "the resync goroutine must get a deep copy")
+			}
+
+			stored := &psmdbv1.PerconaServerMongoDB{}
+			require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(cr), stored))
+			if tt.wantAnnotations == nil {
+				assert.Empty(t, stored.Annotations)
+			} else {
+				assert.Equal(t, tt.wantAnnotations, stored.Annotations)
+			}
+		})
+	}
+}
+
+func TestResyncPBMIfNeededRunning(t *testing.T) {
+	t.Parallel()
+
+	cr := resyncTestCR(map[string]string{psmdbv1.AnnotationResyncInProgress: "true"}, 1)
+	r := fakeReconciler(t, cr)
+
+	var pbmCalls atomic.Int32
+	r.newPBM = func(context.Context, client.Client, *psmdbv1.PerconaServerMongoDB) (backup.PBM, error) {
+		pbmCalls.Add(1)
+		return &resyncStubPBM{}, nil
+	}
+
+	l := r.lockers.LoadOrCreate(cr.NamespacedName().String())
+	l.resyncMutex.Lock()
+	t.Cleanup(l.resyncMutex.Unlock)
+
+	current := cr.DeepCopy()
+	current.Status.State = psmdbv1.AppStateReady
+	require.NoError(t, r.resyncPBMIfNeeded(t.Context(), current))
+
+	assert.Never(t, func() bool { return pbmCalls.Load() > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"a resync must not start while this operator runs one")
+	assert.False(t, l.resyncMutex.TryLock(), "the running resync must keep its lock")
+}
+
+func TestResyncPBMIfNeededRetryDelay(t *testing.T) {
+	t.Parallel()
+
+	cr := resyncTestCR(map[string]string{psmdbv1.AnnotationResyncPBM: "true"}, 1)
+	r := fakeReconciler(t, cr)
+	recorder := events.NewFakeRecorder(10)
+	r.recorder = recorder
+
+	var pbmCalls atomic.Int32
+	r.newPBM = func(context.Context, client.Client, *psmdbv1.PerconaServerMongoDB) (backup.PBM, error) {
+		pbmCalls.Add(1)
+		return nil, backup.ErrNoReplsetAddrs
+	}
+	key := client.ObjectKeyFromObject(cr)
+
+	_, err := resyncOnce(t, r, key)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), pbmCalls.Load())
+	require.Len(t, recorder.Events, 1)
+	assert.Equal(t, "Warning PBMResyncFailed open PBM connection: no replset addresses", <-recorder.Events)
+
+	_, err = resyncOnce(t, r, key)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), pbmCalls.Load(), "a failed resync must not be retried before the delay")
+
+	l := r.lockers.LoadOrCreate(key.String())
+	l.resyncMutex.Lock()
+	*l.resyncFailedAt = time.Now().Add(-resyncRetryDelay)
+	l.resyncMutex.Unlock()
+
+	_, err = resyncOnce(t, r, key)
+	require.NoError(t, err)
+	assert.Equal(t, int32(2), pbmCalls.Load(), "a failed resync must be retried after the delay")
+}
+
+func TestResyncPBMFailureReporting(t *testing.T) {
+	t.Parallel()
+
+	needed := map[string]string{psmdbv1.AnnotationResyncPBM: "true"}
+
+	t.Run("a long error is capped in the event", func(t *testing.T) {
+		t.Parallel()
+
+		cr := resyncTestCR(needed, 1)
+		r := fakeReconciler(t, cr)
+		recorder := events.NewFakeRecorder(1)
+		r.recorder = recorder
+		r.newPBM = func(context.Context, client.Client, *psmdbv1.PerconaServerMongoDB) (backup.PBM, error) {
+			return nil, errors.New(strings.Repeat("x", 2*maxEventNoteLength))
+		}
+
+		_, err := resyncOnce(t, r, client.ObjectKeyFromObject(cr))
+		require.NoError(t, err)
+
+		require.Len(t, recorder.Events, 1)
+		note := strings.TrimPrefix(<-recorder.Events, "Warning PBMResyncFailed ")
+		assert.Len(t, note, maxEventNoteLength)
+		assert.True(t, strings.HasSuffix(note, "..."), "a capped note must show it was cut")
+	})
+
+	t.Run("an operator shutdown is not a failed resync", func(t *testing.T) {
+		t.Parallel()
+
+		cr := resyncTestCR(needed, 1)
+		r := fakeReconciler(t, cr)
+		recorder := events.NewFakeRecorder(1)
+		r.recorder = recorder
+
+		ctx, cancel := context.WithCancel(t.Context())
+		r.newPBM = func(ctx context.Context, _ client.Client, _ *psmdbv1.PerconaServerMongoDB) (backup.PBM, error) {
+			cancel()
+			return nil, ctx.Err()
+		}
+
+		current := &psmdbv1.PerconaServerMongoDB{}
+		require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), current))
+		current.Status.State = psmdbv1.AppStateReady
+		require.NoError(t, r.resyncPBMIfNeeded(ctx, current))
+
+		l := r.lockers.LoadOrCreate(cr.NamespacedName().String())
+		require.Eventually(t, func() bool {
+			if !l.resyncMutex.TryLock() {
+				return false
+			}
+			defer l.resyncMutex.Unlock()
+			assert.True(t, l.resyncFailedAt.IsZero(), "a shutdown must not delay the next resync")
+			return true
+		}, 5*time.Second, 10*time.Millisecond, "resync goroutine did not finish")
+
+		assert.Empty(t, recorder.Events)
+		stored := &psmdbv1.PerconaServerMongoDB{}
+		require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
+		assert.Equal(t, map[string]string{psmdbv1.AnnotationResyncInProgress: "true"}, stored.Annotations,
+			"the next operator process must find the resync in progress and restart it")
+	})
+}
+
+type laggingClient struct {
+	client.Client
+	lag      atomic.Bool
+	snapshot *psmdbv1.PerconaServerMongoDB
+}
+
+func (c *laggingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if cr, ok := obj.(*psmdbv1.PerconaServerMongoDB); ok && c.lag.Load() {
+		c.snapshot.DeepCopyInto(cr)
+		return nil
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestResyncPBMIfNeededCacheLag(t *testing.T) {
+	t.Parallel()
+
+	needed := map[string]string{psmdbv1.AnnotationResyncPBM: "true"}
+
+	tests := map[string]struct {
+		mainErr error
+		want    map[string]string
+	}{
+		"resync succeeds": {},
+		"resync fails": {
+			mainErr: errors.New("resync is not started until deadline"),
+			want:    needed,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr := resyncTestCR(needed, 1)
+			r := fakeReconciler(t, cr)
+			lagging := &laggingClient{Client: r.client, snapshot: cr.DeepCopy()}
+			r.client = lagging
+
+			stub := &resyncStubPBM{
+				mainErr:    tt.mainErr,
+				duringMain: func(context.Context) { lagging.lag.Store(true) },
+			}
+			r.newPBM = func(context.Context, client.Client, *psmdbv1.PerconaServerMongoDB) (backup.PBM, error) {
+				return stub, nil
+			}
+
+			_, err := resyncOnce(t, r, client.ObjectKeyFromObject(cr))
+			require.NoError(t, err)
+
+			lagging.lag.Store(false)
+			stored := &psmdbv1.PerconaServerMongoDB{}
+			require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
+			if tt.want == nil {
+				assert.Empty(t, stored.Annotations)
+			} else {
+				assert.Equal(t, tt.want, stored.Annotations)
+			}
+		})
+	}
+}
+
+func TestResyncPBMIfNeededWaitsForStatusWrite(t *testing.T) {
+	t.Parallel()
+
+	cr := resyncTestCR(map[string]string{psmdbv1.AnnotationResyncPBM: "true"}, 1)
+	r := fakeReconciler(t, cr)
+	key := client.ObjectKeyFromObject(cr)
+
+	called := make(chan struct{})
+	r.newPBM = func(context.Context, client.Client, *psmdbv1.PerconaServerMongoDB) (backup.PBM, error) {
+		close(called)
+		return nil, backup.ErrNoReplsetAddrs
+	}
+
+	l := r.lockers.LoadOrCreate(key.String())
+	l.statusMutex.Lock()
+
+	current := &psmdbv1.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(t.Context(), key, current))
+	current.Status.State = psmdbv1.AppStateReady
+	require.NoError(t, r.resyncPBMIfNeeded(t.Context(), current))
+
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		l.statusMutex.Unlock()
+		t.Fatal("resync did not start")
+	}
+
+	annotations := func() map[string]string {
+		stored := &psmdbv1.PerconaServerMongoDB{}
+		require.NoError(t, r.client.Get(t.Context(), key, stored))
+		return stored.Annotations
+	}
+	assert.Never(t, func() bool { return annotations()[psmdbv1.AnnotationResyncInProgress] == "" },
+		100*time.Millisecond, 10*time.Millisecond, "the resync must not patch the CR while the reconcile holds the status lock")
+
+	l.statusMutex.Unlock()
+	require.Eventually(t, func() bool {
+		if !l.resyncMutex.TryLock() {
+			return false
+		}
+		l.resyncMutex.Unlock()
+		return true
+	}, 5*time.Second, 10*time.Millisecond, "resync goroutine did not finish")
+	assert.Equal(t, map[string]string{psmdbv1.AnnotationResyncPBM: "true"}, annotations())
+}
+
+func TestResyncPBMIfNeededFailedPatch(t *testing.T) {
+	t.Parallel()
+
+	cr := resyncTestCR(map[string]string{psmdbv1.AnnotationResyncPBM: "true"}, 1)
+	r := fakeReconciler(t, cr)
+	key := client.ObjectKeyFromObject(cr)
+
+	var patches atomic.Int32
+	r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if patches.Add(1) == 2 {
+				return errors.New("etcdserver: request timed out")
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	var pbmCalls atomic.Int32
+	r.newPBM = func(context.Context, client.Client, *psmdbv1.PerconaServerMongoDB) (backup.PBM, error) {
+		if pbmCalls.Add(1) == 1 {
+			return nil, backup.ErrNoReplsetAddrs
+		}
+		return &resyncStubPBM{}, nil
+	}
+
+	_, err := resyncOnce(t, r, key)
+	require.NoError(t, err)
+
+	stored := &psmdbv1.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(t.Context(), key, stored))
+	assert.Equal(t, map[string]string{psmdbv1.AnnotationResyncInProgress: "true"}, stored.Annotations)
+
+	l := r.lockers.LoadOrCreate(key.String())
+	l.resyncMutex.Lock()
+	*l.resyncFailedAt = time.Now().Add(-resyncRetryDelay)
+	l.resyncMutex.Unlock()
+
+	_, err = resyncOnce(t, r, key)
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(2), pbmCalls.Load(), "the resync must restart after its result failed to persist")
+	require.NoError(t, r.client.Get(t.Context(), key, stored))
+	assert.Empty(t, stored.Annotations)
 }
