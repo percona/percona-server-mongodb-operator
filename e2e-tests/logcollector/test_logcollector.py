@@ -114,7 +114,9 @@ def _check_password_rotation(cluster: str, tls_enabled: bool) -> None:
     assert _capture_restart_state(cluster) == before, "Password rotation caused a restart"
 
 
-def _check_log_rotation(pod: str, tls_enabled: bool) -> str:
+def _check_log_rotation(
+    pod: str, tls_enabled: bool, rotation_config: str = LOGROTATE_CONFIG
+) -> str:
     """Force rotation and check the MongoDB log, captured output, and expired files."""
     logger.info(f"Forcing log rotation on {pod}")
     for filename in ("mongod.log", "mongod.full.log"):
@@ -144,7 +146,7 @@ def _check_log_rotation(pod: str, tls_enabled: bool) -> str:
         "-f",
         "-s",
         LOGROTATE_STATUS,
-        LOGROTATE_CONFIG,
+        rotation_config,
     )
 
     new_inode = _exec_logrotate(pod, "stat", "-c", "%i", f"{LOG_DIR}/mongod.log").strip()
@@ -160,6 +162,105 @@ def _check_log_rotation(pod: str, tls_enabled: bool) -> str:
     if tls_enabled:
         _check_pem_permissions(pod)
     return marker
+
+
+def _write_logrotate_file(pod: str, path: str, contents: str) -> None:
+    _exec_logrotate(pod, "sh", "-c", 'printf "%s" "$1" > "$2"', "sh", contents, path)
+
+
+def _write_retention_config(pod: str, path: str) -> None:
+    """Copy the shipped hook with a 1 KiB cap, three archives, and a one-day age limit."""
+    configuration = _exec_logrotate(pod, "cat", LOGROTATE_CONFIG)
+    for original, replacement in (
+        ("MAX_FILE_KIB=512000", "MAX_FILE_KIB=1"),
+        ("MAX_COUNT=7", "MAX_COUNT=3"),
+        ("DAYS=7", "DAYS=1"),
+    ):
+        assert original in configuration, f"Missing {original} in {LOGROTATE_CONFIG}"
+        configuration = configuration.replace(original, replacement)
+    _write_logrotate_file(pod, path, configuration)
+
+
+def _check_archive_retention(pod: str, tls_enabled: bool) -> None:
+    """Check age cleanup, count cleanup, size capping, and gzip through postrotate."""
+    token = str(time.time_ns())
+    rotation_config = f"/tmp/e2e-logrotate-retention-{token}.conf"
+    oldest_archive = f"{LOG_DIR}/mongod.log.1900-01-01T00-00-01.{token}"
+    existing_archive = f"{LOG_DIR}/mongod.log.9999-01-01T00-00-01.{token}"
+    oversized_archive = f"{LOG_DIR}/mongod.log.9999-01-01T00-00-02.{token}"
+    expired_archive = f"{LOG_DIR}/mongod.log.9999-01-01T00-00-03.{token}"
+    existing_gzip = f"{existing_archive}.gz"
+    capped_gzip = f"{oversized_archive}.gz"
+
+    padding_line = "padding log line\n"
+    newest_line = f"new-{token}\n"
+    oversized_contents = f"old-{token}\n" + padding_line * 200 + newest_line
+    existing_contents = f"already-compressed-{token}\n"
+    test_files = {
+        oldest_archive: f"count-cleanup-{token}\n",
+        existing_archive: existing_contents,
+        oversized_archive: oversized_contents,
+        expired_archive: f"age-cleanup-{token}\n",
+    }
+
+    try:
+        logger.info("Preparing archives and small retention limits on %s", pod)
+        _write_retention_config(pod, rotation_config)
+        for path, contents in test_files.items():
+            _write_logrotate_file(pod, path, contents)
+            assert _exec_logrotate(pod, "cat", path) == contents
+
+        size_before = int(_exec_logrotate(pod, "stat", "-c", "%s", oversized_archive))
+        assert size_before > 1024, "The sample must exceed the 1 KiB cap before rotation"
+        modification_time_before = _exec_logrotate(pod, "stat", "-c", "%Y", oversized_archive)
+        _exec_logrotate(pod, "gzip", existing_archive)
+        gzip_inode_before = _exec_logrotate(pod, "stat", "-c", "%i", existing_gzip)
+
+        # The age check must use modification time, even with a future filename.
+        # Three days expires under DAYS=1 but survives the old seven-day policy.
+        expired_time = time.strftime("%Y%m%d%H%M.%S", time.localtime(time.time() - 3 * 86400))
+        _exec_logrotate(pod, "touch", "-t", expired_time, expired_archive)
+
+        logger.info("Forcing rotation through the real postrotate hook on %s", pod)
+        _check_log_rotation(pod, tls_enabled=tls_enabled, rotation_config=rotation_config)
+
+        # Keep the final marker and as many whole padding lines as fit in 1 KiB.
+        padding_lines_that_fit = (1024 - len(newest_line.encode())) // len(padding_line.encode())
+        expected_tail = padding_line * padding_lines_that_fit + newest_line
+        actual_tail = _exec_logrotate(pod, "gzip", "-cd", capped_gzip)
+        assert actual_tail == expected_tail, (
+            f"Capped archive lost its newest complete lines on {pod}"
+        )
+        assert len(actual_tail.encode()) <= 1024, "Capped contents exceed the 1 KiB limit"
+        modification_time_after = _exec_logrotate(pod, "stat", "-c", "%Y", capped_gzip)
+        assert modification_time_after == modification_time_before, "Capping changed the log age"
+
+        # Already-compressed archives must keep their contents and inode.
+        assert _exec_logrotate(pod, "gzip", "-cd", existing_gzip) == existing_contents
+        gzip_inode_after = _exec_logrotate(pod, "stat", "-c", "%i", existing_gzip)
+        assert gzip_inode_after == gzip_inode_before, "An existing gzip archive was rewritten"
+
+        # Both age and count cleanup must remove files, not merely compress them.
+        removed_files = (
+            oldest_archive,
+            f"{oldest_archive}.gz",
+            expired_archive,
+            f"{expired_archive}.gz",
+            oversized_archive,
+        )
+        for removed in removed_files:
+            _exec_logrotate(pod, "test", "!", "-e", removed)
+
+        archives = _exec_logrotate(
+            pod, "find", LOG_DIR, "-maxdepth", "1", "-type", "f", "-name", "mongod.log.*"
+        ).splitlines()
+        assert len(archives) == 3, f"Expected three retained archives on {pod}, got {archives}"
+        assert all(path.endswith(".gz") for path in archives), archives
+    finally:
+        cleanup_paths = [rotation_config]
+        for path in test_files:
+            cleanup_paths.extend([path, f"{path}.gz"])
+        _exec_logrotate(pod, "rm", "-f", "--", *cleanup_paths)
 
 
 def _check_log_rotation_failure(pod: str, tls_enabled: bool) -> None:
@@ -245,6 +346,11 @@ class TestLogCollector:
             assert marker in older_logs, f"Rotation marker missing from compressed logs on {pod}"
 
     @pytest.mark.dependency(depends=["TestLogCollector::test_tls_rotation"])
+    def test_tls_archive_retention(self, config: LogCollectorConfig) -> None:
+        """Cap and compress archives through postrotate with TLS enabled."""
+        _check_archive_retention(f"{config.cluster}-rs0-0", tls_enabled=True)
+
+    @pytest.mark.dependency(depends=["TestLogCollector::test_tls_archive_retention"])
     def test_tls_rotation_failure(self, config: LogCollectorConfig) -> None:
         """Check authentication failure propagates when TLS is enabled"""
         _check_log_rotation_failure(f"{config.cluster}-rs0-0", tls_enabled=True)
@@ -287,6 +393,11 @@ class TestLogCollector:
             _check_log_rotation(f"{config.cluster}-rs0-{i}", tls_enabled=False)
 
     @pytest.mark.dependency(depends=["TestLogCollector::test_plaintext_rotation"])
+    def test_plaintext_archive_retention(self, config: LogCollectorConfig) -> None:
+        """Cap and compress archives through postrotate after disabling TLS."""
+        _check_archive_retention(f"{config.cluster}-rs0-0", tls_enabled=False)
+
+    @pytest.mark.dependency(depends=["TestLogCollector::test_plaintext_archive_retention"])
     def test_plaintext_rotation_failure(self, config: LogCollectorConfig) -> None:
         """Check authentication failure propagates after disabling TLS"""
         _check_log_rotation_failure(f"{config.cluster}-rs0-0", tls_enabled=False)

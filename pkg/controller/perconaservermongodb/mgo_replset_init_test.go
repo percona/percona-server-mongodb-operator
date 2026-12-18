@@ -21,8 +21,10 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
@@ -110,6 +112,7 @@ func TestHandleReplsetInitPassesConfigWithoutShell(t *testing.T) {
 type initMongoClientProvider struct {
 	clusterAdminErr  error
 	userAdminErr     error
+	mongosErr        error
 	cr               *api.PerconaServerMongoDB
 	pods             []client.Object
 	clusterAdminConf *mongo.DialConfig
@@ -139,6 +142,9 @@ func (p *initMongoClientProvider) Mongo(ctx context.Context, cr *api.PerconaServ
 }
 
 func (p *initMongoClientProvider) Mongos(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
+	if p.mongosErr != nil {
+		return nil, p.mongosErr
+	}
 	return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(atomic.Int32), Client: mongoFake.NewClient()}, nil
 }
 
@@ -687,4 +693,146 @@ func TestReconcileClusterShardMembersDuringPVCShrink(t *testing.T) {
 			assert.Equal(t, cr.Name+"-"+rs.Name+"-0", config.Members[0].Tags["podName"])
 		})
 	}
+}
+
+// Enabling servicePerPod adds per-pod mongos hostnames that the certificate mongos runs doesn't
+// cover until it restarts. Nothing may dial mongos in that window.
+func TestReconcileClusterWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	tests := map[string]struct {
+		perPodSAN bool
+		wantDial  bool
+	}{
+		"mongos certificate lacks its per-pod hostname":  {},
+		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{
+				mongosErr: errors.New("mongos dialed"),
+				rsClient:  mongoFake.NewClientWithConfig(mongo.RSConfig{Version: 1}),
+			}
+			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			rs.ClusterRole = api.ClusterRoleShardSvr
+			cr.Status.Replsets[rs.Name] = api.ReplsetStatus{
+				Initialized:  true,
+				Status:       api.AppStateReady,
+				AddedAsShard: new(true),
+			}
+			cr.Status.Mongos = &api.MongosStatus{Status: api.AppStateReady}
+			pod := setupMongosCert(t, r, cr, tt.perPodSAN)
+
+			_, _, err := r.reconcileCluster(t.Context(), cr, rs, []corev1.Pod{pod})
+			if tt.wantDial {
+				require.ErrorContains(t, err, "mongos dialed")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestDisableBalancerWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	tests := map[string]struct {
+		perPodSAN bool
+		wantDial  bool
+	}{
+		"mongos certificate lacks its per-pod hostname":  {},
+		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{mongosErr: errors.New("mongos dialed")}
+			r, cr, _ := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			setupMongosCert(t, r, cr, tt.perPodSAN)
+			cr.Spec.Sharding.Balancer.Enabled = new(false)
+			sts := psmdb.MongosStatefulset(cr)
+			sts.Spec.Replicas = new(int32(1))
+			require.NoError(t, r.client.Create(t.Context(), sts))
+
+			err := r.disableBalancerIfNeeded(t.Context(), cr)
+			if tt.wantDial {
+				require.ErrorContains(t, err, "mongos dialed")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestReconcileCustomUsersWaitsForMongosCert(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	tests := map[string]struct {
+		perPodSAN bool
+		wantDial  bool
+	}{
+		"mongos certificate lacks its per-pod hostname":  {},
+		"mongos certificate covers its per-pod hostname": {perPodSAN: true, wantDial: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			provider := &initMongoClientProvider{mongosErr: errors.New("mongos dialed")}
+			r, cr, _ := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			setupMongosCert(t, r, cr, tt.perPodSAN)
+			cr.Status.State = api.AppStateReady
+			cr.Spec.Users = []api.User{{Name: "user", DB: "admin"}}
+
+			err := r.reconcileCustomUsers(t.Context(), cr)
+			if tt.wantDial {
+				require.ErrorContains(t, err, "mongos dialed")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// setupMongosCert makes cr a requireTLS sharded cluster with one mongos pod behind a per-pod
+// service. The pod runs the current TLS secret, whose certificate covers the pod's per-pod
+// hostname only if perPodSAN is set.
+func setupMongosCert(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB, perPodSAN bool) corev1.Pod {
+	t.Helper()
+
+	cr.Spec.TLS.AllowInvalidCertificates = new(false)
+	cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
+	cr.Spec.Sharding.Enabled = true
+	cr.Spec.Sharding.Mongos = &api.MongosSpec{
+		Size:   1,
+		Expose: api.MongosExpose{ServicePerPod: true},
+	}
+
+	caCert, caKey, err := tls.IssueCA()
+	require.NoError(t, err)
+	podName := cr.Name + "-mongos-0"
+	sans := []string{"*." + cr.Name + "-mongos." + cr.Namespace + ".svc.cluster.local"}
+	if perPodSAN {
+		sans = append(sans, podName+"."+cr.Namespace+".svc.cluster.local")
+	}
+	tlsCert, _, err := tls.IssueWithCA(sans, caCert, caKey)
+	require.NoError(t, err)
+
+	sslSecret := &corev1.Secret{
+		Name:      api.SSLSecretName(cr),
+		Namespace: cr.Namespace,
+		Data:      map[string][]byte{"tls.crt": tlsCert},
+	}
+	pod := corev1.Pod{
+		Name:        podName,
+		Namespace:   cr.Namespace,
+		Labels:      naming.MongosLabels(cr),
+		Annotations: map[string]string{naming.AnnotationSSLHash: secretHash(sslSecret)},
+	}
+	svc := &corev1.Service{
+		Name:      podName,
+		Namespace: cr.Namespace,
+		Spec:      corev1.ServiceSpec{Ports: []corev1.ServicePort{{Name: "mongos", Port: 27017}}},
+	}
+	for _, obj := range []client.Object{sslSecret, pod.DeepCopy(), svc} {
+		require.NoError(t, r.client.Create(t.Context(), obj))
+	}
+	return pod
 }

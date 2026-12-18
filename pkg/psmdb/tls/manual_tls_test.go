@@ -182,6 +182,35 @@ func TestGetDNSNamesFromCert_InvalidInput(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestCertCoversHosts(t *testing.T) {
+	t.Parallel()
+
+	caCert, caKey, err := IssueCA()
+	require.NoError(t, err)
+	tlsCert, _, err := IssueWithCA([]string{"mongos.ns.svc.cluster.local", "*.mongos.ns.svc.cluster.local"}, caCert, caKey)
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		hosts []string
+		want  bool
+	}{
+		"exact name with port":       {hosts: []string{"mongos.ns.svc.cluster.local:27017"}, want: true},
+		"wildcard name without port": {hosts: []string{"mongos-0.mongos.ns.svc.cluster.local"}, want: true},
+		"per-pod service name":       {hosts: []string{"mongos.ns.svc.cluster.local:27017", "mongos-0.ns.svc.cluster.local:27017"}},
+		"no hosts":                   {want: true},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := CertCoversHosts(tlsCert, tt.hosts)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	_, err = CertCoversHosts([]byte("not-a-cert"), []string{"mongos"})
+	assert.Error(t, err)
+}
+
 func TestIssueBackwardCompat(t *testing.T) {
 	t.Parallel()
 

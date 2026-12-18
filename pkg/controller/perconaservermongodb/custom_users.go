@@ -45,6 +45,15 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCustomUsers(ctx context.Context
 
 	var mongoCli mongo.Client
 	if cr.Spec.Sharding.Enabled {
+		var certOK bool
+		certOK, err = r.mongosCertCoversHosts(ctx, cr)
+		if err != nil {
+			return errors.Wrap(err, "check mongos certificate")
+		}
+		if !certOK {
+			log.V(1).Info("Waiting for mongos to serve a certificate valid for its hostnames, skipping custom users")
+			return nil
+		}
 		mongoCli, err = r.mongosClientWithRole(ctx, cr, api.RoleUserAdmin)
 	} else {
 		mongoCli, err = r.mongoClientWithRole(ctx, cr, cr.Spec.Replsets[0], api.RoleUserAdmin)

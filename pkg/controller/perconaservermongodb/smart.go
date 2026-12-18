@@ -71,6 +71,12 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 		return nil
 	}
 
+	if k8s.IsStatefulSetStatusStale(sfs) {
+		log.Info("waiting for statefulset to be observed",
+			"generation", sfs.Generation, "observedGeneration", sfs.Status.ObservedGeneration)
+		return nil
+	}
+
 	if cr.CompareVersion("1.4.0") < 0 {
 		return nil
 	}
@@ -554,6 +560,12 @@ func (r *ReconcilePerconaServerMongoDB) smartMongosUpdate(ctx context.Context, c
 		if err := r.unsetUpdateMongosFirst(ctx, cr); err != nil {
 			return errors.Wrap(err, "unset update mongos first")
 		}
+		return nil
+	}
+
+	if k8s.IsStatefulSetStatusStale(sts) {
+		log.Info("waiting for statefulset to be observed", "name", sts.Name,
+			"generation", sts.Generation, "observedGeneration", sts.Status.ObservedGeneration)
 		return nil
 	}
 

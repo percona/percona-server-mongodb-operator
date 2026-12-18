@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
@@ -108,6 +109,11 @@ func newReconciler(ctx context.Context, mgr manager.Manager) (reconcile.Reconcil
 
 	mgr.GetLogger().Info("server version", "platform", sv.String(), "version", sv.Info)
 
+	dc, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
+	if err != nil {
+		return nil, errors.Wrap(err, "create discovery client")
+	}
+
 	initImage, err := getOperatorPodImage(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get operator pod image")
@@ -134,6 +140,7 @@ func newReconciler(ctx context.Context, mgr manager.Manager) (reconcile.Reconcil
 		initImage: initImage,
 
 		clientcmd: cli,
+		discovery: dc,
 	}, nil
 }
 
@@ -220,6 +227,8 @@ type ReconcilePerconaServerMongoDB struct {
 
 	crons                 CronRegistry
 	clientcmd             ClientCmd
+	discovery             discovery.DiscoveryInterfaceWithContext
+	podsResize            podsResizeCache
 	serverVersion         *version.ServerVersion
 	reconcileIn           time.Duration
 	mongoClientProvider   MongoClientProvider
@@ -352,7 +361,9 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 	}
 
 	if err := r.secretProviderHandler.Update(ctx, r.client, cr); err != nil {
-		if pkgSecret.IsCriticalErr(err) {
+		// Provider resources (service account, secrets) may already be gone
+		// in a terminating namespace; that must not block the finalizers.
+		if pkgSecret.IsCriticalErr(err) && cr.DeletionTimestamp == nil {
 			return reconcile.Result{}, errors.Wrap(err, "update secret providers")
 		}
 		log.Error(err, "failed update secret providers")
@@ -527,7 +538,7 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 		return reconcile.Result{}, errors.Wrap(err, "schedule telemetry job")
 	}
 
-	err = r.reconcilePBM(ctx, cr)
+	err = r.reconcilePBM(ctx, cr, clusterStatus)
 	if err != nil {
 		return reconcile.Result{}, errors.Wrap(err, "reconcile PBM")
 	}
@@ -1792,14 +1803,6 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 	annotation[naming.AnnotationSSLHash] = ""
 	annotation[naming.AnnotationSSLInternalHash] = ""
 
-	getHash := func(secret *corev1.Secret) string {
-		if secret == nil {
-			return ""
-		}
-		secretString := fmt.Sprintln(secret.Data)
-		return fmt.Sprintf("%x", md5.Sum([]byte(secretString)))
-	}
-
 	getSecret := func(name string) (*corev1.Secret, error) {
 		secretObj := corev1.Secret{}
 		err := r.client.Get(
@@ -1838,7 +1841,7 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 		}
 		return nil, errors.Wrapf(err, "get secret/%s", api.SSLSecretName(cr))
 	}
-	annotation[naming.AnnotationSSLHash] = getHash(sslSecret)
+	annotation[naming.AnnotationSSLHash] = secretHash(sslSecret)
 	if cr.CompareVersion("1.24.0") >= 0 && cr.TLSEnabled() && cr.Spec.Backup.Enabled {
 		name := tls.CertificatePBMClient(cr).SecretName()
 		secret, err := getSecret(name)
@@ -1858,7 +1861,7 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 		if err != nil {
 			return nil, errors.Wrapf(err, "get secret/%s", name)
 		}
-		annotation[naming.AnnotationPBMTLSHash] = getHash(secret)
+		annotation[naming.AnnotationPBMTLSHash] = secretHash(secret)
 	}
 
 	sslInternalSecret, err := getSecret(api.SSLInternalSecretName(cr))
@@ -1885,7 +1888,7 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 		}
 		return nil, errors.Wrapf(err, "get secret/%s", api.SSLInternalSecretName(cr))
 	}
-	annotation[naming.AnnotationSSLInternalHash] = getHash(sslInternalSecret)
+	annotation[naming.AnnotationSSLInternalHash] = secretHash(sslInternalSecret)
 
 	cr.Status.AddCondition(api.ClusterCondition{
 		Status: api.ConditionTrue,
@@ -1893,6 +1896,14 @@ func (r *ReconcilePerconaServerMongoDB) sslAnnotation(ctx context.Context, cr *a
 	})
 
 	return annotation, nil
+}
+
+func secretHash(secret *corev1.Secret) string {
+	if secret == nil {
+		return ""
+	}
+	secretString := fmt.Sprintln(secret.Data)
+	return fmt.Sprintf("%x", md5.Sum([]byte(secretString)))
 }
 
 func (r *ReconcilePerconaServerMongoDB) reconcilePDB(ctx context.Context, cr *api.PerconaServerMongoDB, spec *api.PodDisruptionBudgetSpec, labels map[string]string, namespace string, owner client.Object) error {

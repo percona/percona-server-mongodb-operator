@@ -17,7 +17,6 @@ Scenarios:
   3. fallback   - a change beyond the container's resources recreates the pod
 """
 
-import json
 import logging
 import time
 from collections.abc import Callable
@@ -36,6 +35,7 @@ from lib.vpa import (
     install_vpa_crd,
     pod_identity,
     pod_resources,
+    require_inplace_supported,
     set_vpa_recommendation,
     wait_for_new_apply,
     wait_for_pod_resources,
@@ -72,6 +72,7 @@ class InPlaceConfig:
 
 @pytest.fixture(scope="class", autouse=True)
 def config(create_infra: Callable[[str], str]) -> InPlaceConfig:
+    require_inplace_supported()
     return InPlaceConfig(namespace=create_infra("vpa-inplace"))
 
 
@@ -91,14 +92,6 @@ def _host(config: InPlaceConfig) -> str:
     return f"{POD}.{CLUSTER}-rs0.{config.namespace}.svc.cluster.local"
 
 
-def _require_inplace_supported() -> None:
-    """In-place resize needs Kubernetes 1.33+; skip rather than fail below that."""
-    version = kubectl_bin("version", "-o", "json")
-    minor = json.loads(version)["serverVersion"]["minor"]
-    if int("".join(c for c in minor if c.isdigit())) < 33:
-        pytest.skip(f"in-place resize needs Kubernetes 1.33+, server is 1.{minor}")
-
-
 class TestVPAInPlaceResize:
     """Resizing pods in place instead of recreating them."""
 
@@ -107,8 +100,6 @@ class TestVPAInPlaceResize:
         self, config: InPlaceConfig, psmdb_client: MongoManager
     ) -> None:
         """A larger recommendation reaches the pod and mongod without a restart."""
-        _require_inplace_supported()
-
         before_identity = pod_identity(POD)
         before_cache = wiredtiger_cache_bytes(psmdb_client.client, _host(config))
         logger.info(f"before: identity={before_identity} cache={before_cache}")

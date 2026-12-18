@@ -19,6 +19,8 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	pkgSecret "github.com/percona/percona-server-mongodb-operator/pkg/secret"
+	"github.com/percona/percona-server-mongodb-operator/pkg/secret/vault"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
@@ -150,6 +152,57 @@ func TestReconcileStopsAfterFinalizersRemoved(t *testing.T) {
 	stsList := &appsv1.StatefulSetList{}
 	require.NoError(t, r.client.List(t.Context(), stsList, client.InNamespace(ns)))
 	assert.Empty(t, stsList.Items)
+}
+
+func TestReconcileVaultCriticalError(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		saName   string
+		deleting bool
+	}{
+		"deleting, serviceAccountName not set":  {saName: "", deleting: true},
+		"deleting, service account not present": {saName: "vault-sync", deleting: true},
+		"live, service account not present":     {saName: "vault-sync", deleting: false},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			crName := "vault-cluster"
+			ns := crName + "-ns"
+
+			cr, err := readDefaultCR(crName, ns)
+			require.NoError(t, err)
+			cr.Finalizers = []string{naming.FinalizerDeletePVC}
+			if tt.deleting {
+				cr.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			}
+			cr.Spec.VaultSpec = &api.VaultSpec{
+				EndpointURL: "http://vault.invalid:8200",
+				SyncUsersSpec: api.SyncUsersSpec{
+					Role:               "operator",
+					ServiceAccountName: tt.saName,
+				},
+			}
+
+			r := buildFakeClient(cr)
+			r.serverVersion = &version.ServerVersion{Platform: version.PlatformKubernetes}
+			r.crons = NewCronRegistry()
+			r.secretProviderHandler = pkgSecret.NewProviderHandler(new(vault.Provider))
+
+			_, err = r.Reconcile(t.Context(), reconcile.Request{Name: crName, Namespace: ns})
+
+			if !tt.deleting {
+				assert.True(t, pkgSecret.IsCriticalErr(err), "expected critical vault error, got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			err = r.client.Get(t.Context(), types.NamespacedName{Name: crName, Namespace: ns}, &api.PerconaServerMongoDB{})
+			assert.True(t, k8serrors.IsNotFound(err), "expected cr to be deleted, got %v", err)
+		})
+	}
 }
 
 func TestDeleteSecretsIgnoresNotFoundOnDelete(t *testing.T) {
