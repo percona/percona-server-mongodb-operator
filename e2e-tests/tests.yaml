@@ -87,7 +87,7 @@ mongoVersionSkips:
 #                      It runs alone.
 #   locks: [name]      the test changes a cluster-wide resource that other tests with the same
 #                      lock also change (vault, cluster-rbac, nodes, storageclass,
-#                      priorityclass).
+#                      priorityclass, longhorn-backup-target).
 #                      Tests with the same lock run one at a time per cluster, next to the rest.
 # `uv run e2e-tests/select_tests.py check-placement` finds tests that need a tag and prints it.
 tests:
@@ -360,12 +360,25 @@ tests:
     suites: [pr, release, backups]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup, sharding]
+    locks: [longhorn-backup-target]
+
+  demand-backup-snapshot-cross-cluster:
+    suites: [pr, release, backups]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [backup, sharding]
+    locks: [longhorn-backup-target]
+
+  demand-backup-snapshot-encrypted:
+    suites: [pr, release, backups]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [backup, sharding]
+    locks: [longhorn-backup-target]
 
   demand-backup-snapshot-vault:
     suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup, security]
-    locks: [vault]
+    locks: [vault, longhorn-backup-target]
 
   disabled-auth:
     suites: [pr, release]
@@ -398,6 +411,11 @@ tests:
     groups: [core]
 
   journal-pvc:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [storage]
+
+  journal-pvc-backup:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [storage]
@@ -481,7 +499,18 @@ tests:
     operatorModes: [cluster-wide, namespaced]
     groups: [pitr]
 
+  pitr-backup-source:
+    suites: [pr, release, minikube, distro]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [pitr]
+
   pitr-physical:
+    suites: [pr, release, backups, distro]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [pitr]
+    ownCluster: true
+
+  pitr-physical-latest:
     suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [pitr]
@@ -671,7 +700,13 @@ tests:
     operatorModes: [cluster-wide, namespaced]
     groups: [upgrade]
 
-  upgrade-consistency-sharded-tls:
+  upgrade-consistency-sharded:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [upgrade, sharding]
+    ownCluster: true
+
+  upgrade-minor-sharded-tls:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [upgrade, sharding, tls]

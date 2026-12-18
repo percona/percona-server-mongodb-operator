@@ -427,6 +427,62 @@ def wait_certificate(cert_name: str, timeout: int = 600) -> None:
     )
 
 
+def sts_generation(sts: str) -> int:
+    """Return the metadata.generation of a StatefulSet."""
+    return int(kubectl_bin("get", "statefulset", sts, "-o", "jsonpath={.metadata.generation}"))
+
+
+@step("Wait for statefulset {sts} to roll out")
+def wait_for_sts_rollout(sts: str, min_generation: int = 0, timeout: int = 600) -> None:
+    """Wait until every pod of the StatefulSet runs its template, at min_generation or later.
+
+    Works with the OnDelete update strategy, where `kubectl rollout status` does not.
+    """
+    deadline = time.monotonic() + timeout
+    status: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        data = json.loads(kubectl_bin("get", "statefulset", sts, "-o", "json"))
+        status = data.get("status", {})
+        replicas = data["spec"]["replicas"]
+        generation = data["metadata"]["generation"]
+        if (
+            generation >= min_generation
+            and status.get("observedGeneration") == generation
+            and status.get("updatedReplicas") == replicas
+            and status.get("readyReplicas") == replicas
+        ):
+            return
+        time.sleep(5)
+    raise TimeoutError(
+        f"statefulset/{sts} did not roll out to generation {min_generation} in {timeout}s, "
+        f"status: {status}"
+    )
+
+
+@step("Wait for cluster {cluster_name} to apply its last change")
+def wait_cluster_observed(cluster_name: str, timeout: int = 600) -> None:
+    """Wait until the operator has reconciled the current PSMDB spec and the cluster is ready."""
+    deadline = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < deadline:
+        last = kubectl_bin(
+            "get",
+            "psmdb",
+            cluster_name,
+            "-o",
+            "jsonpath={.metadata.generation} {.status.observedGeneration} {.status.state}",
+        ).strip()
+        generation, _, rest = last.partition(" ")
+        observed, _, state = rest.partition(" ")
+        if generation == observed and state == "ready":
+            return
+        time.sleep(5)
+    raise TimeoutError(
+        f"psmdb/{cluster_name} did not reconcile its spec in {timeout}s "
+        f"(generation, observedGeneration, state): {last}"
+    )
+
+
 @step("Wait for cluster {cluster_name} to be {target_state}")
 def wait_for_cluster_state(cluster_name: str, target_state: str, timeout: int = 1500) -> None:
     """Wait for psmdb cluster to reach a specific state (e.g. 'ready', 'paused')."""

@@ -5,14 +5,12 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 
 import pytest
-import yaml
+from lib.cert_manager import deploy_cmctl, renew_certificate
 from lib.config import apply_cluster, compare_kubectl
 from lib.kubectl import (
     kubectl_bin,
-    wait_certificate,
     wait_for_cluster_state,
     wait_for_running,
 )
@@ -41,51 +39,6 @@ def _check_tls_secret(secret_name: str) -> None:
     data = json.loads(kubectl_bin("get", f"secrets/{secret_name}", "-o", "json"))
     for key in ("ca.crt", "tls.crt", "tls.key"):
         assert data.get("data", {}).get(key), f"Secret {secret_name} missing data key {key}"
-
-
-def _deploy_cmctl(src_dir: str, conf_dir: str) -> None:
-    """Deploy cmctl pod with RBAC that includes certificates/status access."""
-    rbac_path = Path(src_dir) / "deploy" / "rbac.yaml"
-    raw = rbac_path.read_text().replace("percona-server-mongodb-operator", "cmctl")
-
-    docs = list(yaml.safe_load_all(raw))
-    for doc in docs:
-        if not doc:
-            continue
-        for rule in doc.get("rules", []):
-            if "cert-manager.io" in rule.get("apiGroups", []):
-                resources = rule.get("resources", [])
-                if "certificates/status" not in resources:
-                    resources.append("certificates/status")
-
-    combined = "\n---\n".join(yaml.dump(d) for d in docs if d)
-    kubectl_bin("apply", "-f", "-", input_data=combined)
-    kubectl_bin("apply", "-f", f"{conf_dir}/cmctl.yml")
-
-
-def _renew_certificate(cert_name: str) -> None:
-    """Renew a cert-manager certificate using cmctl."""
-    wait_certificate(cert_name)
-    logger.info(f"Renewing certificate {cert_name}")
-
-    pod_name = kubectl_bin(
-        "get", "pods", "--selector=name=cmctl", "-o", "jsonpath={.items[].metadata.name}"
-    ).strip()
-
-    revision = kubectl_bin(
-        "get", "certificate", cert_name, "-o", "jsonpath={.status.revision}"
-    ).strip()
-
-    kubectl_bin("exec", pod_name, "--", "/tmp/cmctl", "renew", cert_name)
-
-    expected_revision = str(int(revision) + 1)
-    for _ in range(10):
-        new_revision = kubectl_bin(
-            "get", "certificate", cert_name, "-o", "jsonpath={.status.revision}"
-        ).strip()
-        if new_revision == expected_revision:
-            return
-        time.sleep(1)
 
 
 def _pause_cluster(cluster_name: str) -> None:
@@ -151,7 +104,7 @@ class TestOperatorManagedCertManager:
         deploy_cert_manager()
         kubectl_bin("apply", "-f", f"{test_paths['conf_dir']}/secrets.yml")
         kubectl_bin("apply", "-f", f"{test_paths['conf_dir']}/client_with_tls.yml")
-        _deploy_cmctl(test_paths["src_dir"], test_paths["conf_dir"])
+        deploy_cmctl(test_paths["src_dir"], test_paths["conf_dir"])
 
     @pytest.mark.dependency()
     def test_operator_creates_certificates(
@@ -184,11 +137,11 @@ class TestOperatorManagedCertManager:
         test_dir = test_paths["test_dir"]
         ns = config.namespace
 
-        _renew_certificate(f"{cluster}-ssl")
+        renew_certificate(f"{cluster}-ssl")
         time.sleep(10)
         _wait_all_started(cluster)
 
-        _renew_certificate(f"{cluster}-ssl-internal")
+        renew_certificate(f"{cluster}-ssl-internal")
         time.sleep(10)
         _wait_all_started(cluster)
 
