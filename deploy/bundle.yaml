@@ -6963,6 +6963,26 @@ spec:
                       - enabled
                       - size
                       type: object
+                    autoConfig:
+                      properties:
+                        connections:
+                          maximum: 1000000
+                          minimum: 1
+                          type: integer
+                        enabled:
+                          type: boolean
+                        loadType:
+                          enum:
+                          - mostlyReads
+                          - someWrites
+                          - equalReadsWrites
+                          - heavyWrites
+                          type: string
+                        maxMongos:
+                          format: int32
+                          minimum: 1
+                          type: integer
+                      type: object
                     clusterRole:
                       type: string
                     configuration:
@@ -20896,6 +20916,26 @@ spec:
                         - enabled
                         - size
                         type: object
+                      autoConfig:
+                        properties:
+                          connections:
+                            maximum: 1000000
+                            minimum: 1
+                            type: integer
+                          enabled:
+                            type: boolean
+                          loadType:
+                            enum:
+                            - mostlyReads
+                            - someWrites
+                            - equalReadsWrites
+                            - heavyWrites
+                            type: string
+                          maxMongos:
+                            format: int32
+                            minimum: 1
+                            type: integer
+                        type: object
                       clusterRole:
                         type: string
                       configuration:
@@ -31391,6 +31431,29 @@ spec:
                         additionalProperties:
                           type: string
                         type: object
+                      autoConfig:
+                        properties:
+                          connections:
+                            maximum: 1000000
+                            minimum: 1
+                            type: integer
+                          enabled:
+                            type: boolean
+                          loadType:
+                            enum:
+                            - mostlyReads
+                            - someWrites
+                            - equalReadsWrites
+                            - heavyWrites
+                            type: string
+                          maxMongos:
+                            format: int32
+                            minimum: 1
+                            type: integer
+                        type: object
+                        x-kubernetes-validations:
+                        - message: autoConfig.connections is required for mongos
+                          rule: '!has(self.enabled) || !self.enabled || has(self.connections)'
                       configuration:
                         type: string
                       containerSecurityContext:
