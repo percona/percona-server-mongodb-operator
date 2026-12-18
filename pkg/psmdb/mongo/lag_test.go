@@ -150,6 +150,22 @@ func TestElectableOptimes(t *testing.T) {
 	}, mongo.ElectableOptimes(cfg, status))
 }
 
+func TestElectableHosts(t *testing.T) {
+	t.Parallel()
+
+	cfg := mongo.RSConfig{Members: mongo.ConfigMembers{
+		{Host: "rs0-0", Priority: 1, Votes: 1},
+		{Host: "rs0-1", Priority: 1, Votes: 1},
+		{Host: "rs0-2", Priority: 1, Votes: 1},
+		{Host: "hidden-0", Hidden: true, Votes: 1},
+		{Host: "nv-0", Priority: 0, Votes: 0},
+		{Host: "arbiter-0", ArbiterOnly: true, Votes: 1},
+	}}
+
+	assert.Equal(t, []string{"rs0-0", "rs0-2"}, mongo.ElectableHosts(cfg, "rs0-1"))
+	assert.Empty(t, mongo.ElectableHosts(mongo.RSConfig{Members: cfg.Members[:1]}, "rs0-0"))
+}
+
 func TestSecondaryProgressed(t *testing.T) {
 	t.Parallel()
 

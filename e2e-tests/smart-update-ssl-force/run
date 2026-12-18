@@ -2,6 +2,7 @@
 
 # After an SSL change smart update forces the step down only when
 # secondaries stop applying oplog, as a cert change may break replication.
+# It waits while no electable member is SECONDARY, so the replset is never left without a primary.
 
 set -o errexit
 
@@ -17,28 +18,24 @@ client_pod() {
 	kubectl_bin get pods --selector=name=psmdb-client -o 'jsonpath={.items[].metadata.name}'
 }
 
-run_on_pod() {
+admin_command() {
 	local pod=$1
 	local command=$2
 
-	kubectl_bin exec $(client_pod) -- \
-		mongo "mongodb://clusterAdmin:clusterAdmin123456@${pod}.${rs}.${namespace}.svc.cluster.local/admin?ssl=false" \
-		--quiet --eval "${command}"
-}
-
-set_failpoint() {
-	local pod=$1
-	local mode=$2
-
-	# pod DNS record may appear a bit later than readiness
+	# run inside the pod: unready members have no DNS record
 	for i in {1..30}; do
-		if run_on_pod "${pod}" "printjson(db.adminCommand({configureFailPoint: \"rsSyncApplyStop\", mode: \"${mode}\"}))"; then
+		if kubectl_bin exec "${pod}" -c mongod -- sh -c \
+			"\$(command -v mongosh || command -v mongo) --quiet --host localhost --authenticationDatabase admin --username clusterAdmin --password clusterAdmin123456 --eval 'printjson(db.adminCommand(${command}))'"; then
 			return
 		fi
 		sleep 2
 	done
-	echo "ERROR: can't set failpoint on ${pod}"
+	echo "ERROR: can't run ${command} on ${pod}"
 	exit 1
+}
+
+set_failpoint() {
+	admin_command "$1" "{configureFailPoint: \"rsSyncApplyStop\", mode: \"$2\"}"
 }
 
 pod_uid() {
@@ -106,6 +103,26 @@ if [[ $(pod_uid "${initial_primary}") != "${initial_primary_uid}" ]]; then
 	echo "ERROR: ${initial_primary} was restarted before replication stall was detected"
 	exit 1
 fi
+
+desc 'forced step down must wait while no electable member is SECONDARY'
+secondaries=$(kubectl_bin get pods -l app.kubernetes.io/instance=${cluster} -o name | sed 's/pod\///g' | grep -v "^${initial_primary}$")
+for pod in ${secondaries}; do
+	admin_command "${pod}" '{replSetMaintenance: true}'
+done
+wait_operator_log 'check electable secondary before forced step down'
+if [[ $(pod_uid "${initial_primary}") != "${initial_primary_uid}" ]]; then
+	echo "ERROR: ${initial_primary} was restarted while no electable member was SECONDARY"
+	exit 1
+fi
+if ! kubectl_bin get events --field-selector reason=SecondaryNotCaughtUp -o jsonpath='{.items[*].message}' | grep -q 'no electable member is a working secondary'; then
+	echo "ERROR: no SecondaryNotCaughtUp event for the postponed forced step down"
+	exit 1
+fi
+
+desc 'release secondaries from maintenance'
+for pod in ${secondaries}; do
+	admin_command "${pod}" '{replSetMaintenance: false}'
+done
 
 desc 'primary must be stepped down with force once replication is stalled'
 wait_operator_log 'replication stalled after SSL change, doing forced step down'

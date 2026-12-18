@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pkg/errors"
@@ -300,6 +301,12 @@ func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(ctx context.Context, cr 
 		err := client.WaitSecondaryCatchUp(ctx, maxStepDownLag, replicationStallTimeout, secondaryCatchUpTimeout)
 		// a cert change may break replication until the primary is restarted too
 		if sslChanged && errors.Is(err, mongo.ErrReplicationStalled) {
+			// a member may be broken, don't kill the primary if nobody can replace it
+			if err := r.checkElectableSecondary(ctx, cr, client); err != nil {
+				r.recorder.Eventf(cr, &primaryPod, corev1.EventTypeWarning, "SecondaryNotCaughtUp", "StepDown",
+					"Replset %s: forced step down postponed, primary %s is not stepped down: %v", replset.Name, primaryPod.Name, err)
+				return errors.Wrap(err, "check electable secondary before forced step down")
+			}
 			log.Info("replication stalled after SSL change, doing forced step down", "reason", err.Error())
 			r.recorder.Eventf(cr, &primaryPod, corev1.EventTypeWarning, "ForcedStepDown", "StepDown",
 				"Replset %s: replication stalled after SSL change, forcing step down of %s: %v", replset.Name, primaryPod.Name, err)
@@ -317,6 +324,77 @@ func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(ctx context.Context, cr 
 	}
 
 	return nil
+}
+
+// checkElectableSecondary returns an error unless some electable member other than the primary
+// sees itself as SECONDARY, so a forced step down can't leave the replset without a primary.
+func (r *ReconcilePerconaServerMongoDB) checkElectableSecondary(ctx context.Context, cr *api.PerconaServerMongoDB, client mongo.Client) error {
+	log := logf.FromContext(ctx)
+
+	cfg, err := client.ReadConfig(ctx)
+	if err != nil {
+		return errors.Wrap(err, "read replset config")
+	}
+	status, err := client.RSStatus(ctx)
+	if err != nil {
+		return errors.Wrap(err, "get replset status")
+	}
+	primary := status.Primary()
+	if primary == nil {
+		return errors.New("primary not found in replset status")
+	}
+
+	hosts := mongo.ElectableHosts(cfg, primary.Name)
+	if len(hosts) == 0 {
+		return errors.New("no electable member besides the primary")
+	}
+
+	reasons := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		state, err := r.memberSelfState(ctx, cr, host)
+		if err != nil {
+			// driver errors are too long for an event, unready pods also have no DNS record
+			log.Info("can't get member state", "host", host, "error", err.Error())
+			reasons = append(reasons, host+": state unknown")
+			continue
+		}
+		if state == mongo.MemberStateSecondary {
+			return nil
+		}
+		reasons = append(reasons, fmt.Sprintf("%s: %s", host, mongo.MemberStateStrings[state]))
+	}
+
+	return errors.Errorf("no electable member is a working secondary: %s", strings.Join(reasons, "; "))
+}
+
+// memberSelfState connects to the member directly and returns the state it reports for itself.
+func (r *ReconcilePerconaServerMongoDB) memberSelfState(ctx context.Context, cr *api.PerconaServerMongoDB, host string) (mongo.MemberState, error) {
+	log := logf.FromContext(ctx)
+
+	client, err := r.getMongoClientProvider().Standalone(ctx, cr, api.RoleClusterAdmin, host, cr.TLSEnabled(), mongo.WithoutRetry())
+	if err != nil {
+		return 0, errors.Wrap(err, "connect")
+	}
+	defer func() {
+		if err := client.Disconnect(ctx); err != nil {
+			log.Error(err, "failed to close connection")
+		}
+	}()
+
+	status, err := client.RSStatus(ctx)
+	if errors.Is(err, mongo.ErrInvalidReplsetConfig) {
+		return mongo.MemberStateRemoved, nil
+	}
+	if err != nil {
+		return 0, errors.Wrap(err, "get replset status")
+	}
+
+	self := status.GetSelf()
+	if self == nil {
+		return 0, errors.New("member is not in its own replset status")
+	}
+
+	return self.State, nil
 }
 
 func isSSLChanged(sfs *appsv1.StatefulSet, pod *corev1.Pod) bool {

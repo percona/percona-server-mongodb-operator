@@ -852,6 +852,17 @@ func isElectable(m ConfigMember) bool {
 	return !m.ArbiterOnly && !m.Hidden && m.Priority > 0 && m.Votes > 0
 }
 
+// ElectableHosts returns the hosts of electable members except the given one.
+func ElectableHosts(cfg RSConfig, except string) []string {
+	var hosts []string
+	for _, m := range cfg.Members {
+		if isElectable(m) && m.Host != except {
+			hosts = append(hosts, m.Host)
+		}
+	}
+	return hosts
+}
+
 // electableOptimes returns the last applied optime of electable members other than the primary, whatever their health.
 func electableOptimes(cfg RSConfig, status Status) map[string]time.Time {
 	electable := make(map[string]bool, len(cfg.Members))
