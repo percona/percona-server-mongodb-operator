@@ -949,6 +949,7 @@ func TestDeleteStatefulSetsForSnapshotRestore(t *testing.T) {
 		Name:      "my-cluster",
 		Namespace: ns,
 		Spec: psmdbv1.PerconaServerMongoDBSpec{
+			CRVersion: "1.24.0",
 			Replsets: []*psmdbv1.ReplsetSpec{
 				{
 					Name: "rs0",

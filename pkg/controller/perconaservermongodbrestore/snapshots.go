@@ -879,6 +879,10 @@ func (r *ReconcilePerconaServerMongoDBRestore) deleteStatefulSetsForSnapshotRest
 	cluster *psmdbv1.PerconaServerMongoDB,
 ) error {
 
+	if err := r.annotateRestoreBootstrap(ctx, cluster); err != nil {
+		return err
+	}
+
 	replsets := cluster.GetAllReplsets()
 
 	// Collect all statefulsets that need to be deleted.
@@ -922,24 +926,8 @@ func (r *ReconcilePerconaServerMongoDBRestore) ensureResyncPBMStorage(
 	ctx context.Context,
 	cluster *psmdbv1.PerconaServerMongoDB,
 ) error {
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		c := &psmdbv1.PerconaServerMongoDB{}
-		err := r.client.Get(ctx, client.ObjectKeyFromObject(cluster), c)
-		if err != nil {
-			return err
-		}
-
-		orig := c.DeepCopy()
-
-		if c.Annotations == nil {
-			c.Annotations = make(map[string]string)
-		}
-		c.Annotations[psmdbv1.AnnotationResyncPBM] = "true"
-
-		return r.client.Patch(ctx, c, client.MergeFrom(orig))
-	})
-	if err != nil {
-		return fmt.Errorf("failed to resync PBM storage: %w", err)
+	if _, err := r.annotateCluster(ctx, cluster, psmdbv1.AnnotationResyncPBM, "true"); err != nil {
+		return errors.Wrapf(err, "annotate psmdb/%s for PBM resync", cluster.Name)
 	}
 	return nil
 }

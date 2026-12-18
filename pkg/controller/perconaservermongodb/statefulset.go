@@ -113,6 +113,19 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(ctx context.Context
 
 	delete(sfs.Annotations, api.AnnotationPVCResizeInProgress)
 
+	var existing *appsv1.StatefulSet
+	if err == nil {
+		existing = currentSts
+	}
+	replicas, ok, err := r.restoreBootstrapStatefulSetReplicas(ctx, cr, rs, ls[naming.LabelKubernetesComponent], existing)
+	if err != nil {
+		return nil, errors.Wrapf(err, "check restore bootstrap of %s", sfs.Name)
+	}
+	if ok {
+		log.V(1).Info("Restore bootstrap, starting only a majority of voting members", "name", sfs.Name, "replicas", replicas)
+		sfs.Spec.Replicas = &replicas
+	}
+
 	err = r.createOrUpdate(ctx, sfs)
 	if err != nil {
 		return nil, errors.Wrapf(err, "update StatefulSet %s", sfs.Name)
