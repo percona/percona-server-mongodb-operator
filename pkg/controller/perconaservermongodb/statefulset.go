@@ -24,21 +24,32 @@ import (
 	psmdbconfig "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector/logrotate"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/vectorsearch"
 )
 
 var errConfigNotInCache = errors.New("config map is not in the cache yet")
 
-func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, ls map[string]string) (*appsv1.StatefulSet, error) {
+func searchGroup(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) membergroup.Group {
+	return membergroup.Group{
+		Name:      naming.ComponentSearch,
+		Component: naming.ComponentSearch,
+		STSName:   naming.SearchStatefulSetName(cr, rs),
+		Labels:    naming.SearchLabels(cr, rs),
+	}
+}
+
+func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(
+	ctx context.Context,
+	cr *api.PerconaServerMongoDB,
+	rs *api.ReplsetSpec,
+	group membergroup.Group,
+) (*appsv1.StatefulSet, error) {
 	log := logf.FromContext(ctx)
 
-	if rs.ClusterRole == api.ClusterRoleConfigSvr {
-		ls[naming.LabelKubernetesComponent] = naming.ComponentConfigSrv
-	}
-
-	sfs, err := r.getStatefulsetFromReplset(ctx, cr, rs, ls)
+	sfs, err := r.getStatefulsetFromReplset(ctx, cr, rs, group)
 	if err != nil {
-		return nil, errors.Wrapf(err, "get StatefulSet for replset %s", rs.Name)
+		return nil, errors.Wrapf(err, "get StatefulSet %s for replset %s", group.STSName, rs.Name)
 	}
 
 	if _, ok := sfs.Annotations[api.AnnotationRestoreInProgress]; ok {
@@ -55,7 +66,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(ctx context.Context
 		if err != nil {
 			return nil, errors.Wrapf(err, "parse shrink target size of %s", sfs.Name)
 		}
-		claimName := dataClaimName(ls[naming.LabelKubernetesComponent])
+		claimName := dataClaimName(group.Component)
 		pinShrinkTarget(sfs, claimName, target)
 		// The claim template can't be updated, a statefulset still having the old one is recreated.
 		ready, err := r.shrinkClaimTemplateReady(ctx, cr, sfs, claimName, target)
@@ -118,25 +129,16 @@ func (r *ReconcilePerconaServerMongoDB) reconcileStatefulSet(ctx context.Context
 		return nil, errors.Wrapf(err, "update StatefulSet %s", sfs.Name)
 	}
 
-	pdbspec := rs.PodDisruptionBudget
-
-	switch ls[naming.LabelKubernetesComponent] {
-	case naming.ComponentSearch:
+	if group.Component == naming.ComponentSearch {
 		return sfs, nil
-	case naming.ComponentArbiter:
-		pdbspec = rs.Arbiter.PodDisruptionBudget
-	case naming.ComponentNonVoting:
-		pdbspec = rs.NonVoting.PodDisruptionBudget
-	case naming.ComponentHidden:
-		pdbspec = rs.Hidden.PodDisruptionBudget
 	}
 
-	err = r.reconcilePDB(ctx, cr, pdbspec, ls, cr.Namespace, sfs)
+	err = r.reconcilePDB(ctx, cr, group.PDB(), group.Labels, cr.Namespace, sfs)
 	if err != nil {
 		return nil, errors.Wrapf(err, "PodDisruptionBudget for %s", sfs.Name)
 	}
 
-	if err := r.smartUpdate(ctx, cr, sfs, rs); err != nil {
+	if err := r.smartUpdate(ctx, cr, sfs, rs, group); err != nil {
 		return nil, errors.Wrap(err, "failed to run smartUpdate")
 	}
 
@@ -247,33 +249,20 @@ func (r *ReconcilePerconaServerMongoDB) recreateStsForClaims(ctx context.Context
 	return true, nil
 }
 
-func (r *ReconcilePerconaServerMongoDB) getStatefulsetFromReplset(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, ls map[string]string) (*appsv1.StatefulSet, error) {
-	if ls[naming.LabelKubernetesComponent] == naming.ComponentSearch {
+func (r *ReconcilePerconaServerMongoDB) getStatefulsetFromReplset(
+	ctx context.Context,
+	cr *api.PerconaServerMongoDB,
+	rs *api.ReplsetSpec,
+	group membergroup.Group,
+) (*appsv1.StatefulSet, error) {
+	if group.Component == naming.ComponentSearch {
 		return r.getSearchStatefulSet(ctx, cr, rs)
 	}
 
-	sfsName := cr.Name + "-" + rs.Name
-	mongodCustomConfigName := naming.MongodCustomConfigName(cr, rs)
-	mongodConfiguration := string(rs.Configuration)
+	mongodCustomConfigName := group.ConfigName
+	mongodConfiguration := string(group.Configuration)
 
-	if rs.ClusterRole == api.ClusterRoleConfigSvr {
-		ls[naming.LabelKubernetesComponent] = api.ConfigReplSetName
-	}
-
-	switch ls[naming.LabelKubernetesComponent] {
-	case naming.ComponentArbiter:
-		sfsName += "-" + naming.ComponentArbiter
-	case naming.ComponentNonVoting:
-		sfsName += "-" + naming.ComponentNonVotingShort
-		mongodCustomConfigName = naming.NonVotingConfigMapName(cr, rs)
-		mongodConfiguration = string(rs.NonVoting.Configuration)
-	case naming.ComponentHidden:
-		sfsName += "-" + naming.ComponentHidden
-		mongodCustomConfigName = naming.HiddenConfigMapName(cr, rs)
-		mongodConfiguration = string(rs.Hidden.Configuration)
-	}
-
-	sfs := psmdb.NewStatefulSet(sfsName, cr.Namespace)
+	sfs := psmdb.NewStatefulSet(group.STSName, cr.Namespace)
 	err := setControllerReference(cr, sfs, r.scheme)
 	if err != nil {
 		return nil, errors.Wrapf(err, "set owner ref for StatefulSet %s", sfs.Name)
@@ -364,11 +353,7 @@ func (r *ReconcilePerconaServerMongoDB) getStatefulsetFromReplset(ctx context.Co
 		SSLSecret:     sslSecret,
 		KeyfileExists: keyfileSecretErr == nil,
 	}
-	sfsSpec, err := psmdb.StatefulSpec(
-		ctx, cr, rs, ls, r.initImage,
-		configs,
-		secrets,
-	)
+	sfsSpec, err := psmdb.StatefulSpec(ctx, cr, rs, group, r.initImage, configs, secrets)
 	if err != nil {
 		return nil, errors.Wrapf(err, "create StatefulSet.Spec %s", sfs.Name)
 	}

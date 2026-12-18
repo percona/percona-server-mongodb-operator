@@ -31,7 +31,7 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 		Expect(cr.Spec.Replsets).NotTo(BeEmpty())
 
 		replset := cr.Spec.Replsets[0]
-		replset.Size = 1
+		replset.Size = new(int32(1))
 		replset.VolumeSpec.PersistentVolumeClaim.Labels = map[string]string{
 			"custom.percona.com/volume-label": "desired",
 		}
@@ -75,7 +75,7 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 		Expect(cr.Spec.Replsets).NotTo(BeEmpty())
 
 		replset := cr.Spec.Replsets[0]
-		replset.Size = 1
+		replset.Size = new(int32(1))
 		replset.VolumeSpec.PersistentVolumeClaim.Annotations = map[string]string{
 			"custom.percona.com/volume-annotation": "desired",
 		}

@@ -514,7 +514,7 @@ func TestValidateJournalStorage(t *testing.T) {
 		Spec: psmdbv1.PerconaServerMongoDBSpec{
 			Replsets: []*psmdbv1.ReplsetSpec{{
 				Name:   "rs0",
-				Size:   1,
+				Size:   new(int32(1)),
 				Hidden: psmdbv1.HiddenSpec{Enabled: true, Size: 1},
 			}},
 		},
