@@ -10,23 +10,33 @@ RUN go mod download
 ARG GIT_COMMIT
 ARG GIT_BRANCH
 ARG BUILD_TIME
-ARG GO_LDFLAGS
+# Linker flags only. -trimpath is a go build flag and is always set below.
+ARG GO_LDFLAGS="-w -s"
 ARG GOOS=linux
 ARG TARGETARCH
 ARG CGO_ENABLED=0
 
 COPY . .
 
+# go build records the git state in the binaries (vcs.* and the module version).
+# .dockerignore leaves tracked files out of the context, so git would see them as
+# deleted and mark every build as modified (+dirty). Restore them from .git, and
+# do not count untracked files, such as the results/ that CI writes.
+RUN if [ -d .git ]; then \
+        git config status.showUntrackedFiles no \
+        && git ls-files --deleted -z | xargs -0 -r git checkout -- ; \
+    fi
+
 RUN mkdir -p build/_output/bin \
-    && GOOS=$GOOS GOARCH=${TARGETARCH} CGO_ENABLED=$CGO_ENABLED GO_LDFLAGS=$GO_LDFLAGS \
-       go build -ldflags "-w -s -X main.GitCommit=$GIT_COMMIT -X main.GitBranch=$GIT_BRANCH -X main.BuildTime=$BUILD_TIME" \
+    && GOOS=$GOOS GOARCH=${TARGETARCH} CGO_ENABLED=$CGO_ENABLED \
+       go build -trimpath -ldflags "$GO_LDFLAGS -X main.GitCommit=$GIT_COMMIT -X main.GitBranch=$GIT_BRANCH -X main.BuildTime=$BUILD_TIME" \
            -o build/_output/bin/percona-server-mongodb-operator \
-               cmd/manager/main.go \
+               ./cmd/manager \
     && cp -r build/_output/bin/percona-server-mongodb-operator /usr/local/bin/percona-server-mongodb-operator
-RUN GOOS=$GOOS GOARCH=${TARGETARCH} CGO_ENABLED=$CGO_ENABLED GO_LDFLAGS=$GO_LDFLAGS \
-       go build -ldflags "-w -s -X main.GitCommit=$GIT_COMMIT -X main.GitBranch=$GIT_BRANCH" \
+RUN GOOS=$GOOS GOARCH=${TARGETARCH} CGO_ENABLED=$CGO_ENABLED \
+       go build -trimpath -ldflags "$GO_LDFLAGS -X main.GitCommit=$GIT_COMMIT -X main.GitBranch=$GIT_BRANCH" \
            -o build/_output/bin/mongodb-healthcheck \
-               cmd/mongodb-healthcheck/main.go \
+               ./cmd/mongodb-healthcheck \
     && cp -r build/_output/bin/mongodb-healthcheck /usr/local/bin/mongodb-healthcheck
 RUN cp -r $GOPATH/pkg/mod/github.com/hashicorp /lib/
 
