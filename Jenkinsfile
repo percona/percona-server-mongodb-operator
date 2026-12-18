@@ -349,7 +349,7 @@ void pushLogFile(String FILE_NAME) {
     def LOG_FILE_NAME="${FILE_NAME}.log"
     echo "Push logfile $LOG_FILE_NAME file to S3!"
     withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
-        sh """
+        sh label: "Push ${LOG_FILE_NAME} to S3", script: """
             S3_PATH=s3://percona-jenkins-artifactory-public/\$JOB_NAME/${env.GIT_SHORT_COMMIT}
             if [ ! -f ${LOG_FILE_PATH} ]; then
                 mkdir -p e2e-tests/logs
@@ -404,7 +404,7 @@ void finishSlotAllureResults(String resultsDir, String cluster, String slot, Str
             "MEM_LIMIT=${loadMemoryPercent}",
             "INTERVAL=${loadIntervalSeconds}"
         ]) {
-            sh '''
+            sh label: "Label the Allure results in ${resultsDir}", script: '''
                 [ -d "$RESULTS" ] || exit 0
                 for result in "$RESULTS"/*-result.json; do
                     [ -f "$result" ] || continue
@@ -493,7 +493,7 @@ void startClusterLoad(String cluster) {
             "ADMIT_MEMORY=${admitMemoryPercent}"
         ]) {
             // JENKINS_NODE_COOKIE and BUILD_ID keep Jenkins from killing the loop when this step ends.
-            sh '''
+            sh label: "Start the cluster load sampler on ${CLUSTER_NAME}-${cluster}", script: '''
                 rm -f "$LOAD_SAMPLES" "$LOAD_SAMPLES.pid" "$LOAD_SAMPLES.unschedulable" "$LOAD_SAMPLES.busy"
                 touch "$LOAD_SAMPLES" "$LOAD_SAMPLES.unschedulable"
                 JENKINS_NODE_COOKIE=dontKillMe BUILD_ID=dontKillMe nohup bash "$LOAD_SAMPLES.sh" </dev/null >/dev/null 2>&1 &
@@ -512,7 +512,7 @@ void startClusterLoad(String cluster) {
 void finishClusterLoad(String cluster) {
     def samples = clusterLoadSamples(cluster)
     try {
-        def output = sh(returnStdout: true, script: """
+        def output = sh(label: "Stop the cluster load sampler on ${CLUSTER_NAME}-${cluster}", returnStdout: true, script: """
             if [ -f '${samples}.pid' ]; then
                 kill "\$(cat '${samples}.pid')" 2>/dev/null || true
                 rm -f '${samples}.pid'
@@ -679,10 +679,13 @@ END {
 // Why a slot must not start a test next to the running ones, or null when the cluster has room.
 // Without node samples (no metrics-server) the guard checks only Unschedulable pods. Without a
 // recent state from the sampler (it stopped or never started) the cluster is busy.
-String clusterBusyReason(String cluster) {
-    def state = ''
+// known: the state line a wait step already read (waitForSlotChange), to skip another Read file step.
+String clusterBusyReason(String cluster, String known = null) {
+    def state = known ?: ''
     try {
-        state = readFile("${clusterLoadSamples(cluster)}.busy").trim()
+        if (!known) {
+            state = readFile("${clusterLoadSamples(cluster)}.busy").trim()
+        }
     } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
         throw exc
     } catch (ignored) {
@@ -792,7 +795,7 @@ void pushArtifactFile(String FILE_NAME) {
     echo "Push $FILE_NAME file to S3!"
 
     withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
-        sh """
+        sh label: "Push the result marker ${FILE_NAME} to S3", script: """
             touch ${FILE_NAME}
             S3_PATH=s3://percona-jenkins-artifactory/\$JOB_NAME/${env.GIT_SHORT_COMMIT}
             aws s3 ls \$S3_PATH/${FILE_NAME} || :
@@ -1202,13 +1205,21 @@ void clusterRunner(String cluster) {
 void runTestSlots(String cluster) {
     echo "Running up to ${testsPerCluster} tests at a time on cluster ${CLUSTER_NAME}-${cluster}"
     def branches = [:]
+    def clusterName = "${CLUSTER_NAME}-${cluster}"
+    // A slot that waits sleeps in one labeled step (waitForSlotChange). It wakes up when the guard
+    // state says free or when a test on the cluster finished: every slot touches this file then.
+    def stateFile = "${clusterLoadSamples(cluster)}.busy"
+    def staleSeconds = 3 * loadIntervalSeconds + 40
+    def finishedMarker = "${env.WORKSPACE}/slots-${clusterName}.finished"
     for (int i = 1; i <= testsPerCluster; i++) {
         def slot = "${cluster}-slot${i}".toString()
         branches[slot] = {
             def loadWait = 0
+            def lastState = null
             while (currentBuild.nextBuild == null) {
                 def checked = loadCheckDue(cluster)
-                def busy = checked ? clusterBusyReason(cluster) : null
+                def busy = checked ? clusterBusyReason(cluster, lastState) : null
+                lastState = null
                 def testId = claimNextTest(cluster, checked, busy)
                 def note = takeStartGuardNote(cluster)
                 if (note) {
@@ -1219,18 +1230,23 @@ void runTestSlots(String cluster) {
                 }
                 if (testId < 0) {
                     // Tests are left, but an ownCluster test or a lock (-1), the cluster load (-2) or a
-                    // test that just started (-3) keeps this slot waiting. After a start the slot sleeps
-                    // until the next start is allowed, in one step. loadWait counts this slot's own
-                    // waits, so the tests' waits do not add up to the cluster's wait total.
+                    // test that just started (-3) keeps this slot waiting. loadWait counts this slot's
+                    // own waits, so the tests' waits do not add up to the cluster's wait total.
                     if (testId == -3) {
                         def left = rampUpLeftSeconds(cluster)
-                        sleep(time: left > 0 ? left : 1, unit: 'SECONDS')
+                        waitForSlotChange("${slot}: waiting ${left}s after the previous start on ${clusterName}", left)
                         continue
                     }
-                    sleep(time: 30, unit: 'SECONDS')
                     if (testId == -2) {
-                        loadWait += 30
+                        def waitStart = new Date().getTime()
+                        lastState = waitForSlotChange("${slot}: waiting for the cluster load (${busy})", 300,
+                            stateFile, staleSeconds, finishedMarker)
+                        loadWait += ((new Date().getTime() - waitStart) / 1000L) as Integer
+                        continue
                     }
+                    // A lock can be held by a test on another cluster, which does not touch this
+                    // cluster's marker: check again after a minute at most.
+                    waitForSlotChange("${slot}: waiting for an ownCluster test or a lock", 60, '', 0, finishedMarker)
                     continue
                 }
                 def waited = loadWait
@@ -1240,10 +1256,52 @@ void runTestSlots(String cluster) {
                 } finally {
                     markTestFinished(testId)
                 }
+                sh(label: "${slot}: ${tests[testId].name} finished", script: "touch '${finishedMarker}'")
             }
         }
     }
     parallel branches
+}
+
+// Waits up to maxSeconds in one labeled step, so a waiting slot is one row in the step list
+// instead of a Sleep and a Read file row every 30s. Ends early when stateFile holds a recent "free"
+// or "unknown" state (newer than staleSeconds), or when finishedMarker changes. Returns the last
+// state line for clusterBusyReason, or null.
+String waitForSlotChange(String label, Integer maxSeconds, String stateFile = '', Integer staleSeconds = 0, String finishedMarker = '') {
+    def output = ''
+    withEnv(["WAIT_MAX=${maxSeconds > 0 ? maxSeconds : 1}", "WAIT_STATE=${stateFile}", "WAIT_STALE_SECONDS=${staleSeconds}", "WAIT_MARKER=${finishedMarker}"]) {
+        output = sh(label: label, returnStdout: true, script: '''
+            set +x
+            ref=$(mktemp)
+            end=$(($(date +%s) + WAIT_MAX))
+            while :; do
+                now=$(date +%s)
+                if [ -n "$WAIT_STATE" ] && [ -f "$WAIT_STATE" ]; then
+                    read -r epoch state < "$WAIT_STATE" || true
+                    case "$epoch" in '' | *[!0-9]*) epoch=0 ;; esac
+                    if [ "$epoch" -ge $((now - WAIT_STALE_SECONDS)) ] && { [ "$state" = free ] || [ "$state" = unknown ]; }; then
+                        break
+                    fi
+                fi
+                if [ -n "$WAIT_MARKER" ] && [ -n "$(find "$WAIT_MARKER" -newer "$ref" 2>/dev/null)" ]; then
+                    break
+                fi
+                left=$((end - now))
+                if [ "$left" -le 0 ]; then
+                    break
+                fi
+                if [ "$left" -gt 10 ]; then
+                    left=10
+                fi
+                sleep "$left"
+            done
+            rm -f "$ref"
+            if [ -n "$WAIT_STATE" ]; then
+                cat "$WAIT_STATE" 2>/dev/null || true
+            fi
+        ''').trim()
+    }
+    return output ?: null
 }
 
 // One test in a slot. It gets its own kubeconfig and helm home, and must not delete what the
@@ -1264,20 +1322,20 @@ void runSlotTest(Integer testId, String slot, Integer loadWaitSeconds) {
     def testName = test.name
     def clusterKubeconfig = "/tmp/${CLUSTER_NAME}-${test.cluster}"
     def slotDir = "/tmp/${CLUSTER_NAME}-${slot}"
-    def suffix = sh(script: "head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \\n'", returnStdout: true).trim()
+    def suffix = sh(label: "${slot}: random suffix for ${testName}", script: "head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \\n'", returnStdout: true).trim()
     def namespaceOwner = "${testName}-${suffix}"
     def operatorNs = test.ownCluster ? 'psmdb-operator' : "${testName}-${suffix}-op"
     // One folder per attempt: finishSlotAllureResults labels its results with the cluster and slot.
     def allureDir = "e2e-tests/allure-results-slots/${testName}-${new Date().getTime()}"
 
-    sh """
+    sh label: "${slot}: kubeconfig and helm home for ${testName}", script: """
         rm -rf '${slotDir}'
         mkdir -p '${slotDir}'
         cp '${clusterKubeconfig}' '${slotDir}/kubeconfig'
     """
     if (test.ownCluster) {
         // Nothing else runs on the cluster, so every namespace that is new after the test is its own.
-        sh """
+        sh label: "${slot}: namespaces before ${testName}", script: """
             KUBECONFIG='${clusterKubeconfig}' kubectl get namespaces --request-timeout=10s --no-headers \
                 -o custom-columns=NAME:.metadata.name > '${slotDir}/namespaces-before' || true
         """
@@ -1301,7 +1359,7 @@ void runSlotTest(Integer testId, String slot, Integer loadWaitSeconds) {
     if (failed && !test.ownCluster && currentBuild.nextBuild == null) {
         echo "The $testName test failed next to other tests, it will be retried alone on a cluster"
         // Keep the log of this attempt: the retry writes the test's log again.
-        sh """
+        sh label: "Keep the shared-cluster logs of ${testName}", script: """
             cp e2e-tests/logs/${testName}.log e2e-tests/logs/${testName}-shared.log 2>/dev/null || true
             cp e2e-tests/logs/${testName}-debug.log e2e-tests/logs/${testName}-shared-debug.log 2>/dev/null || true
         """
@@ -1348,7 +1406,7 @@ void runSlotTest(Integer testId, String slot, Integer loadWaitSeconds) {
 void cleanupSlotTest(String kubeconfig, String testName, Boolean ownCluster, String namespaceOwner, String slotDir, Boolean vaultLock) {
     withEnv(["KUBECONFIG=${kubeconfig}", "TEST_NAME=${testName}", "OWN_CLUSTER=${ownCluster ? 1 : 0}",
              "NAMESPACE_OWNER=${namespaceOwner}", "SLOT_DIR=${slotDir}", "VAULT_LOCK=${vaultLock ? 1 : 0}"]) {
-        sh '''
+        sh label: "Clean up after ${testName}", script: '''
             set +e
             # The log, with the commands, is also attached to the test in the Allure report.
             cleanup() {
@@ -1543,7 +1601,7 @@ Integer countSkippedTests() {
 // operatorNs: the namespace of the test's operator, or '' to find it.
 void collectDebugLogs(String testName, String clusterSuffix, String operatorNs) {
     try {
-        sh """
+        sh label: "Collect debug logs for ${testName}", script: """
             export KUBECONFIG=/tmp/${CLUSTER_NAME}-${clusterSuffix}
             export PYTEST_NAMESPACE_FILE=/tmp/pytest_current_namespace-${testName}-${clusterSuffix}
             DEBUG_LOG=e2e-tests/logs/${testName}-debug.log
@@ -1634,7 +1692,7 @@ void runTest(Integer TEST_ID, String slotExports, String operatorNs, Boolean fai
 
         timeout(time: 100, unit: 'MINUTES') {
             withCredentials([string(credentialsId: 'GCP_PROJECT_ID', variable: 'GCP_PROJECT')]) {
-                sh """
+                sh label: "${testName} on ${CLUSTER_NAME}-${clusterSuffix}", script: """
                     export DEBUG_TESTS=1
                     export SKIP_DELETE=0
                     export COLUMNS=200
