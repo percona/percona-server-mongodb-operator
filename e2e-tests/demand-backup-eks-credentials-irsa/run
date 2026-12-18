@@ -5,6 +5,8 @@ set -o errexit
 test_dir=$(realpath $(dirname $0))
 . ${test_dir}/../functions
 set_debug
+
+backup_ext=$(default_backup_extension)
 # EKS cluster should be run without the policy AmazonS3FullAccess
 # This policy makes the test false passed.
 
@@ -125,7 +127,7 @@ sleep 5
 desc 'check backup and restore -- aws-s3'
 backup_dest_aws=$(get_backup_dest "$backup_name_aws")
 setup_aws_credentials
-check_backup_existence_aws "$backup_dest_aws" "/rs0/myApp.test.gz"
+check_backup_existence_aws "$backup_dest_aws" "/rs0/myApp.test.${backup_ext}"
 
 run_mongo 'use myApp\n db.test.insert({ x: 100501 })' "myApp:myPass@$cluster-rs0.$namespace"
 compare_mongo_cmd "find" "myApp:myPass@$cluster-rs0-0.$cluster-rs0.$namespace" "-2nd"
@@ -215,7 +217,7 @@ wait_backup "$backup_name_secret"
 sleep 5
 backup_dest_secret=$(get_backup_dest "$backup_name_secret")
 setup_aws_credentials
-check_backup_existence_aws "$backup_dest_secret" "/rs0/myApp.test.gz"
+check_backup_existence_aws "$backup_dest_secret" "/rs0/myApp.test.${backup_ext}"
 
 echo "OK: backup via credentialsSecret works"
 
@@ -264,7 +266,7 @@ run_backup aws-s3 "$backup_name_irsa"
 wait_backup "$backup_name_irsa"
 backup_dest_irsa=$(get_backup_dest "$backup_name_irsa")
 setup_aws_credentials
-check_backup_existence_aws "$backup_dest_irsa" "/rs0/myApp.test.gz"
+check_backup_existence_aws "$backup_dest_irsa" "/rs0/myApp.test.${backup_ext}"
 
 echo "OK: backup via IRSA works (credentialsSecret no longer in CR)"
 

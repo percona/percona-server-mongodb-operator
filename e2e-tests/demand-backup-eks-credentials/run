@@ -6,6 +6,8 @@ test_dir=$(realpath $(dirname $0))
 . ${test_dir}/../functions
 set_debug
 
+backup_ext=$(default_backup_extension)
+
 if [[ "$EKS" -ne 1 ]]; then
 	echo "Skip the test. We run it for EKS only"
 	exit 0
@@ -58,7 +60,7 @@ sleep 5
 desc 'check backup and restore -- aws-s3'
 backup_dest_aws=$(get_backup_dest "$backup_name_aws")
 setup_aws_credentials
-check_backup_existence_aws "$backup_dest_aws" "/rs0/myApp.test.gz"
+check_backup_existence_aws "$backup_dest_aws" "/rs0/myApp.test.${backup_ext}"
 run_mongo 'use myApp\n db.test.insert({ x: 100501 })' "myApp:myPass@$cluster.$namespace"
 compare_mongo_cmd "find" "myApp:myPass@$cluster-0.$cluster.$namespace" "-2nd"
 compare_mongo_cmd "find" "myApp:myPass@$cluster-1.$cluster.$namespace" "-2nd"
@@ -71,7 +73,7 @@ compare_mongo_cmd "find" "myApp:myPass@$cluster-2.$cluster.$namespace"
 
 desc 'delete backup and check if it is removed from bucket -- aws-s3'
 kubectl_bin delete psmdb-backup --all
-check_backup_deletion_aws "$backup_dest_aws" "/rs0/myApp.test.gz"
+check_backup_deletion_aws "$backup_dest_aws" "/rs0/myApp.test.${backup_ext}"
 
 destroy $namespace
 

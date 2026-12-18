@@ -17,8 +17,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/percona/percona-backup-mongodb/pbm/compress"
-
 	"github.com/percona/percona-server-mongodb-operator/pkg/mcs"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util/numstr"
@@ -597,7 +595,7 @@ func (cr *PerconaServerMongoDB) CheckNSetDefaults(ctx context.Context, platform 
 				return errors.Errorf("backup task %d should have a name", i)
 			}
 			if string(bkpTask.CompressionType) == "" {
-				bkpTask.CompressionType = compress.CompressionTypeGZIP
+				bkpTask.CompressionType = cr.DefaultBackupCompression(bkpTask.CompressionLevel)
 			}
 
 			if cr.CompareVersion("1.21.0") >= 0 && bkpTask.Keep > 0 && bkpTask.Retention != nil && bkpTask.Retention.Count == 0 {

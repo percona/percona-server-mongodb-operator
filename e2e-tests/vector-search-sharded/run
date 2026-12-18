@@ -20,6 +20,8 @@ test_dir=$(realpath "$(dirname "$0")")
 . "${test_dir}/../functions"
 set_debug
 
+backup_ext=$(default_backup_extension)
+
 echo "Skipping this test until https://perconadev.atlassian.net/browse/PBM-1764 is resolved."
 exit 0
 
@@ -158,7 +160,7 @@ main() {
 	backup_name="backup-local-s3"
 	run_backup local-s3 "${backup_name}" 'logical'
 	wait_backup "${backup_name}"
-	check_backup_in_storage "${backup_name}" local-s3 rs0 'myApp.test.gz'
+	check_backup_in_storage "${backup_name}" local-s3 rs0 "myApp.test.${backup_ext}"
 
 	desc 'drop collections'
 	run_mongos 'use myApp\n db.test.drop()' "myApp:myPass@${cluster}-mongos.${namespace}"
