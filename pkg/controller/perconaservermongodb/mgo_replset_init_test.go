@@ -119,12 +119,18 @@ type initMongoClientProvider struct {
 	// rsClient, if set, backs every RoleClusterAdmin connection so a test
 	// can inspect the replset config the reconcile wrote.
 	rsClient mongo.Client
+	// userAdminClient, if set, backs every RoleUserAdmin connection so a
+	// test can inspect the users createOrUpdateSystemUsers creates.
+	userAdminClient mongo.Client
 }
 
 func (p *initMongoClientProvider) Mongo(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
 	if role == api.RoleUserAdmin {
 		if p.userAdminErr != nil {
 			return nil, p.userAdminErr
+		}
+		if p.userAdminClient != nil {
+			return p.userAdminClient, nil
 		}
 		return &fakeMongoClient{pods: p.pods, cr: p.cr, connectionCount: new(atomic.Int32), Client: mongoFake.NewClient()}, nil
 	}
