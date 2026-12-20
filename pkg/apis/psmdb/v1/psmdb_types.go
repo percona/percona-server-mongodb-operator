@@ -876,6 +876,51 @@ func (conf *MongoConfiguration) SetPort(port int32) error {
 	return nil
 }
 
+// SetReplSetName sets replication.replSetName and keeps the rest of the configuration.
+func (conf *MongoConfiguration) SetReplSetName(name string) error {
+	cfg := yaml.MapSlice{}
+	if err := yaml.Unmarshal([]byte(*conf), &cfg); err != nil {
+		return errors.Wrap(err, "unmarshal configuration")
+	}
+
+	idx := -1
+	replication := yaml.MapSlice{}
+	for i, item := range cfg {
+		if item.Key != "replication" {
+			continue
+		}
+		idx = i
+		if m, ok := item.Value.(yaml.MapSlice); ok {
+			replication = m
+		}
+	}
+
+	set := false
+	for i, item := range replication {
+		if item.Key == "replSetName" {
+			replication[i].Value = name
+			set = true
+		}
+	}
+	if !set {
+		replication = append(replication, yaml.MapItem{Key: "replSetName", Value: name})
+	}
+
+	if idx >= 0 {
+		cfg[idx].Value = replication
+	} else {
+		cfg = append(cfg, yaml.MapItem{Key: "replication", Value: replication})
+	}
+
+	out, err := yaml.Marshal(cfg)
+	if err != nil {
+		return errors.Wrap(err, "marshal configuration")
+	}
+	*conf = MongoConfiguration(out)
+
+	return nil
+}
+
 // setEncryptionDefaults sets encryptionKeyFile to a default value if enableEncryption is specified.
 func (conf *MongoConfiguration) setEncryptionDefaults() error {
 	m := make(map[string]any)

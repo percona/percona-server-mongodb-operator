@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -267,6 +269,22 @@ func container(ctx context.Context, cr *api.PerconaServerMongoDB, params contain
 }
 
 // containerArgs returns the args to pass to the mSpec container
+const replSetArgPrefix = "--replSet="
+
+// ReplSetNameFromStatefulSet returns the MongoDB replica set name from the
+// --replSet argument that containerArgs adds to the mongod containers. It
+// returns false if no container has the argument.
+func ReplSetNameFromStatefulSet(sts *appsv1.StatefulSet) (string, bool) {
+	for _, container := range sts.Spec.Template.Spec.Containers {
+		for _, arg := range container.Args {
+			if name, ok := strings.CutPrefix(arg, replSetArgPrefix); ok && name != "" {
+				return name, true
+			}
+		}
+	}
+	return "", false
+}
+
 func containerArgs(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec, resources corev1.ResourceRequirements, useConfigFile bool) []string {
 	// TODO(andrew): in the safe mode `sslAllowInvalidCertificates` should be set only with the external services
 	args := []string{
@@ -285,7 +303,7 @@ func containerArgs(ctx context.Context, cr *api.PerconaServerMongoDB, replset *a
 	args = append(args,
 		"--dbpath="+config.MongodContainerDataDir,
 		"--port="+strconv.Itoa(int(replset.GetPort())),
-		"--replSet="+replSetName,
+		replSetArgPrefix+replSetName,
 		"--storageEngine="+string(replset.Storage.Engine),
 		"--relaxPermChecks",
 	)
