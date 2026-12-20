@@ -34,6 +34,9 @@ func getInternalCredentials(ctx context.Context, cl client.Reader, cr *api.Perco
 	return getCredentials(&usersSecret, role)
 }
 
+// errCredentialsNotFound means the secret has no username or password for a role.
+var errCredentialsNotFound = errors.New("credentials not found")
+
 func getCredentials(secret *corev1.Secret, role api.SystemUserRole) (psmdb.Credentials, error) {
 	creds := psmdb.Credentials{AuthSource: "admin"}
 	envKeyUser, envKeyPass := role.EnvKeyUsername(), role.EnvKeyPassword()
@@ -44,7 +47,7 @@ func getCredentials(secret *corev1.Secret, role api.SystemUserRole) (psmdb.Crede
 	creds.Password = string(secret.Data[envKeyPass])
 
 	if creds.Username == "" || creds.Password == "" {
-		return creds, errors.Errorf("can't find credentials for role %s", role)
+		return creds, errors.Wrapf(errCredentialsNotFound, "role %s", role)
 	}
 
 	return creds, nil

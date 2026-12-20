@@ -1334,16 +1334,31 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 		return errors.Wrap(err, "create or update system role")
 	}
 
-	users := []api.SystemUserRole{api.RoleClusterAdmin, api.RoleClusterMonitor, api.RoleBackup, api.RoleDatabaseAdmin}
+	users := []api.SystemUserRole{api.RoleClusterAdmin, api.RoleClusterMonitor, api.RoleBackup}
+	if cr.CompareVersion("1.13.0") >= 0 {
+		users = append(users, api.RoleDatabaseAdmin)
+	}
 	if cr.IsSearchEnabled() {
 		users = append(users, api.RoleSearch)
 	}
 
+	usersSecretName := api.UserSecretName(cr)
+	usersSecret, err := getUserSecret(ctx, r.client, cr, usersSecretName)
+	if err != nil {
+		return errors.Wrapf(err, "secret %s", usersSecretName)
+	}
+
 	for _, role := range users {
-		creds, err := getInternalCredentials(ctx, r.client, cr, role)
+		creds, err := getCredentials(&usersSecret, role)
 		if err != nil {
-			log.Error(err, "failed to get credentials", "role", role)
-			continue
+			// The search user can be enabled on a running cluster. Its keys
+			// reach the internal secret only after reconcileUsers syncs it,
+			// which happens once the cluster is ready, so skip it until then.
+			if role == api.RoleSearch && errors.Is(err, errCredentialsNotFound) {
+				log.Info("search user credentials not synced yet, will retry", "role", role)
+				continue
+			}
+			return errors.Wrapf(err, "get credentials from secret %s", usersSecretName)
 		}
 		user, err := cli.GetUserInfo(ctx, creds.Username, "admin")
 		if err != nil {
@@ -1361,7 +1376,7 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 			log.Info("Updating user roles", "database", "admin", "user", creds.Username, "currentRoles", user.Roles, "newRoles", getRoles(cr, role))
 			err = cli.UpdateUserRoles(ctx, "admin", creds.Username, getRoles(cr, role))
 			if err != nil {
-				return errors.Wrapf(err, "failed to create user %s", role)
+				return errors.Wrapf(err, "update roles of user %s", role)
 			}
 		}
 	}
