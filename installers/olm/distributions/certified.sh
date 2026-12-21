@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Certified bundles resolve their images through the Red Hat catalog.
 # shellcheck disable=SC2016
-redhat_release="${VERSION}"
+redhat_release="${CSV_VERSION:-${VERSION}}"
 redhat_skips_min_version="${REDHAT_SKIPS_MIN_VERSION:-1.17.0}"
 redhat_registry="${REDHAT_REGISTRY:-registry.connect.redhat.com}"
 redhat_catalog_api="${REDHAT_CATALOG_API:-https://catalog.redhat.com/api/containers/v1}"
@@ -127,6 +127,9 @@ validate_certified_tag() {
 		IMAGE_CLUSTERSYNC)
 			expected="${redhat_release}-clustersync"
 			;;
+		IMAGE_SEARCH)
+			expected="${redhat_release}-search"
+			;;
 		*)
 			abort "unsupported certified image key: ${key}"
 			;;
@@ -215,7 +218,8 @@ build_redhat_related_images() {
 		IMAGE_BACKUP \
 		IMAGE_PMM_CLIENT \
 		IMAGE_LOGCOLLECTOR \
-		IMAGE_CLUSTERSYNC; do
+		IMAGE_CLUSTERSYNC \
+		IMAGE_SEARCH; do
 		require_release_image "${key}"
 	done
 
@@ -230,6 +234,7 @@ build_redhat_related_images() {
 	add_related_image "IMAGE_BACKUP" "backup" "${redhat_containers_repository}" "${redhat_release}-backup"
 	add_related_image "IMAGE_PMM_CLIENT" "pmm3" "${redhat_containers_repository}" "${redhat_release}-pmm3"
 	add_related_image "IMAGE_CLUSTERSYNC" "clustersync" "${redhat_containers_repository}" "${redhat_release}-clustersync"
+	add_related_image "IMAGE_SEARCH" "search" "${redhat_containers_repository}" "${redhat_release}-search"
 	add_related_image "IMAGE_LOGCOLLECTOR" "logcollector" "${redhat_containers_repository}" "${redhat_release}-logcollector-${logcollector_tag}" "${logcollector_tag}"
 	add_related_image "IMAGE_OPERATOR" "operator" "${redhat_operator_repository}" "${redhat_operator_tag}"
 
