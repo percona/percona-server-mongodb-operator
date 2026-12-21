@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -62,6 +63,8 @@ func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 			assert.Contains(t, err.Error(), string(tt.role))
 			if tt.usersSecret {
 				assert.Contains(t, err.Error(), "delete "+psmdbv1.InternalUserSecretName(cr), "the error says how to recover")
+			} else {
+				assert.NotContains(t, err.Error(), "delete ", "no recovery hint when the users secret lacks the keys")
 			}
 			assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "initialized must stay false")
 			assert.False(t, hasInitCondition(cr, rs.Name))
@@ -72,28 +75,56 @@ func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 // TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized covers a
 // bootstrap that created clusterAdmin and then failed on another user. The
 // next reconcile can log in as clusterAdmin, but must still fail instead of
-// marking the replset initialized without that user.
+// marking the replset initialized without that user, also while a restore of
+// the cluster is running.
 func TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
-	users := newUserStoreClient()
-	exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
-	provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial: no reachable servers"), userAdminClient: users}
-	r, cr, rs := setupReplsetInitTest(t, provider, exec)
-	removeSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), roleKeys(psmdbv1.RoleBackup)...)
+	tests := map[string]struct {
+		restore *psmdbv1.PerconaServerMongoDBRestoreStatus
+	}{
+		"no restore":  {},
+		"new restore": {restore: &psmdbv1.PerconaServerMongoDBRestoreStatus{}},
+		"restore waiting for cluster sync": {restore: &psmdbv1.PerconaServerMongoDBRestoreStatus{
+			State:         psmdbv1.RestoreStateWaiting,
+			WaitingReason: psmdbv1.RestoreWaitingReasonClusterSync,
+		}},
+	}
 
-	_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
-	require.ErrorIs(t, err, errCredentialsNotFound)
-	require.Contains(t, createdUsers(users), "clusterAdmin")
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	provider.clusterAdminErr = nil
+			users := newUserStoreClient()
+			exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
+			provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial: no reachable servers"), userAdminClient: users}
+			r, cr, rs := setupReplsetInitTest(t, provider, exec)
+			removeSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), roleKeys(psmdbv1.RoleBackup)...)
 
-	_, _, err = r.reconcileCluster(t.Context(), cr, rs, nil)
-	require.ErrorIs(t, err, errCredentialsNotFound)
-	assert.Contains(t, err.Error(), string(psmdbv1.RoleBackup))
-	assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "initialized must stay false")
-	assert.False(t, hasInitCondition(cr, rs.Name))
-	assert.NotContains(t, createdUsers(users), "backup")
+			_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
+			require.ErrorIs(t, err, errCredentialsNotFound)
+			require.Contains(t, createdUsers(users), "clusterAdmin")
+
+			provider.clusterAdminErr = nil
+			if tt.restore != nil {
+				rst := &psmdbv1.PerconaServerMongoDBRestore{
+					ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: cr.Namespace},
+					Spec:       psmdbv1.PerconaServerMongoDBRestoreSpec{ClusterName: cr.Name},
+					Status:     *tt.restore,
+				}
+				require.NoError(t, r.client.Create(t.Context(), rst))
+				running, err := r.isRestoreRunning(t.Context(), cr)
+				require.NoError(t, err)
+				require.True(t, running, "the restore must count as running")
+			}
+
+			_, _, err = r.reconcileCluster(t.Context(), cr, rs, nil)
+			require.ErrorIs(t, err, errCredentialsNotFound)
+			assert.Contains(t, err.Error(), string(psmdbv1.RoleBackup))
+			assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "initialized must stay false")
+			assert.False(t, hasInitCondition(cr, rs.Name))
+		})
+	}
 }
 
 // TestReconcileClusterInitCreatesPendingUserAfterSync follows a role whose
@@ -238,6 +269,11 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			usersSecret:    true,
 			removeInternal: []string{psmdbv1.EnvMongoDBDatabaseAdminPassword},
 			wantErrIs:      errCredentialsNotFound,
+			wantUsers:      []string{"clusterAdmin", "clusterMonitor", "backup"},
+		},
+		"databaseAdmin password without username in the internal secret is pending sync": {
+			usersSecret:    true,
+			removeInternal: []string{psmdbv1.EnvMongoDBDatabaseAdminUser},
 			wantUsers:      []string{"clusterAdmin", "clusterMonitor", "backup"},
 		},
 		"databaseAdmin pending sync is skipped": {

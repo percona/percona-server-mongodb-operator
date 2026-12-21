@@ -44,7 +44,8 @@ func (r *ReconcilePerconaServerMongoDB) getUsersSecretIfExists(ctx context.Conte
 // changing MongoDB. That holds for databaseAdmin and search while the internal
 // secret has no username key for them (see updateSysUsers). Once the keys are
 // copied, the user is created on a later reconcile. reconcileUsers copies them
-// only when the cluster is ready.
+// only when the cluster is ready, so the user is created only after the
+// cluster first reaches the ready state.
 //
 // The other roles are never pending: reconcileUsers renames them in MongoDB
 // before it copies the secret, which fails while the user does not exist, and

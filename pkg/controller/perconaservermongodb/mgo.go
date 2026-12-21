@@ -238,11 +238,13 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCluster(ctx context.Context, cr
 		return api.AppStateInit, nil, errors.Wrap(err, "failed to check running restore")
 	}
 
-	if !rstRunning {
-		// A replset that is not marked initialized yet is still bootstrapping,
-		// even when clusterAdmin can log in: an earlier attempt may have
-		// created clusterAdmin and then failed on another user.
-		bootstrap := !cr.Status.Replsets[replset.Name].Initialized
+	// A replset that is not marked initialized yet is still bootstrapping, even
+	// when clusterAdmin can log in: an earlier attempt may have created
+	// clusterAdmin and then failed on another user. Its system users are
+	// checked even while a restore is running, so it is not marked initialized
+	// below without them.
+	bootstrap := !cr.Status.Replsets[replset.Name].Initialized
+	if !rstRunning || bootstrap {
 		err = r.createOrUpdateSystemUsers(ctx, cr, replset, bootstrap)
 		if err != nil {
 			return api.AppStateInit, nil, errors.Wrap(err, "create system users")
@@ -1364,6 +1366,7 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 	for _, role := range users {
 		creds, err := getCredentials(&internalSecret, role)
 		if err != nil {
+			// getCredentials fails only when the username or the password is empty.
 			if usersSecret == nil {
 				var readErr error
 				usersSecret, readErr = r.getUsersSecretIfExists(ctx, cr)
@@ -1379,11 +1382,12 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 				log.Error(err, "skip system user without credentials in the internal secret", "role", role, "secret", internalSecretName)
 				continue
 			}
+			msg := fmt.Sprintf("get credentials from secret %s", internalSecretName)
 			if _, usersErr := getCredentials(usersSecret, role); usersErr == nil {
-				return errors.Wrapf(err, "get credentials from secret %s (secret %s has them: delete %s so the operator recreates it)",
-					internalSecretName, cr.Spec.Secrets.Users, internalSecretName)
+				msg += fmt.Sprintf("; secret %s has them, so if its passwords are the ones MongoDB uses, delete %s and the operator recreates it from %s",
+					cr.Spec.Secrets.Users, internalSecretName, cr.Spec.Secrets.Users)
 			}
-			return errors.Wrapf(err, "get credentials from secret %s", internalSecretName)
+			return errors.Wrap(err, msg)
 		}
 		user, err := cli.GetUserInfo(ctx, creds.Username, "admin")
 		if err != nil {
