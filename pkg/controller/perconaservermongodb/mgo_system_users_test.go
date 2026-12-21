@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -44,6 +43,8 @@ func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
 			provider := &initMongoClientProvider{
 				clusterAdminErr: errors.New("dial: no reachable servers"),
@@ -53,35 +54,72 @@ func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 			if tt.usersSecret {
 				createUsersSecret(t, r, cr)
 			}
-			removeSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, roleKeys(tt.role)...)
+			removeSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), roleKeys(tt.role)...)
 
 			_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
 			require.ErrorIs(t, err, errCredentialsNotFound)
 			assert.Contains(t, err.Error(), "create system users")
 			assert.Contains(t, err.Error(), string(tt.role))
+			if tt.usersSecret {
+				assert.Contains(t, err.Error(), "delete "+psmdbv1.InternalUserSecretName(cr), "the error says how to recover")
+			}
 			assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "initialized must stay false")
 			assert.False(t, hasInitCondition(cr, rs.Name))
 		})
 	}
 }
 
+// TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized covers a
+// bootstrap that created clusterAdmin and then failed on another user. The
+// next reconcile can log in as clusterAdmin, but must still fail instead of
+// marking the replset initialized without that user.
+func TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	users := newUserStoreClient()
+	exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
+	provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial: no reachable servers"), userAdminClient: users}
+	r, cr, rs := setupReplsetInitTest(t, provider, exec)
+	removeSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), roleKeys(psmdbv1.RoleBackup)...)
+
+	_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
+	require.ErrorIs(t, err, errCredentialsNotFound)
+	require.Contains(t, createdUsers(users), "clusterAdmin")
+
+	provider.clusterAdminErr = nil
+
+	_, _, err = r.reconcileCluster(t.Context(), cr, rs, nil)
+	require.ErrorIs(t, err, errCredentialsNotFound)
+	assert.Contains(t, err.Error(), string(psmdbv1.RoleBackup))
+	assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "initialized must stay false")
+	assert.False(t, hasInitCondition(cr, rs.Name))
+	assert.NotContains(t, createdUsers(users), "backup")
+}
+
 // TestReconcileClusterInitCreatesPendingUserAfterSync follows a role whose
 // keys are only in the users secret through bootstrap, the internal secret
 // sync in reconcileUsers, and the next reconcile, which creates the user.
+// reconcileUsers syncs only a ready cluster, so the test sets the state to
+// ready; it does not check what makes the cluster ready.
 func TestReconcileClusterInitCreatesPendingUserAfterSync(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
 	for _, role := range []psmdbv1.SystemUserRole{psmdbv1.RoleDatabaseAdmin, psmdbv1.RoleSearch} {
 		t.Run(string(role), func(t *testing.T) {
+			t.Parallel()
+
 			users := newUserStoreClient()
 			exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
 			provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial: no reachable servers"), userAdminClient: users}
 			r, cr, rs := setupReplsetInitTest(t, provider, exec)
+			// The connection string secret that reconcileUsers writes then needs no TLS secret.
+			cr.Spec.TLS = &psmdbv1.TLSSpec{Mode: psmdbv1.TLSModeDisabled}
+			cr.Spec.Unsafe.TLS = true
 			if role == psmdbv1.RoleSearch {
 				cr.Spec.Search = &psmdbv1.SearchSpec{Enabled: true}
 			}
 			createUsersSecret(t, r, cr)
-			removeSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, roleKeys(role)...)
+			removeSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), roleKeys(role)...)
 
 			_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
 			require.NoError(t, err)
@@ -90,11 +128,8 @@ func TestReconcileClusterInitCreatesPendingUserAfterSync(t *testing.T) {
 
 			provider.clusterAdminErr = nil
 			cr.Status.State = psmdbv1.AppStateReady
-			// The connection string secret that reconcileUsers writes needs no TLS secret then.
-			cr.Spec.TLS = &psmdbv1.TLSSpec{Mode: psmdbv1.TLSModeDisabled}
-			cr.Spec.Unsafe.TLS = true
 			require.NoError(t, r.reconcileUsers(t.Context(), cr, []*psmdbv1.ReplsetSpec{rs}))
-			_, err = getCredentials(getSecret(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace), role)
+			_, err = getCredentials(getTestSecret(t, r, cr, psmdbv1.InternalUserSecretName(cr)), role)
 			require.NoError(t, err, "reconcileUsers copies the keys to the internal secret")
 
 			_, _, err = r.reconcileCluster(t.Context(), cr, rs, nil)
@@ -117,11 +152,13 @@ func TestReconcileClusterRunningSkipsMissingCredentials(t *testing.T) {
 
 	createUsersSecret(t, r, cr)
 	empty := map[string][]byte{psmdbv1.EnvMongoDBBackupPassword: {}}
-	setSecretKeys(t, r, cr.Spec.Secrets.Users, cr.Namespace, empty)
-	setSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, empty)
+	setSecretKeys(t, r, cr, cr.Spec.Secrets.Users, empty)
+	setSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), empty)
 	require.NoError(t, r.reconcileUsersSecret(t.Context(), cr))
+	_, err := getCredentials(getTestSecret(t, r, cr, cr.Spec.Secrets.Users), psmdbv1.RoleBackup)
+	require.ErrorIs(t, err, errCredentialsNotFound, "reconcileUsersSecret does not refill an empty password")
 
-	_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
+	_, _, err = r.reconcileCluster(t.Context(), cr, rs, nil)
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"clusterAdmin", "clusterMonitor", "databaseAdmin"}, createdUsers(users))
 }
@@ -197,6 +234,12 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			wantErrIs:      errCredentialsNotFound,
 			wantUsers:      []string{"clusterAdmin", "clusterMonitor"},
 		},
+		"databaseAdmin username without password in the internal secret returns an error": {
+			usersSecret:    true,
+			removeInternal: []string{psmdbv1.EnvMongoDBDatabaseAdminPassword},
+			wantErrIs:      errCredentialsNotFound,
+			wantUsers:      []string{"clusterAdmin", "clusterMonitor", "backup"},
+		},
 		"databaseAdmin pending sync is skipped": {
 			usersSecret:    true,
 			removeInternal: roleKeys(psmdbv1.RoleDatabaseAdmin),
@@ -240,6 +283,12 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			removeUsers:    roleKeys(psmdbv1.RoleClusterMonitor),
 			wantUsers:      []string{"clusterAdmin", "backup", "databaseAdmin"},
 		},
+		"running: databaseAdmin pending sync is skipped": {
+			running:        true,
+			usersSecret:    true,
+			removeInternal: roleKeys(psmdbv1.RoleDatabaseAdmin),
+			wantUsers:      []string{"clusterAdmin", "clusterMonitor", "backup"},
+		},
 		"running: missing internal secret returns an error": {
 			running:              true,
 			deleteInternalSecret: true,
@@ -269,14 +318,14 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			internalName := psmdbv1.InternalUserSecretName(cr)
 			if tt.usersSecret {
 				createUsersSecret(t, r, cr)
-				removeSecretKeys(t, r, cr.Spec.Secrets.Users, cr.Namespace, tt.removeUsers...)
+				removeSecretKeys(t, r, cr, cr.Spec.Secrets.Users, tt.removeUsers...)
 			}
 			if tt.syncSearch {
-				setSecretKeys(t, r, internalName, cr.Namespace, searchCredentials())
+				setSecretKeys(t, r, cr, internalName, searchCredentials())
 			}
-			removeSecretKeys(t, r, internalName, cr.Namespace, tt.removeInternal...)
+			removeSecretKeys(t, r, cr, internalName, tt.removeInternal...)
 			if tt.deleteInternalSecret {
-				require.NoError(t, r.client.Delete(t.Context(), getSecret(t, r, internalName, cr.Namespace)))
+				require.NoError(t, r.client.Delete(t.Context(), getTestSecret(t, r, cr, internalName)))
 			}
 			if tt.usersSecretGetErr != nil {
 				r.client = failGetOf(r.client, cr.Spec.Secrets.Users, tt.usersSecretGetErr)
@@ -287,8 +336,7 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			case tt.wantErrIs != nil:
 				require.ErrorIs(t, err, tt.wantErrIs)
 			case tt.wantNotFound:
-				require.Error(t, err)
-				assert.True(t, k8serrors.IsNotFound(err), "want a NotFound error, got %v", err)
+				require.True(t, k8serrors.IsNotFound(err), "want a NotFound error, got %v", err)
 			case tt.usersSecretGetErr != nil:
 				require.ErrorIs(t, err, tt.usersSecretGetErr)
 			default:
@@ -324,28 +372,21 @@ func createUsersSecret(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *psmdb
 	require.NoError(t, r.client.Create(t.Context(), secret))
 }
 
-func getSecret(t *testing.T, r *ReconcilePerconaServerMongoDB, name, namespace string) *corev1.Secret {
-	t.Helper()
-	secret := &corev1.Secret{}
-	require.NoError(t, r.client.Get(t.Context(), types.NamespacedName{Name: name, Namespace: namespace}, secret))
-	return secret
-}
-
-func removeSecretKeys(t *testing.T, r *ReconcilePerconaServerMongoDB, name, namespace string, keys ...string) {
+func removeSecretKeys(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *psmdbv1.PerconaServerMongoDB, name string, keys ...string) {
 	t.Helper()
 	if len(keys) == 0 {
 		return
 	}
-	secret := getSecret(t, r, name, namespace)
+	secret := getTestSecret(t, r, cr, name)
 	for _, k := range keys {
 		delete(secret.Data, k)
 	}
 	require.NoError(t, r.client.Update(t.Context(), secret))
 }
 
-func setSecretKeys(t *testing.T, r *ReconcilePerconaServerMongoDB, name, namespace string, kv map[string][]byte) {
+func setSecretKeys(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *psmdbv1.PerconaServerMongoDB, name string, kv map[string][]byte) {
 	t.Helper()
-	secret := getSecret(t, r, name, namespace)
+	secret := getTestSecret(t, r, cr, name)
 	maps.Copy(secret.Data, kv)
 	require.NoError(t, r.client.Update(t.Context(), secret))
 }
