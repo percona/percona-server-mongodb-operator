@@ -23,7 +23,37 @@ import (
 func getUserSecret(ctx context.Context, cl client.Reader, cr *api.PerconaServerMongoDB, name string) (corev1.Secret, error) {
 	secrets := corev1.Secret{}
 	err := cl.Get(ctx, types.NamespacedName{Name: name, Namespace: cr.Namespace}, &secrets)
-	return secrets, errors.Wrap(err, "get user secrets")
+	return secrets, errors.Wrapf(err, "get secret %s", name)
+}
+
+// getUsersSecretIfExists returns the users secret from spec.secrets.users, or
+// an empty secret if it does not exist.
+func (r *ReconcilePerconaServerMongoDB) getUsersSecretIfExists(ctx context.Context, cr *api.PerconaServerMongoDB) (*corev1.Secret, error) {
+	secret, err := getUserSecret(ctx, r.client, cr, cr.Spec.Secrets.Users)
+	if k8serrors.IsNotFound(err) {
+		return &corev1.Secret{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &secret, nil
+}
+
+// credentialsPendingSync reports whether usersSecret has credentials for role
+// that the internal users secret does not have yet, and reconcileUsers can
+// copy them there. It copies databaseAdmin and search without changing
+// MongoDB (see updateSysUsers), so their users are created on a reconcile
+// after that.
+//
+// The other roles are never pending: reconcileUsers renames them in MongoDB
+// before it copies the secret, which fails while the user does not exist, and
+// the mongod healthcheck logs in as clusterMonitor.
+func credentialsPendingSync(role api.SystemUserRole, usersSecret *corev1.Secret) bool {
+	if role != api.RoleDatabaseAdmin && role != api.RoleSearch {
+		return false
+	}
+	_, err := getCredentials(usersSecret, role)
+	return err == nil
 }
 
 func getInternalCredentials(ctx context.Context, cl client.Reader, cr *api.PerconaServerMongoDB, role api.SystemUserRole) (psmdb.Credentials, error) {

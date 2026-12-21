@@ -24,77 +24,106 @@ import (
 // TestReconcileClusterInitFailsOnMissingSystemUserCredentials checks that a
 // system user whose credentials are missing from the internal secret makes
 // bootstrap fail instead of marking the replset initialized without that user.
+// clusterMonitor and backup also fail when only the users secret has their
+// keys, because reconcileUsers cannot copy them before the users exist.
 func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
-	exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
-	provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial: no reachable servers")}
-	r, cr, rs := setupReplsetInitTest(t, provider, exec)
+	tests := map[string]struct {
+		role        psmdbv1.SystemUserRole
+		usersSecret bool
+	}{
+		"clusterAdmin missing":                  {role: psmdbv1.RoleClusterAdmin},
+		"clusterAdmin only in the users secret": {role: psmdbv1.RoleClusterAdmin, usersSecret: true},
+		"clusterMonitor only in the users secret": {
+			role:        psmdbv1.RoleClusterMonitor,
+			usersSecret: true,
+		},
+		"backup only in the users secret": {role: psmdbv1.RoleBackup, usersSecret: true},
+	}
 
-	removeSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, roleKeys(psmdbv1.RoleClusterAdmin)...)
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
+			provider := &initMongoClientProvider{
+				clusterAdminErr: errors.New("dial: no reachable servers"),
+				userAdminClient: newUserStoreClient(),
+			}
+			r, cr, rs := setupReplsetInitTest(t, provider, exec)
+			if tt.usersSecret {
+				createUsersSecret(t, r, cr)
+			}
+			removeSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, roleKeys(tt.role)...)
 
-	_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
-	require.Error(t, err)
-	require.ErrorIs(t, err, errCredentialsNotFound)
-	assert.Contains(t, err.Error(), "create system users")
-	assert.Contains(t, err.Error(), string(psmdbv1.RoleClusterAdmin))
-
-	assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "in-memory initialized must stay false")
-	assert.False(t, readInitializedFromAPI(t, r, cr, rs.Name), "persisted initialized must stay false")
-	assert.False(t, hasInitCondition(cr, rs.Name))
+			_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
+			require.ErrorIs(t, err, errCredentialsNotFound)
+			assert.Contains(t, err.Error(), "create system users")
+			assert.Contains(t, err.Error(), string(tt.role))
+			assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "initialized must stay false")
+			assert.False(t, hasInitCondition(cr, rs.Name))
+		})
+	}
 }
 
-// TestReconcileClusterInitSkipsCredentialsPendingSync checks that bootstrap
-// completes when a role other than clusterAdmin has credentials in the users
-// secret that the internal secret does not have yet.
-func TestReconcileClusterInitSkipsCredentialsPendingSync(t *testing.T) {
+// TestReconcileClusterInitCreatesPendingUserAfterSync follows a role whose
+// keys are only in the users secret through bootstrap, the internal secret
+// sync in reconcileUsers, and the next reconcile, which creates the user.
+func TestReconcileClusterInitCreatesPendingUserAfterSync(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	for _, role := range []psmdbv1.SystemUserRole{psmdbv1.RoleDatabaseAdmin, psmdbv1.RoleSearch} {
+		t.Run(string(role), func(t *testing.T) {
+			users := newUserStoreClient()
+			exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
+			provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial: no reachable servers"), userAdminClient: users}
+			r, cr, rs := setupReplsetInitTest(t, provider, exec)
+			if role == psmdbv1.RoleSearch {
+				cr.Spec.Search = &psmdbv1.SearchSpec{Enabled: true}
+			}
+			createUsersSecret(t, r, cr)
+			removeSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, roleKeys(role)...)
+
+			_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
+			require.NoError(t, err)
+			require.True(t, cr.Status.Replsets[rs.Name].Initialized)
+			assert.NotContains(t, createdUsers(users), string(role))
+
+			provider.clusterAdminErr = nil
+			cr.Status.State = psmdbv1.AppStateReady
+			// The connection string secret that reconcileUsers writes needs no TLS secret then.
+			cr.Spec.TLS = &psmdbv1.TLSSpec{Mode: psmdbv1.TLSModeDisabled}
+			cr.Spec.Unsafe.TLS = true
+			require.NoError(t, r.reconcileUsers(t.Context(), cr, []*psmdbv1.ReplsetSpec{rs}))
+			_, err = getCredentials(getSecret(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace), role)
+			require.NoError(t, err, "reconcileUsers copies the keys to the internal secret")
+
+			_, _, err = r.reconcileCluster(t.Context(), cr, rs, nil)
+			require.NoError(t, err)
+			assert.Contains(t, createdUsers(users), string(role))
+		})
+	}
+}
+
+// TestReconcileClusterRunningSkipsMissingCredentials checks that an
+// initialized replset keeps reconciling when a system user has no usable
+// credentials, for example an empty password that reconcileUsersSecret does
+// not refill. The other users are still created.
+func TestReconcileClusterRunningSkipsMissingCredentials(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
 	users := newUserStoreClient()
-	exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
-	provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial: no reachable servers"), userAdminClient: users}
-	r, cr, rs := setupReplsetInitTest(t, provider, exec)
-
-	createUsersSecret(t, r, cr)
-	removeSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, roleKeys(psmdbv1.RoleClusterMonitor)...)
-
-	_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
-	require.NoError(t, err)
-	assert.True(t, cr.Status.Replsets[rs.Name].Initialized)
-	assert.ElementsMatch(t, []string{"clusterAdmin", "backup", "databaseAdmin"}, createdUsers(users))
-}
-
-// TestReconcileClusterRunningRecoversAfterUsersSecretRefill covers the call on
-// an initialized replset: credentials missing from both secrets fail the
-// reconcile. Once reconcileUsersSecret refills the users secret, the role is
-// pending sync and the next reconcile no longer fails on it.
-func TestReconcileClusterRunningRecoversAfterUsersSecretRefill(t *testing.T) {
-	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
-
-	users := newUserStoreClient()
-	provider := &initMongoClientProvider{userAdminClient: users}
-	r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+	r, cr, rs := setupReplsetInitTest(t, &initMongoClientProvider{userAdminClient: users}, &replsetInitExecRecorder{})
 	cr.Status.Replsets[rs.Name] = psmdbv1.ReplsetStatus{Initialized: true}
 
 	createUsersSecret(t, r, cr)
-	removeSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, roleKeys(psmdbv1.RoleClusterMonitor)...)
-	removeSecretKeys(t, r, cr.Spec.Secrets.Users, cr.Namespace, roleKeys(psmdbv1.RoleClusterMonitor)...)
+	empty := map[string][]byte{psmdbv1.EnvMongoDBBackupPassword: {}}
+	setSecretKeys(t, r, cr.Spec.Secrets.Users, cr.Namespace, empty)
+	setSecretKeys(t, r, psmdbv1.InternalUserSecretName(cr), cr.Namespace, empty)
+	require.NoError(t, r.reconcileUsersSecret(t.Context(), cr))
 
 	_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
-	require.Error(t, err)
-	require.ErrorIs(t, err, errCredentialsNotFound)
-	assert.Contains(t, err.Error(), "create system users")
-
-	require.NoError(t, r.reconcileUsersSecret(t.Context(), cr))
-	usersSecret := getSecret(t, r, cr.Spec.Secrets.Users, cr.Namespace)
-	_, err = getCredentials(usersSecret, psmdbv1.RoleClusterMonitor)
-	require.NoError(t, err, "reconcileUsersSecret refills the missing keys")
-
-	_, _, err = r.reconcileCluster(t.Context(), cr, rs, nil)
-	if err != nil {
-		assert.NotContains(t, err.Error(), "create system users")
-	}
-	assert.ElementsMatch(t, []string{"clusterAdmin", "backup", "databaseAdmin"}, createdUsers(users))
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"clusterAdmin", "clusterMonitor", "databaseAdmin"}, createdUsers(users))
 }
 
 func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
@@ -103,6 +132,8 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 	allCoreUsers := []string{"clusterAdmin", "clusterMonitor", "backup", "databaseAdmin"}
 
 	tests := map[string]struct {
+		// running calls createOrUpdateSystemUsers for an initialized replset.
+		running   bool
 		crVersion string
 		search    bool
 		// usersSecret creates the users secret with every key, search included.
@@ -121,19 +152,19 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			removeInternal: roleKeys(psmdbv1.RoleClusterAdmin),
 			wantErrIs:      errCredentialsNotFound,
 		},
-		"clusterAdmin pending sync returns an error": {
+		"clusterAdmin only in the users secret returns an error": {
 			usersSecret:    true,
 			removeInternal: roleKeys(psmdbv1.RoleClusterAdmin),
 			wantErrIs:      errCredentialsNotFound,
 		},
-		"clusterMonitor missing from both secrets returns an error": {
+		"clusterMonitor only in the users secret returns an error": {
 			usersSecret:    true,
 			removeInternal: roleKeys(psmdbv1.RoleClusterMonitor),
-			removeUsers:    roleKeys(psmdbv1.RoleClusterMonitor),
 			wantErrIs:      errCredentialsNotFound,
 			wantUsers:      []string{"clusterAdmin"},
 		},
-		"missing backup credentials without a users secret return an error": {
+		"backup only in the users secret returns an error": {
+			usersSecret:    true,
 			removeInternal: roleKeys(psmdbv1.RoleBackup),
 			wantErrIs:      errCredentialsNotFound,
 			wantUsers:      []string{"clusterAdmin", "clusterMonitor"},
@@ -166,10 +197,10 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			wantErrIs:      errCredentialsNotFound,
 			wantUsers:      []string{"clusterAdmin", "clusterMonitor"},
 		},
-		"clusterMonitor pending sync is skipped": {
+		"databaseAdmin pending sync is skipped": {
 			usersSecret:    true,
-			removeInternal: roleKeys(psmdbv1.RoleClusterMonitor),
-			wantUsers:      []string{"clusterAdmin", "backup", "databaseAdmin"},
+			removeInternal: roleKeys(psmdbv1.RoleDatabaseAdmin),
+			wantUsers:      []string{"clusterAdmin", "clusterMonitor", "backup"},
 		},
 		"search pending sync is skipped": {
 			search:      true,
@@ -192,6 +223,30 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			wantNotFound:         true,
 		},
 		"users secret read error returns an error": {
+			usersSecret:       true,
+			removeInternal:    roleKeys(psmdbv1.RoleClusterMonitor),
+			usersSecretGetErr: errors.New("etcd timeout"),
+			wantUsers:         []string{"clusterAdmin"},
+		},
+		"running: missing clusterAdmin credentials are skipped": {
+			running:        true,
+			removeInternal: roleKeys(psmdbv1.RoleClusterAdmin),
+			wantUsers:      []string{"clusterMonitor", "backup", "databaseAdmin"},
+		},
+		"running: clusterMonitor missing from both secrets is skipped": {
+			running:        true,
+			usersSecret:    true,
+			removeInternal: roleKeys(psmdbv1.RoleClusterMonitor),
+			removeUsers:    roleKeys(psmdbv1.RoleClusterMonitor),
+			wantUsers:      []string{"clusterAdmin", "backup", "databaseAdmin"},
+		},
+		"running: missing internal secret returns an error": {
+			running:              true,
+			deleteInternalSecret: true,
+			wantNotFound:         true,
+		},
+		"running: users secret read error returns an error": {
+			running:           true,
 			usersSecret:       true,
 			removeInternal:    roleKeys(psmdbv1.RoleClusterMonitor),
 			usersSecretGetErr: errors.New("etcd timeout"),
@@ -227,7 +282,7 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 				r.client = failGetOf(r.client, cr.Spec.Secrets.Users, tt.usersSecretGetErr)
 			}
 
-			err := r.createOrUpdateSystemUsers(t.Context(), cr, rs)
+			err := r.createOrUpdateSystemUsers(t.Context(), cr, rs, !tt.running)
 			switch {
 			case tt.wantErrIs != nil:
 				require.ErrorIs(t, err, tt.wantErrIs)
