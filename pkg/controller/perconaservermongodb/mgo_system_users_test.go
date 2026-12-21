@@ -48,7 +48,7 @@ func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 			exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
 			provider := &initMongoClientProvider{
 				clusterAdminErr: errors.New("dial: no reachable servers"),
-				userAdminClient: newUserStoreClient(),
+				userAdminErr:    errors.New("userAdmin client requested"),
 			}
 			r, cr, rs := setupReplsetInitTest(t, provider, exec)
 			if tt.usersSecret {
@@ -72,11 +72,11 @@ func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 }
 
 // TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized covers a
-// bootstrap that failed on a missing system user. When the next reconcile can
-// log in as clusterAdmin (for example, after a failed CreateUser of a later
-// user), it must still fail instead of marking the replset initialized without
-// that user, also while a restore of the cluster is running. A failed check
-// writes no users.
+// bootstrap that failed on a missing system user. When a later reconcile can
+// log in as clusterAdmin, however clusterAdmin came to exist, it must still
+// fail instead of marking the replset initialized without that user, also
+// while a restore of the cluster is running. A failed check writes no users
+// and no roles.
 func TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
@@ -124,18 +124,21 @@ func TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized(t *testing.
 			assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "initialized must stay false")
 			assert.False(t, hasInitCondition(cr, rs.Name))
 			assert.Empty(t, createdUsers(users))
+			assert.Empty(t, users.roles)
 		})
 	}
 }
 
 // TestReconcileClusterBootstrapDuringRestoreWritesNothing checks that a
 // replset that is not marked initialized only checks the system user
-// credentials while a restore is running. A logical restore swaps users and
-// roles in admin, so the operator must not connect as userAdmin then.
+// credentials while a restore is running, and an initialized one skips the
+// system user step. A logical restore swaps users and roles in admin, so the
+// operator must not connect as userAdmin then.
 func TestReconcileClusterBootstrapDuringRestoreWritesNothing(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
 	tests := map[string]struct {
+		initialized     bool
 		removeInternal  []string
 		wantErrIs       error
 		wantInitialized bool
@@ -147,6 +150,11 @@ func TestReconcileClusterBootstrapDuringRestoreWritesNothing(t *testing.T) {
 			removeInternal: roleKeys(psmdbv1.RoleBackup),
 			wantErrIs:      errCredentialsNotFound,
 		},
+		"initialized replset with missing credentials keeps reconciling": {
+			initialized:     true,
+			removeInternal:  roleKeys(psmdbv1.RoleBackup),
+			wantInitialized: true,
+		},
 	}
 
 	for name, tt := range tests {
@@ -156,6 +164,9 @@ func TestReconcileClusterBootstrapDuringRestoreWritesNothing(t *testing.T) {
 			userAdminErr := errors.New("userAdmin client requested")
 			provider := &initMongoClientProvider{userAdminErr: userAdminErr}
 			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			if tt.initialized {
+				cr.Status.Replsets[rs.Name] = psmdbv1.ReplsetStatus{Initialized: true}
+			}
 			removeSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), tt.removeInternal...)
 			require.NoError(t, r.client.Create(t.Context(), &psmdbv1.PerconaServerMongoDBRestore{
 				Name: "restore", Namespace: cr.Namespace,
@@ -171,7 +182,9 @@ func TestReconcileClusterBootstrapDuringRestoreWritesNothing(t *testing.T) {
 				require.NoError(t, err)
 			}
 			assert.Equal(t, tt.wantInitialized, cr.Status.Replsets[rs.Name].Initialized)
-			assert.Equal(t, tt.wantInitialized, hasInitCondition(cr, rs.Name))
+			if !tt.initialized {
+				assert.Equal(t, tt.wantInitialized, hasInitCondition(cr, rs.Name))
+			}
 		})
 	}
 }

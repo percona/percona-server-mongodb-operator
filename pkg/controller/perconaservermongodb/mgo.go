@@ -1262,7 +1262,8 @@ func compareRoles(x []mongo.Role, y []mongo.Role) bool {
 
 // createOrUpdateSystemUsers creates the system users and updates their roles.
 // It reads their credentials with systemUserCredentials before it connects, so
-// during bootstrap a missing credential is an error and nothing is written.
+// during bootstrap a missing credential is an error and this function writes
+// nothing to MongoDB.
 func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec, bootstrap bool) error {
 	log := logf.FromContext(ctx)
 
