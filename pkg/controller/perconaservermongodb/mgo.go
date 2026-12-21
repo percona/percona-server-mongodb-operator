@@ -1342,23 +1342,24 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 		users = append(users, api.RoleSearch)
 	}
 
-	usersSecretName := api.UserSecretName(cr)
-	usersSecret, err := getUserSecret(ctx, r.client, cr, usersSecretName)
+	internalSecretName := api.UserSecretName(cr)
+	internalSecret, err := getUserSecret(ctx, r.client, cr, internalSecretName)
 	if err != nil {
-		return errors.Wrapf(err, "secret %s", usersSecretName)
+		return errors.Wrapf(err, "get internal users secret %s", internalSecretName)
 	}
 
 	for _, role := range users {
-		creds, err := getCredentials(&usersSecret, role)
+		creds, err := getCredentials(&internalSecret, role)
 		if err != nil {
-			// The search user can be enabled on a running cluster. Its keys
-			// reach the internal secret only after reconcileUsers syncs it,
-			// which happens once the cluster is ready, so skip it until then.
-			if role == api.RoleSearch && errors.Is(err, errCredentialsNotFound) {
-				log.Info("search user credentials not synced yet, will retry", "role", role)
-				continue
+			pending, pendingErr := r.credentialsSyncPending(ctx, cr, role, err)
+			if pendingErr != nil {
+				return pendingErr
 			}
-			return errors.Wrapf(err, "get credentials from secret %s", usersSecretName)
+			if !pending {
+				return errors.Wrapf(err, "get credentials from secret %s", internalSecretName)
+			}
+			log.Info("system user credentials not synced to the internal secret yet, will retry", "role", role)
+			continue
 		}
 		user, err := cli.GetUserInfo(ctx, creds.Username, "admin")
 		if err != nil {
@@ -1381,6 +1382,28 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 		}
 	}
 	return nil
+}
+
+// credentialsSyncPending reports whether the credentials of role are missing
+// from the internal users secret only because reconcileUsers has not copied
+// them from the users secret yet. It copies them once the cluster is ready, so
+// such a user is created on a later reconcile.
+//
+// Missing clusterAdmin credentials are never pending: later reconciles connect
+// as clusterAdmin, so the replset must not be marked initialized without it.
+func (r *ReconcilePerconaServerMongoDB) credentialsSyncPending(ctx context.Context, cr *api.PerconaServerMongoDB, role api.SystemUserRole, credsErr error) (bool, error) {
+	if role == api.RoleClusterAdmin || !errors.Is(credsErr, errCredentialsNotFound) {
+		return false, nil
+	}
+	usersSecret, err := getUserSecret(ctx, r.client, cr, cr.Spec.Secrets.Users)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, errors.Wrapf(err, "get users secret %s", cr.Spec.Secrets.Users)
+	}
+	_, err = getCredentials(&usersSecret, role)
+	return err == nil, nil
 }
 
 func (r *ReconcilePerconaServerMongoDB) physicalRestoreInProgress(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec) (bool, error) {
