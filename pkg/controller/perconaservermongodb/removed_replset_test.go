@@ -13,33 +13,41 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
-// removedRSMongoProvider records the replset spec used to connect to a removed
-// replset and the shard names passed to removeShard.
+// removedRSMongoProvider records how the operator connects to a removed replset
+// and the shard names passed to removeShard.
 type removedRSMongoProvider struct {
 	userDBs        []string
 	removeShardErr error
 
-	dialedRS      *api.ReplsetSpec
-	removedShards []string
+	dialedRS          *psmdbv1.ReplsetSpec
+	dialedReplSetName string
+	removedShards     []string
 }
 
-func (p *removedRSMongoProvider) Mongo(_ context.Context, _ *api.PerconaServerMongoDB, rs *api.ReplsetSpec, _ api.SystemUserRole, _ ...mongo.ConfigOption) (mongo.Client, error) {
+func (p *removedRSMongoProvider) Mongo(_ context.Context, _ *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec, _ psmdbv1.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
+	// Apply the options the way mongo.Dial does, on top of the replset name the
+	// production config takes from rs.
+	conf := mongo.DialConfig{ReplSetName: rs.Name}
+	for _, opt := range opts {
+		opt(&conf)
+	}
 	p.dialedRS = rs
+	p.dialedReplSetName = conf.ReplSetName
 	return &removedRSClient{Client: mongoFake.NewClient(), p: p}, nil
 }
 
-func (p *removedRSMongoProvider) Mongos(_ context.Context, _ *api.PerconaServerMongoDB, _ api.SystemUserRole, _ ...mongo.ConfigOption) (mongo.Client, error) {
+func (p *removedRSMongoProvider) Mongos(_ context.Context, _ *psmdbv1.PerconaServerMongoDB, _ psmdbv1.SystemUserRole, _ ...mongo.ConfigOption) (mongo.Client, error) {
 	return &removedRSClient{Client: mongoFake.NewClient(), p: p}, nil
 }
 
-func (p *removedRSMongoProvider) Standalone(_ context.Context, _ *api.PerconaServerMongoDB, _ api.SystemUserRole, _ string, _ bool, _ ...mongo.ConfigOption) (mongo.Client, error) {
+func (p *removedRSMongoProvider) Standalone(_ context.Context, _ *psmdbv1.PerconaServerMongoDB, _ psmdbv1.SystemUserRole, _ string, _ bool, _ ...mongo.ConfigOption) (mongo.Client, error) {
 	return mongoFake.NewClient(), nil
 }
 
@@ -74,9 +82,10 @@ func TestDeleteRemovedReplsetSTS(t *testing.T) {
 	const customName = "replication:\n  replSetName: application-rs\n"
 
 	tests := map[string]struct {
-		configuration  api.MongoConfiguration
+		configuration  psmdbv1.MongoConfiguration
 		sharded        bool
 		nonVoting      bool
+		arbiter        bool
 		userDBs        []string
 		removeShardErr error
 		deleteErr      error
@@ -114,6 +123,15 @@ func TestDeleteRemovedReplsetSTS(t *testing.T) {
 			configuration:   customName,
 			sharded:         true,
 			nonVoting:       true,
+			wantReplSetName: "application-rs",
+			wantPort:        27017,
+			wantShards:      []string{"application-rs"},
+			wantDeleted:     true,
+		},
+		"arbiter": {
+			configuration:   customName,
+			sharded:         true,
+			arbiter:         true,
 			wantReplSetName: "application-rs",
 			wantPort:        27017,
 			wantShards:      []string{"application-rs"},
@@ -165,6 +183,11 @@ func TestDeleteRemovedReplsetSTS(t *testing.T) {
 				cr.Spec.Replsets[0].NonVoting.Enabled = true
 				cr.Spec.Replsets[0].NonVoting.Size = 1
 			}
+			if tt.arbiter {
+				cr.Spec.Replsets[0].Size = 4
+				cr.Spec.Replsets[0].Arbiter.Enabled = true
+				cr.Spec.Replsets[0].Arbiter.Size = 1
+			}
 			require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
 
 			// Build the rs0 StatefulSet with the real spec builder, as the operator
@@ -186,13 +209,19 @@ func TestDeleteRemovedReplsetSTS(t *testing.T) {
 				require.NoError(t, err)
 				stsObjs = append(stsObjs, nvSTS)
 			}
+			if tt.arbiter {
+				arbiterSTS, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, oldRS, naming.ArbiterLabels(cr, oldRS))
+				require.NoError(t, err)
+				stsObjs = append(stsObjs, arbiterSTS)
+			}
 
 			// Replace rs0 with rs1 in the CR, as in the issue.
 			newRS := oldRS.DeepCopy()
 			newRS.Name = "rs1"
 			newRS.Configuration = ""
 			newRS.NonVoting.Enabled = false
-			cr.Spec.Replsets = []*api.ReplsetSpec{newRS}
+			newRS.Arbiter.Enabled = false
+			cr.Spec.Replsets = []*psmdbv1.ReplsetSpec{newRS}
 			cr.Spec.Sharding.Enabled = tt.sharded
 
 			r := buildFakeClient(append([]client.Object{cr}, stsObjs...)...)
@@ -230,13 +259,7 @@ func TestDeleteRemovedReplsetSTS(t *testing.T) {
 			require.NotNil(t, provider.dialedRS)
 			assert.Equal(t, "rs0", provider.dialedRS.Name, "pods are looked up by the logical replset name")
 			assert.Equal(t, tt.wantPort, provider.dialedRS.GetPort())
-			gotName, err := provider.dialedRS.CustomReplsetName()
-			if tt.wantReplSetName == "rs0" {
-				assert.Error(t, err, "no custom name: the client falls back to rs.Name")
-			} else {
-				assert.NoError(t, err)
-				assert.Equal(t, tt.wantReplSetName, gotName)
-			}
+			assert.Equal(t, tt.wantReplSetName, provider.dialedReplSetName)
 
 			// addShard registers the shard under the MongoDB replica set name,
 			// so removeShard must use that name too.

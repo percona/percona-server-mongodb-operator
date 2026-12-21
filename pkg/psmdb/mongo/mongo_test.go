@@ -15,6 +15,17 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 )
 
+func TestWithReplSetName(t *testing.T) {
+	t.Parallel()
+
+	conf := mongo.DialConfig{ReplSetName: "rs0"}
+	mongo.WithReplSetName("application-rs")(&conf)
+
+	opts := conf.Options()
+	require.NotNil(t, opts.ReplicaSet)
+	assert.Equal(t, "application-rs", *opts.ReplicaSet)
+}
+
 func TestVoting(t *testing.T) {
 	t.Parallel()
 

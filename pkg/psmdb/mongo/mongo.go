@@ -62,6 +62,13 @@ func WithBackoff(backoff *wait.Backoff) ConfigOption {
 	}
 }
 
+// WithReplSetName sets the replica set name the client connects to.
+func WithReplSetName(name string) ConfigOption {
+	return func(conf *DialConfig) {
+		conf.ReplSetName = name
+	}
+}
+
 // WithoutRetry makes Dial give up on the first error
 func WithoutRetry() ConfigOption {
 	return func(conf *DialConfig) {

@@ -13,6 +13,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 )
 
@@ -268,23 +269,30 @@ func container(ctx context.Context, cr *api.PerconaServerMongoDB, params contain
 	return container, nil
 }
 
-// containerArgs returns the args to pass to the mSpec container
+// replSetArgPrefix is the mongod argument that sets the replica set name.
 const replSetArgPrefix = "--replSet="
 
 // ReplSetNameFromStatefulSet returns the MongoDB replica set name from the
-// --replSet argument that containerArgs adds to the mongod containers. It
-// returns false if no container has the argument.
-func ReplSetNameFromStatefulSet(sts *appsv1.StatefulSet) (string, bool) {
+// --replSet argument that containerArgs adds to the mongod container of sts.
+// The CR no longer holds the configuration of a removed replset, so its
+// StatefulSet is the only place where a custom replication.replSetName is still
+// known. It returns fallback if the mongod container has no such argument.
+func ReplSetNameFromStatefulSet(sts *appsv1.StatefulSet, fallback string) string {
+	containerName := naming.MongodContainerName(sts.Labels[naming.LabelKubernetesComponent])
 	for _, container := range sts.Spec.Template.Spec.Containers {
+		if container.Name != containerName {
+			continue
+		}
 		for _, arg := range container.Args {
 			if name, ok := strings.CutPrefix(arg, replSetArgPrefix); ok && name != "" {
-				return name, true
+				return name
 			}
 		}
 	}
-	return "", false
+	return fallback
 }
 
+// containerArgs returns the args to pass to the mSpec container
 func containerArgs(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec, resources corev1.ResourceRequirements, useConfigFile bool) []string {
 	// TODO(andrew): in the safe mode `sslAllowInvalidCertificates` should be set only with the external services
 	args := []string{

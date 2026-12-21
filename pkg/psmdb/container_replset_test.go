@@ -8,7 +8,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
-	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -19,19 +19,19 @@ func TestReplSetNameFromStatefulSet(t *testing.T) {
 	t.Parallel()
 
 	allowInvalidCerts := true
-	cr := &api.PerconaServerMongoDB{
-		Spec: api.PerconaServerMongoDBSpec{
+	cr := &psmdbv1.PerconaServerMongoDB{
+		Spec: psmdbv1.PerconaServerMongoDBSpec{
 			CRVersion: version.Version(),
-			Secrets:   &api.SecretsSpec{Users: "some-users"},
-			TLS: &api.TLSSpec{
-				Mode:                     api.TLSModePrefer,
+			Secrets:   &psmdbv1.SecretsSpec{Users: "some-users"},
+			TLS: &psmdbv1.TLSSpec{
+				Mode:                     psmdbv1.TLSModePrefer,
 				AllowInvalidCertificates: &allowInvalidCerts,
 			},
 		},
 	}
 
 	tests := map[string]struct {
-		configuration api.MongoConfiguration
+		configuration psmdbv1.MongoConfiguration
 		want          string
 	}{
 		"custom replSetName": {
@@ -48,32 +48,62 @@ func TestReplSetNameFromStatefulSet(t *testing.T) {
 			t.Parallel()
 
 			c, err := container(t.Context(), cr, containerFnParams{
-				replset: &api.ReplsetSpec{
+				replset: &psmdbv1.ReplsetSpec{
 					Name:          "rs0",
 					Configuration: tt.configuration,
-					Storage:       &api.MongodSpecStorage{},
+					Storage:       &psmdbv1.MongodSpecStorage{},
 				},
 				name:          naming.ContainerMongod,
-				livenessProbe: &api.LivenessProbeExtended{},
+				livenessProbe: &psmdbv1.LivenessProbeExtended{},
 			})
 			require.NoError(t, err)
 
-			sts := &appsv1.StatefulSet{}
-			sts.Spec.Template.Spec.Containers = []corev1.Container{{Name: "backup-agent"}, c}
-
-			got, ok := ReplSetNameFromStatefulSet(sts)
-			require.True(t, ok)
-			assert.Equal(t, tt.want, got)
+			sts := stsWithContainers(naming.ComponentMongod, corev1.Container{Name: "backup-agent"}, c)
+			assert.Equal(t, tt.want, ReplSetNameFromStatefulSet(sts, "fallback"))
 		})
 	}
+}
 
-	t.Run("no replSet argument", func(t *testing.T) {
-		t.Parallel()
+func TestReplSetNameFromStatefulSetArgs(t *testing.T) {
+	t.Parallel()
 
-		sts := &appsv1.StatefulSet{}
-		sts.Spec.Template.Spec.Containers = []corev1.Container{{Name: naming.ContainerMongod, Args: []string{"--bind_ip_all"}}}
+	tests := map[string]struct {
+		sts  *appsv1.StatefulSet
+		want string
+	}{
+		"arbiter container": {
+			sts:  stsWithContainers(naming.ComponentArbiter, corev1.Container{Name: naming.ContainerArbiter, Args: []string{"--replSet=application-rs"}}),
+			want: "application-rs",
+		},
+		"empty argument": {
+			sts:  stsWithContainers(naming.ComponentMongod, corev1.Container{Name: naming.ContainerMongod, Args: []string{"--replSet="}}),
+			want: "fallback",
+		},
+		"no argument": {
+			sts:  stsWithContainers(naming.ComponentMongod, corev1.Container{Name: naming.ContainerMongod, Args: []string{"--bind_ip_all"}}),
+			want: "fallback",
+		},
+		"argument only in a sidecar": {
+			sts: stsWithContainers(naming.ComponentMongod,
+				corev1.Container{Name: "sidecar", Args: []string{"--replSet=other"}},
+				corev1.Container{Name: naming.ContainerMongod, Args: []string{"--bind_ip_all"}},
+			),
+			want: "fallback",
+		},
+	}
 
-		_, ok := ReplSetNameFromStatefulSet(sts)
-		assert.False(t, ok)
-	})
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, ReplSetNameFromStatefulSet(tt.sts, "fallback"))
+		})
+	}
+}
+
+func stsWithContainers(component string, containers ...corev1.Container) *appsv1.StatefulSet {
+	sts := &appsv1.StatefulSet{}
+	sts.Labels = map[string]string{naming.LabelKubernetesComponent: component}
+	sts.Spec.Template.Spec.Containers = containers
+	return sts
 }

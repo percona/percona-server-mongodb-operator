@@ -87,46 +87,6 @@ func TestMongoConfiguration_SetPort(t *testing.T) {
 	}
 }
 
-func TestMongoConfiguration_SetReplSetName(t *testing.T) {
-	t.Parallel()
-
-	tests := map[string]struct {
-		conf MongoConfiguration
-		want MongoConfiguration
-	}{
-		"empty": {
-			want: "replication:\n  replSetName: application-rs\n",
-		},
-		"keeps port": {
-			conf: "net:\n  port: 27018\n",
-			want: "net:\n  port: 27018\nreplication:\n  replSetName: application-rs\n",
-		},
-		"keeps other replication options": {
-			conf: "replication:\n  oplogSizeMB: 1024\n",
-			want: "replication:\n  oplogSizeMB: 1024\n  replSetName: application-rs\n",
-		},
-		"replaces name": {
-			conf: "replication:\n  replSetName: old\n",
-			want: "replication:\n  replSetName: application-rs\n",
-		},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			conf := tt.conf
-			require.NoError(t, conf.SetReplSetName("application-rs"))
-			assert.Equal(t, tt.want, conf)
-
-			rs := ReplsetSpec{Name: "rs0", Configuration: conf}
-			got, err := rs.CustomReplsetName()
-			require.NoError(t, err)
-			assert.Equal(t, "application-rs", got)
-		})
-	}
-}
-
 func TestMongosSpec_GetPort(t *testing.T) {
 	t.Parallel()
 

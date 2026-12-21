@@ -50,6 +50,7 @@ import (
 	psmdbconfig "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector/logrotate"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/pmm"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/secret"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
@@ -904,7 +905,7 @@ func (r *ReconcilePerconaServerMongoDB) getSTSForDeletionWithTheirRSDetails(ctx 
 		removed = append(removed, statefulSetWithReplicaNameAndPort{
 			sts:         sts,
 			rsName:      rsName,
-			replSetName: replSetNameFromSTS(&sts, rsName),
+			replSetName: psmdb.ReplSetNameFromStatefulSet(&sts, rsName),
 			rsPort:      port,
 		})
 	}
@@ -922,7 +923,7 @@ func (r *ReconcilePerconaServerMongoDB) getSTSForDeletionWithTheirRSDetails(ctx 
 // from the cluster shards.
 func (r *ReconcilePerconaServerMongoDB) deleteRemovedReplsetSTS(ctx context.Context, cr *api.PerconaServerMongoDB, rr statefulSetWithReplicaNameAndPort) error {
 	log := logf.FromContext(ctx)
-	log.Info("Deleting STS component from replset", "sts", rr.sts.Name, "replset", rr.rsName, "replSetName", rr.replSetName, "port", rr.rsPort)
+	log.Info("Deleting STS component from replset", "sts", rr.sts.Name, "replset", rr.rsName, "mongoReplset", rr.replSetName, "port", rr.rsPort)
 
 	if err := r.checkIfUserDataExistInRS(ctx, cr, rr); err != nil {
 		return errors.Wrapf(err, "check remove possibility for rs %s", rr.rsName)
@@ -940,17 +941,6 @@ func (r *ReconcilePerconaServerMongoDB) deleteRemovedReplsetSTS(ctx context.Cont
 	}
 
 	return nil
-}
-
-// replSetNameFromSTS returns the MongoDB replica set name of a StatefulSet, or
-// fallback if the StatefulSet does not set it. The CR no longer holds the
-// configuration of a removed replset, so the StatefulSet is the only place where
-// a custom replication.replSetName is still known.
-func replSetNameFromSTS(sts *appsv1.StatefulSet, fallback string) string {
-	if name, ok := psmdb.ReplSetNameFromStatefulSet(sts); ok {
-		return name
-	}
-	return fallback
 }
 
 func getComponentPortFromSTS(sts appsv1.StatefulSet, componentName string) (int32, error) {
@@ -989,16 +979,11 @@ func (r *ReconcilePerconaServerMongoDB) checkIfUserDataExistInRS(ctx context.Con
 	// exposing the port on the rs spec as an option.
 	err := rs.Configuration.SetPort(rr.rsPort)
 	if err != nil {
-		return errors.Wrap(err, "failed to set port")
-	}
-	// The mongo client takes a custom replica set name from the configuration.
-	if rr.replSetName != rr.rsName {
-		if err := rs.Configuration.SetReplSetName(rr.replSetName); err != nil {
-			return errors.Wrap(err, "set replset name")
-		}
+		return errors.Wrap(err, "set port")
 	}
 
-	mc, err := r.mongoClientWithRole(ctx, cr, rs, api.RoleClusterAdmin)
+	// rs.Name finds the pods; the replica set name comes from the old StatefulSet.
+	mc, err := r.mongoClientWithRole(ctx, cr, rs, api.RoleClusterAdmin, mongo.WithReplSetName(rr.replSetName))
 	if err != nil {
 		return errors.Wrap(err, "dial:")
 	}
