@@ -5,8 +5,12 @@ platformSkips:
     - name: demand-backup-eks-credentials-irsa
       reason: requires EKS IRSA
   gke-arm64:
-    - name: monitoring-pmm3
-      reason: PMM 3 images are unavailable for ARM64
+    - name: demand-backup-eks-credentials
+      reason: requires EKS credentials integration
+    - name: demand-backup-eks-credentials-irsa
+      reason: requires EKS IRSA
+    - name: multi-cluster-service
+      reason: gke-mcs-importer does not tolerate the kubernetes.io/arch=arm64 taint on GKE ARM64 nodes
     - name: upgrade
       reason: upgrade images are unavailable for ARM64
     - name: upgrade-sharded
@@ -43,21 +47,31 @@ platformSkips:
       reason: requires EKS credentials integration
     - name: demand-backup-eks-credentials-irsa
       reason: requires EKS IRSA
+    - name: demand-backup-gcs-workload-identity
+      reason: requires GKE Workload Identity
     - name: multi-cluster-service
       reason: requires GKE Multi-Cluster Services
+    - name: split-horizon-manual-tls
+      reason: destroys cert-manager, which Rancher requires
 
 mongoVersionSkips:
   - version: [6, 0]
     tests:
       - name: vector-search
         reason: requires MongoDB 8.3+
+      - name: vector-search-sharded
+        reason: requires MongoDB 8.3+
   - version: [7, 0]
     tests:
       - name: vector-search
         reason: requires MongoDB 8.3+
+      - name: vector-search-sharded
+        reason: requires MongoDB 8.3+
   - version: [8, 0]
     tests:
       - name: vector-search
+        reason: requires MongoDB 8.3+
+      - name: vector-search-sharded
         reason: requires MongoDB 8.3+
 
 # suites: pr, release, minikube, distro, backups
@@ -173,6 +187,7 @@ tests:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup]
+    ownCluster: true
 
   demand-backup-if-unhealthy:
     suites: [pr, release, backups]
@@ -225,7 +240,7 @@ tests:
     groups: [backup, sharding]
 
   demand-backup-incremental-sharded-s3-compatible:
-    suites: [pr, release, minikube, backups, distro]
+    suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [backup, sharding]
 
@@ -470,11 +485,13 @@ tests:
     suites: [pr, release, backups, distro]
     operatorModes: [cluster-wide, namespaced]
     groups: [pitr]
+    ownCluster: true
 
   pitr-physical-backup-source:
     suites: [pr, release, backups]
     operatorModes: [cluster-wide, namespaced]
     groups: [pitr]
+    ownCluster: true
 
   pitr-sharded:
     suites: [pr, release, backups, distro]
@@ -567,7 +584,7 @@ tests:
     suites: [pr, release, minikube]
     operatorModes: [cluster-wide, namespaced]
     groups: [security]
-    locks: [cluster-rbac]
+    ownCluster: true
 
   self-healing-chaos:
     suites: [pr, release, minikube]

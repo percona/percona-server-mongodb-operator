@@ -1,0 +1,22 @@
+name: Workflow script tests
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/**'
+      - '.github/workflows/scripts-test.yml'
+      - '.github/workflows/ai-review.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the unit tests
+        # Name the test files, so a renamed file fails instead of running nothing.
+        run: node --test .github/scripts/ai-review-inline.test.cjs

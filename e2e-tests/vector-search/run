@@ -73,6 +73,9 @@ wait_search_index() {
 		let retry+=1
 		if [[ ${retry} -ge 60 ]]; then
 			echo "search index ${search_index} did not become queryable in time"
+			run_mongosh \
+				'use myApp\n printjson(db.vectors.getSearchIndexes())' \
+				"$uri" || :
 			kubectl_bin logs ${cluster}-rs0-search-0 || :
 			exit 1
 		fi

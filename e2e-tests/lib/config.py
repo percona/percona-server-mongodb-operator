@@ -52,10 +52,19 @@ _DELETE_PATHS = [
     ("metadata", "managedFields"),
     ("metadata", "resourceVersion"),
     ("metadata", "selfLink"),
+    ("metadata", "annotations", "cloud.google.com/l4-rbs"),
     ("metadata", "annotations", "cloud.google.com/neg"),
+    ("metadata", "annotations", "cloud.google.com/neg-status"),
     ("metadata", "annotations", "field.cattle.io/publicEndpoints"),
     ("metadata", "annotations", "metallb.io/ip-allocated-from-pool"),
+    ("metadata", "annotations", "networking.gke.io/rbs-defaulted"),
     ("metadata", "annotations", "networking.gke.io/target-pool"),
+    ("metadata", "annotations", "service.kubernetes.io/backend-service"),
+    ("metadata", "annotations", "service.kubernetes.io/firewall-rule"),
+    ("metadata", "annotations", "service.kubernetes.io/firewall-rule-deny"),
+    ("metadata", "annotations", "service.kubernetes.io/firewall-rule-for-hc"),
+    ("metadata", "annotations", "service.kubernetes.io/healthcheck"),
+    ("metadata", "annotations", "service.kubernetes.io/tcp-forwarding-rule"),
     ("metadata", "annotations", "kubectl.kubernetes.io/last-applied-configuration"),
     ("status",),
     ("spec", "volumeMode"),
@@ -303,7 +312,7 @@ def compare_metadata(test_dir: str, resource: str, postfix: str = "") -> None:
 
 
 def apply_runtime_class(test_dir: str) -> None:
-    """Create the cluster-wide RuntimeClass container-rc with the runc handler.
+    """Create the cluster-wide RuntimeClass container-rc.
 
     Tests that share a cluster may use it at the same time, so an existing one is kept.
     """
@@ -313,7 +322,7 @@ def apply_runtime_class(test_dir: str) -> None:
     with open(f"{test_dir}/../conf/container-rc.yaml", "r") as f:
         config = yaml.safe_load(f)
 
-    handler = "runc"
+    handler = "crun" if os.environ.get("OPENSHIFT") else "runc"
     logger.info(f"Create RuntimeClass with handler {handler}")
     config["handler"] = handler
     # A test next to this one may create it at the same moment; that is fine.

@@ -1,0 +1,1227 @@
+diff --git a/.github/workflows/e2e-placement-check.yml b/.github/workflows/e2e-placement-check.yml
+new file mode 100644
+index 000000000..3680af84e
+--- /dev/null
++++ b/.github/workflows/e2e-placement-check.yml
+@@ -0,0 +1,25 @@
++name: e2e-tests placement check
++
++# Tests that change something outside their own namespaces must say so in tests.yaml
++# (ownCluster or locks), so CI never runs them next to tests they would break.
++on:
++  pull_request:
++    paths:
++      - 'e2e-tests/**'
++
++permissions:
++  contents: read
++
++jobs:
++  check-placement:
++    runs-on: ubuntu-latest
++
++    steps:
++      - name: Checkout code
++        uses: actions/checkout@v7
++
++      - name: Install uv
++        uses: astral-sh/setup-uv@v7
++
++      - name: Check test placement
++        run: uv run e2e-tests/select_tests.py check-placement
+diff --git a/Jenkinsfile b/Jenkinsfile
+index caa739ab8..a8977d9d8 100644
+--- a/Jenkinsfile
++++ b/Jenkinsfile
+@@ -6,6 +6,8 @@ import groovy.transform.Field
+ @Field def reportHtml = 'e2e-test-report.html'
+ @Field def reportXml = 'e2e-test-report.xml'
+ @Field int clusterCount = 15
++// Tests that run at the same time on each cluster. 1 runs one test at a time per cluster.
++@Field int testsPerCluster = 3
+ 
+ void createCluster(String CLUSTER_SUFFIX) {
+     withCredentials([string(credentialsId: 'GCP_PROJECT_ID', variable: 'GCP_PROJECT'), file(credentialsId: 'gcloud-key-file', variable: 'CLIENT_SECRET_FILE')]) {
+@@ -231,9 +233,44 @@ void initTests() {
+         tests.add(["name": records[i], "cluster": "NA", "result": "skipped", "time": "0"])
+     }
+ 
++    if (testsPerCluster > 1) {
++        loadTestPlacement()
++    }
+     markPassedTests()
+ }
+ 
++// Reads the placement tags from e2e-tests/tests.yaml: an ownCluster test runs alone on a cluster,
++// and tests with the same lock never run at the same time on one cluster.
++void loadTestPlacement() {
++    // One line per tagged test: "<name> <own|shared> <lock,lock|->".
++    def output = sh(
++        script: '''
++            export PATH="$HOME/.local/bin:$PATH"
++            uv run e2e-tests/select_tests.py placement | tail -n 1 \
++                | jq -r 'to_entries[] | [.key, (if .value.ownCluster then "own" else "shared" end), ((.value.locks // []) | if length == 0 then "-" else join(",") end)] | join(" ")'
++        ''',
++        returnStdout: true
++    ).trim()
++
++    def placement = [:]
++    for (line in output.split('\n')) {
++        def fields = line.trim().split(' ')
++        if (fields.size() == 3) {
++            placement[fields[0]] = [own: fields[1] == 'own', locks: fields[2] == '-' ? [] : fields[2].split(',').toList()]
++        }
++    }
++    def own = 0
++    def locked = 0
++    for (test in tests) {
++        def entry = placement[test.name]
++        test.ownCluster = entry ? entry.own : false
++        test.locks = entry ? entry.locks : []
++        own += test.ownCluster ? 1 : 0
++        locked += test.locks ? 1 : 0
++    }
++    echo "Placement: ${own} tests run alone on a cluster, ${locked} tests have locks"
++}
++
+ void markPassedTests() {
+     echo "Marking passed tests in the tests map!"
+ 
+@@ -428,6 +465,15 @@ boolean isClusterReachable(String clusterSuffix) {
+ 
+ void clusterRunner(String cluster) {
+     withCredentials([aws(credentialsId: 'AMI/OVF', accessKeyVariable: 'AWS_ACCESS_KEY_ID', secretKeyVariable: 'AWS_SECRET_ACCESS_KEY')]) {
++        if (testsPerCluster > 1) {
++            if (countSkippedTests() > 0 && currentBuild.nextBuild == null) {
++                createCluster(cluster)
++                runTestSlots(cluster)
++                shutdownCluster(cluster)
++            }
++            return
++        }
++
+         def clusterCreated=0
+ 
+         for (int i=0; i<tests.size(); i++) {
+@@ -451,7 +497,244 @@ void clusterRunner(String cluster) {
+     }
+ }
+ 
+-void collectDebugLogs(String testName, String clusterSuffix) {
++// Runs up to testsPerCluster tests at the same time on one cluster. Each slot takes the next test it
++// may start (claimNextTest), so a slot that finishes a short test starts the next one at once.
++void runTestSlots(String cluster) {
++    echo "Running up to ${testsPerCluster} tests at a time on cluster ${CLUSTER_NAME}-${cluster}"
++    def branches = [:]
++    for (int i = 1; i <= testsPerCluster; i++) {
++        def slot = "${cluster}-slot${i}".toString()
++        branches[slot] = {
++            while (currentBuild.nextBuild == null) {
++                def testId = claimNextTest(cluster)
++                if (testId == null) {
++                    break
++                }
++                if (testId < 0) {
++                    // Tests are left, but an ownCluster test or a lock keeps this slot waiting.
++                    sleep(time: 30, unit: 'SECONDS')
++                    continue
++                }
++                try {
++                    runSlotTest(testId, slot)
++                } finally {
++                    markTestFinished(testId)
++                }
++            }
++        }
++    }
++    parallel branches
++}
++
++// One test in a slot. It gets its own kubeconfig and helm home, and must not delete what the
++// tests next to it use:
++// - DELETE_CRD_ON_START=0: the CRD stays.
++// - CLEAN_NAMESPACE=0: with 1, a starting test deletes every namespace on the cluster.
++// - SKIP_DELETE=1: the teardown would also remove cert-manager and the RBAC. cleanupSlotTest
++//   deletes only this test's namespaces instead.
++// - Cluster-wide: a test that shares the cluster gets its own operator namespace
++//   <test>-<hex>-op, and SHARED_CLUSTER=1 makes that operator use its own ClusterRole and
++//   ClusterRoleBinding and watch only the test namespace.
++// A test that fails next to other tests is retried once, alone on a cluster, so a failure caused
++// by sharing does not fail the build, and "passed alone" shows which tests need ownCluster.
++void runSlotTest(Integer testId, String slot) {
++    def test = tests[testId]
++    def testName = test.name
++    def clusterKubeconfig = "/tmp/${CLUSTER_NAME}-${test.cluster}"
++    def slotDir = "/tmp/${CLUSTER_NAME}-${slot}"
++    def operatorNs = 'psmdb-operator'
++    if (!test.ownCluster) {
++        def suffix = sh(script: "head -c 3 /dev/urandom | od -An -tx1 | tr -d ' \\n'", returnStdout: true).trim()
++        operatorNs = "${testName}-${suffix}-op"
++    }
++
++    sh """
++        rm -rf '${slotDir}'
++        mkdir -p '${slotDir}'
++        cp '${clusterKubeconfig}' '${slotDir}/kubeconfig'
++    """
++    def slotExports = """
++        export KUBECONFIG='${slotDir}/kubeconfig'
++        export HELM_CONFIG_HOME='${slotDir}/helm'
++        export HELM_CACHE_HOME='${slotDir}/helm-cache'
++        export DELETE_CRD_ON_START=0
++        export CLEAN_NAMESPACE=0
++        export SKIP_DELETE=1
++        export OPERATOR_NS='${operatorNs}'
++        ${test.ownCluster ? '' : 'export SHARED_CLUSTER=1'}
++    """
++
++    runTest(testId, slotExports, operatorNs, false)
++
++    def failed = test.result != 'passed'
++    if (failed && !test.ownCluster && currentBuild.nextBuild == null) {
++        echo "The $testName test failed next to other tests, it will be retried alone on a cluster"
++        // Keep the log of this attempt: the retry writes the test's log again.
++        sh """
++            cp e2e-tests/logs/${testName}.log e2e-tests/logs/${testName}-shared.log 2>/dev/null || true
++            cp e2e-tests/logs/${testName}-debug.log e2e-tests/logs/${testName}-shared-debug.log 2>/dev/null || true
++        """
++        pushLogFile("${testName}-shared")
++        pushLogFile("${testName}-shared-debug")
++        test.sharedTime = test.time
++        test.requeueAlone = true
++    } else {
++        if (test.retriedAlone) {
++            test.time = (test.time as Double) + (test.sharedTime as Double)
++            if (!failed) {
++                echo "The $testName test passed alone after it failed next to other tests. If this repeats, tag it ownCluster or with a lock in e2e-tests/tests.yaml"
++            }
++        }
++        if (failed) {
++            currentBuild.result = 'FAILURE'
++        }
++    }
++
++    try {
++        cleanupSlotTest(clusterKubeconfig, testName, test.ownCluster)
++    } catch (org.jenkinsci.plugins.workflow.steps.FlowInterruptedException exc) {
++        throw exc
++    } catch (cleanupErr) {
++        echo "Warning: failed to clean up after ${testName}: ${cleanupErr}"
++    }
++}
++
++// Frees the cluster for the next tests: deletes the test's own namespaces and, in cluster-wide
++// runs, its ClusterRole and ClusterRoleBinding. After a test that ran alone also removes
++// cert-manager (other tests expect the operator to issue its own certificates, which it does only
++// without cert-manager) and its operator, which watches every namespace. Only the operator's own
++// resources get their finalizers removed: they keep a namespace Terminating.
++void cleanupSlotTest(String kubeconfig, String testName, Boolean ownCluster) {
++    withEnv(["KUBECONFIG=${kubeconfig}", "TEST_NAME=${testName}", "OWN_CLUSTER=${ownCluster ? 1 : 0}"]) {
++        sh '''
++            set +e
++            if ! kubectl get --raw='/healthz' --request-timeout=5s >/dev/null 2>&1; then
++                echo "Skipping the cleanup after $TEST_NAME: the cluster is not reachable"
++                exit 0
++            fi
++
++            resources=$(kubectl api-resources --api-group=psmdb.percona.com --namespaced -o name --request-timeout=10s | paste -sd, -)
++            kubectl get namespaces --request-timeout=10s --no-headers -o custom-columns=NAME:.metadata.name \
++                | grep -E "^${TEST_NAME}-[0-9a-f]+(-.*)?\\$" \
++                | while read -r namespace; do
++                    echo "Deleting namespace: $namespace"
++                    if [ -n "$resources" ]; then
++                        kubectl get "$resources" -n "$namespace" -o name --request-timeout=10s 2>/dev/null \
++                            | while read -r object; do
++                                kubectl patch "$object" -n "$namespace" --type=merge -p '{"metadata":{"finalizers":[]}}' --request-timeout=10s
++                            done
++                    fi
++                    kubectl delete namespace "$namespace" --wait=false --request-timeout=10s
++                done
++            kubectl get clusterrole,clusterrolebinding --request-timeout=10s -o name \
++                | grep -E -- "-${TEST_NAME}-[0-9a-f]+-op\\$" \
++                | xargs -r kubectl delete --ignore-not-found --wait=false --request-timeout=10s
++
++            if [ "$OWN_CLUSTER" != 1 ]; then
++                exit 0
++            fi
++            kubectl delete namespace psmdb-operator --ignore-not-found --timeout=120s
++            kubectl delete clusterrolebinding service-account-percona-server-mongodb-operator --ignore-not-found --request-timeout=30s
++            kubectl delete clusterrole percona-server-mongodb-operator --ignore-not-found --request-timeout=30s
++
++            selector=app.kubernetes.io/instance=cert-manager
++            if kubectl get namespace cert-manager --request-timeout=10s >/dev/null 2>&1 \
++                || [ -n "$(kubectl get crd -l "$selector" -o name --request-timeout=10s 2>/dev/null)" ]; then
++                echo "Removing cert-manager left by $TEST_NAME"
++                kubectl delete mutatingwebhookconfiguration,validatingwebhookconfiguration -l "$selector" --ignore-not-found --request-timeout=30s
++                kubectl delete clusterrole,clusterrolebinding -l "$selector" --ignore-not-found --request-timeout=30s
++                kubectl delete role,rolebinding -n kube-system -l "$selector" --ignore-not-found --request-timeout=30s
++                # Wait: the operator decides how to issue certificates by whether these CRDs exist.
++                kubectl delete crd -l "$selector" --ignore-not-found --timeout=180s
++                kubectl delete namespace cert-manager --ignore-not-found --timeout=180s
++            fi
++            exit 0
++        '''
++    }
++}
++
++// Returns the next test a slot on this cluster may start, -1 when tests are left but none may
++// start here yet, or null when no test is left.
++// - ownCluster tests are taken first, then tests with locks, then the rest, so the tests that need
++//   a cluster alone start while the clusters are empty.
++// - An ownCluster test starts only on a cluster with nothing running, and nothing starts next to
++//   it. While one is waiting, busy clusters start nothing new, so it is not starved.
++// - A test with locks does not start while a test with one of those locks runs on the cluster.
++@NonCPS
++Integer claimNextTest(String cluster) {
++    synchronized (tests) {
++        def running = []
++        def held = []
++        def pending = false
++        for (test in tests) {
++            if (test.result == 'skipped') {
++                pending = true
++            } else if (test.running && test.cluster == cluster) {
++                running << test
++                for (lock in (test.locks ?: [])) {
++                    held << lock
++                }
++            }
++        }
++        if (!pending) {
++            return null
++        }
++        for (test in running) {
++            if (test.ownCluster) {
++                return -1
++            }
++        }
++
++        for (int group = 0; group < 3; group++) {
++            for (int i = 0; i < tests.size(); i++) {
++                def test = tests[i]
++                def testGroup = test.ownCluster ? 0 : (test.locks ? 1 : 2)
++                if (test.result != 'skipped' || testGroup != group) {
++                    continue
++                }
++                if (test.ownCluster) {
++                    if (running) {
++                        return -1
++                    }
++                } else if ((test.locks ?: []).any { held.contains(it) }) {
++                    continue
++                }
++                test.result = 'failure'
++                test.cluster = cluster
++                test.running = true
++                return i
++            }
++        }
++        return -1
++    }
++}
++
++// Clears running under the lock. A test marked for a retry alone goes back to the queue as an
++// ownCluster test here, after running is cleared, so no slot claims the retry while this slot
++// still counts the test as running.
++@NonCPS
++void markTestFinished(Integer testId) {
++    synchronized (tests) {
++        def test = tests[testId]
++        test.running = false
++        if (test.requeueAlone) {
++            test.requeueAlone = false
++            test.retriedAlone = true
++            test.ownCluster = true
++            test.result = 'skipped'
++        }
++    }
++}
++
++@NonCPS
++Integer countSkippedTests() {
++    synchronized (tests) {
++        return tests.count { it.result == 'skipped' } as Integer
++    }
++}
++
++// operatorNs: the namespace of the test's operator, or '' to find it.
++void collectDebugLogs(String testName, String clusterSuffix, String operatorNs) {
+     try {
+         sh """
+             export KUBECONFIG=/tmp/${CLUSTER_NAME}-${clusterSuffix}
+@@ -465,6 +748,9 @@ void collectDebugLogs(String testName, String clusterSuffix) {
+                 if [ -f "\$PYTEST_NAMESPACE_FILE" ]; then
+                     NAMESPACE=\$(cat "\$PYTEST_NAMESPACE_FILE" | tail -1)
+                 fi
++                if [ -z "\$NAMESPACE" ]; then
++                    NAMESPACE=\$(kubectl get namespaces --no-headers 2>/dev/null | awk '{print \$1}' | grep -E '^${testName}-[0-9a-f]+\$' | head -1)
++                fi
+                 if [ -z "\$NAMESPACE" ]; then
+                     NAMESPACE=\$(kubectl get namespaces --no-headers 2>/dev/null | awk '{print \$1}' | grep -vE '^kube-|^default\$|^gke-|^gmp-' | head -1)
+                 fi
+@@ -500,7 +786,10 @@ void collectDebugLogs(String testName, String clusterSuffix) {
+ 
+                     echo ""
+                     echo "=== Operator Logs (last 100 lines) ==="
+-                    OPERATOR_NS=\$(kubectl get deployments --all-namespaces 2>/dev/null | grep percona-server-mongodb-operator | awk '{print \$1}' | head -1)
++                    OPERATOR_NS='${operatorNs}'
++                    if [ -z "\$OPERATOR_NS" ]; then
++                        OPERATOR_NS=\$(kubectl get deployments --all-namespaces 2>/dev/null | grep percona-server-mongodb-operator | awk '{print \$1}' | head -1)
++                    fi
+                     if [ -n "\$OPERATOR_NS" ]; then
+                         OPERATOR_POD=\$(kubectl get pods -n "\$OPERATOR_NS" -l name=percona-server-mongodb-operator -o name 2>/dev/null | head -1)
+                         if [ -n "\$OPERATOR_POD" ]; then
+@@ -522,6 +811,12 @@ void collectDebugLogs(String testName, String clusterSuffix) {
+ }
+ 
+ void runTest(Integer TEST_ID) {
++    runTest(TEST_ID, '', '', true)
++}
++
++// slotExports: shell exports for a test that shares the cluster (runSlotTest).
++// failBuild: false when the caller decides the build result, after a possible retry.
++void runTest(Integer TEST_ID, String slotExports, String operatorNs, Boolean failBuild) {
+     def testName = tests[TEST_ID]["name"]
+     def clusterSuffix = tests[TEST_ID]["cluster"]
+     def timeStart = new Date().getTime()
+@@ -540,6 +835,7 @@ void runTest(Integer TEST_ID) {
+                 export GCP_PROJECT=\$GCP_PROJECT
+                 export GCS_WI_SERVICE_ACCOUNT=percona-psmdb-operator-wi@\$GCP_PROJECT.iam.gserviceaccount.com
+                 export PATH="\$HOME/.local/bin:\$PATH"
++                ${slotExports}
+                 mkdir -p e2e-tests/logs
+                 bash -o pipefail <<BASH
+                 {
+@@ -560,9 +856,11 @@ BASH
+         if (timedOut) {
+             long elapsedMin = ((long)(new Date().getTime() - timeStart)).intdiv(60000)
+             echo "Test $testName timed out after ${elapsedMin} minutes!"
+-            collectDebugLogs(testName, clusterSuffix)
++            collectDebugLogs(testName, clusterSuffix, operatorNs)
+             tests[TEST_ID]["result"] = "error"
+-            currentBuild.result = 'FAILURE'
++            if (failBuild) {
++                currentBuild.result = 'FAILURE'
++            }
+         } else {
+             echo "Test $testName was interrupted (build aborted/superseded)!"
+             throw exc
+@@ -576,14 +874,16 @@ BASH
+         long elapsedMin = ((long)(new Date().getTime() - timeStart)).intdiv(60000)
+         if (exc.message?.contains('exit code 143')) {
+             echo "Test $testName was terminated (exit 143) after ${elapsedMin} minutes - treating as timeout/error!"
+-            collectDebugLogs(testName, clusterSuffix)
++            collectDebugLogs(testName, clusterSuffix, operatorNs)
+             tests[TEST_ID]["result"] = "error"
+         } else {
+             echo "Test $testName has failed after ${elapsedMin} minutes!"
+-            collectDebugLogs(testName, clusterSuffix)
++            collectDebugLogs(testName, clusterSuffix, operatorNs)
+             tests[TEST_ID]["result"] = "failure"
+         }
+-        currentBuild.result = 'FAILURE'
++        if (failBuild) {
++            currentBuild.result = 'FAILURE'
++        }
+     }
+     finally {
+         def timeStop = new Date().getTime()
+diff --git a/e2e-tests/AGENTS.md b/e2e-tests/AGENTS.md
+index 58b7db132..e650b8e4c 100644
+--- a/e2e-tests/AGENTS.md
++++ b/e2e-tests/AGENTS.md
+@@ -19,6 +19,17 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. These rules cover
+   `uv run e2e-tests/select_tests.py list --suite pr`. A test directory that is
+   not in `tests.yaml` never runs in CI. Leaving it out is right only for a test
+   that needs special infrastructure; say so in the PR.
++- CI can run several tests on one cluster. A test that changes anything outside
++  its own namespaces (CRDs, cert-manager, Vault, ClusterRoles, nodes,
++  StorageClasses) needs `ownCluster: true` or `locks: [...]` in `tests.yaml`;
++  the notes above `tests:` explain both. `uv run e2e-tests/select_tests.py
++  check-placement` prints the tag a test needs, and a PR check runs it.
++- The check finds cluster-wide actions by pattern, including helper names such
++  as `deploy_cert_manager`. A new helper in `functions` or `lib/` that changes
++  anything outside the test namespace needs a matching rule in
++  `PLACEMENT_RULES` (`select_tests.py`) in the same PR.
++- Many tests run at the same time on one CI machine. Write local files into a
++  `mktemp -d` directory, never to a fixed path such as `/tmp/s3-cert.pem`.
+ 
+ ## Running locally
+ 
+diff --git a/e2e-tests/clustersync/test_clustersync.py b/e2e-tests/clustersync/test_clustersync.py
+index 793b8616c..f0eaee92a 100755
+--- a/e2e-tests/clustersync/test_clustersync.py
++++ b/e2e-tests/clustersync/test_clustersync.py
+@@ -372,9 +372,8 @@ class TestClusterSync:
+         ).replace("NAME_SPACE", config.namespace)
+         kubectl_bin("apply", "-f", "-", input_data=manifest)
+ 
+-        kubectl_bin(
+-            "wait", "--for=condition=Available", "--timeout=5m", f"deployment/{PCSM_DEPLOYMENT}"
+-        )
++        # Polls: `kubectl wait` fails at once when the operator has not created the deployment yet.
++        wait_deployment_ready(PCSM_DEPLOYMENT, 1)
+         wait_pcsm_state("running", 600)
+ 
+     @pytest.mark.dependency(depends=["TestClusterSync::test_start_clustersync"])
+diff --git a/e2e-tests/conftest.py b/e2e-tests/conftest.py
+index 469568e15..93ddcdfce 100644
+--- a/e2e-tests/conftest.py
++++ b/e2e-tests/conftest.py
+@@ -483,7 +483,7 @@ def create_infra(
+         # Namespaced: operator lives in the test namespace, which must exist first.
+         if operator_ns:
+             create_namespace(operator_ns)
+-            deploy_operator(test_paths["test_dir"], test_paths["src_dir"])
++            deploy_operator(test_paths["test_dir"], test_paths["src_dir"], namespace)
+             create_namespace(namespace)
+         else:
+             create_namespace(namespace)
+diff --git a/e2e-tests/demand-backup-logical-minio-native-tls/run b/e2e-tests/demand-backup-logical-minio-native-tls/run
+index d46ba2988..052881cdd 100755
+--- a/e2e-tests/demand-backup-logical-minio-native-tls/run
++++ b/e2e-tests/demand-backup-logical-minio-native-tls/run
+@@ -50,18 +50,20 @@ EOF
+ kubectl_bin wait --for=condition=Ready certificate/s3-cert \
+   -n ${namespace} --timeout=120s
+ 
++# Not a fixed /tmp path: other tests run at the same time on the same machine.
++cert_dir=$(mktemp -d)
+ kubectl_bin get secret s3-tls-temp -n ${namespace} \
+-  -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/s3-cert.pem
++  -o jsonpath='{.data.tls\.crt}' | base64 -d > "${cert_dir}/s3-cert.pem"
+ 
+ kubectl_bin get secret s3-tls-temp -n ${namespace} \
+-  -o jsonpath='{.data.tls\.key}' | base64 -d > /tmp/s3-key.pem
++  -o jsonpath='{.data.tls\.key}' | base64 -d > "${cert_dir}/s3-key.pem"
+ 
+ kubectl_bin create secret tls s3-tls -n ${namespace} \
+-  --cert=/tmp/s3-cert.pem \
+-  --key=/tmp/s3-key.pem
++  --cert="${cert_dir}/s3-cert.pem" \
++  --key="${cert_dir}/s3-key.pem"
+ 
+ kubectl_bin create secret generic s3-ca-bundle -n ${namespace} \
+-  --from-file=ca.crt=/tmp/s3-cert.pem
++  --from-file=ca.crt="${cert_dir}/s3-cert.pem"
+ 
+ desc 'Deploy SeaweedFS with TLS'
+ deploy_s3_storage s3-tls
+@@ -129,7 +131,7 @@ wait_restore "${backup_name_single}" "${cluster}"
+ 
+ compare_mongo_cmd "find" "myApp:myPass@${cluster}-rs0.${namespace}" "" "" "myApp" "test" "" "true"
+ 
+-rm -f /tmp/s3-cert.pem /tmp/s3-key.pem
++rm -rf "${cert_dir}"
+ 
+ destroy "${namespace}"
+ 
+diff --git a/e2e-tests/demand-backup-physical-minio-native-tls/run b/e2e-tests/demand-backup-physical-minio-native-tls/run
+index 91381e5c4..c9e64ba38 100755
+--- a/e2e-tests/demand-backup-physical-minio-native-tls/run
++++ b/e2e-tests/demand-backup-physical-minio-native-tls/run
+@@ -54,11 +54,13 @@ EOF
+ kubectl_bin wait --for=condition=Ready certificate/s3-cert \
+   -n ${namespace} --timeout=120s
+ 
++# Not a fixed /tmp path: other tests run at the same time on the same machine.
++cert_dir=$(mktemp -d)
+ kubectl_bin get secret s3-tls -n ${namespace} \
+-  -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/s3-cert.pem
++  -o jsonpath='{.data.tls\.crt}' | base64 -d > "${cert_dir}/s3-cert.pem"
+ 
+ kubectl_bin create secret generic s3-ca-bundle -n ${namespace} \
+-  --from-file=ca.crt=/tmp/s3-cert.pem
++  --from-file=ca.crt="${cert_dir}/s3-cert.pem"
+ 
+ desc 'Deploy first SeaweedFS instance with TLS'
+ deploy_s3_storage s3-tls
+@@ -129,10 +131,10 @@ kubectl_bin wait --for=condition=Ready certificate/secondary-s3-cert \
+   -n ${namespace} --timeout=120s
+ 
+ kubectl_bin get secret secondary-s3-tls -n ${namespace} \
+-  -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/secondary-s3-cert.pem
++  -o jsonpath='{.data.tls\.crt}' | base64 -d > "${cert_dir}/secondary-s3-cert.pem"
+ 
+ kubectl_bin create secret generic secondary-s3-ca-bundle -n ${namespace} \
+-  --from-file=ca.crt=/tmp/secondary-s3-cert.pem
++  --from-file=ca.crt="${cert_dir}/secondary-s3-cert.pem"
+ 
+ deploy_s3_storage "secondary-s3-tls" "secondary-s3-storage"
+ 
+@@ -197,7 +199,7 @@ run_mongo_tls \
+ run_restore ${backup_name_single}
+ run_recovery_check ${backup_name_single} "" "" "true"
+ 
+-rm -f /tmp/s3-cert.pem /tmp/secondary-s3-cert.pem
++rm -rf "${cert_dir}"
+ 
+ destroy "${namespace}"
+ 
+diff --git a/e2e-tests/functions b/e2e-tests/functions
+index d87a3947f..7368e5220 100755
+--- a/e2e-tests/functions
++++ b/e2e-tests/functions
+@@ -697,12 +697,32 @@ wait_restore() {
+ 	fi
+ }
+ 
++# SHARED_CLUSTER=1 means other tests run on the same cluster at the same time. A cluster-wide
++# operator then gets a ClusterRole and ClusterRoleBinding named after OPERATOR_NS and watches
++# only the test namespace, so each test has its own operator.
++shared_cluster_rbac() {
++	if [[ ${SHARED_CLUSTER} != 1 || -z ${OPERATOR_NS} ]]; then
++		cat
++		return
++	fi
++	yq eval '
++		(select(.kind == "ClusterRole" or .kind == "ClusterRoleBinding") | .metadata.name) |= . + "-'"${OPERATOR_NS}"'" |
++		(select(.kind == "ClusterRoleBinding") | .roleRef.name) |= . + "-'"${OPERATOR_NS}"'"' -
++}
++
++operator_watch_namespace() {
++	if [[ ${SHARED_CLUSTER} == 1 ]]; then
++		echo "${namespace}"
++	fi
++}
++
+ apply_rbac() {
+ 	local operator_namespace=${OPERATOR_NS:-'psmdb-operator'}
+ 	local rbac=${1:-'rbac'}
+ 
+ 	cat ${src_dir}/deploy/${rbac}.yaml \
+ 		| sed -e "s^namespace: .*^namespace: $operator_namespace^" \
++		| shared_cluster_rbac \
+ 		| kubectl_bin apply ${OPERATOR_NS:+-n $OPERATOR_NS} -f -
+ }
+ 
+@@ -722,7 +742,8 @@ deploy_operator() {
+ 		yq eval '
+ 			(.spec.template.spec.containers[].image = "'${IMAGE}'") |
+ 			((.. | select(.[] == "DISABLE_TELEMETRY")) |= .value="true") |
+-			((.. | select(.[] == "LOG_LEVEL")) |= .value="DEBUG")' ${src_dir}/deploy/cw-operator.yaml \
++			((.. | select(.[] == "LOG_LEVEL")) |= .value="DEBUG") |
++			((.. | select(.[] == "WATCH_NAMESPACE")) |= .value="'"$(operator_watch_namespace)"'")' ${src_dir}/deploy/cw-operator.yaml \
+ 			| add_arch_to_podspecs - \
+ 			| kubectl_bin apply ${OPERATOR_NS:+-n $OPERATOR_NS} -f -
+ 	else
+diff --git a/e2e-tests/lib/operator.py b/e2e-tests/lib/operator.py
+index a02767207..79d410087 100644
+--- a/e2e-tests/lib/operator.py
++++ b/e2e-tests/lib/operator.py
+@@ -44,8 +44,8 @@ def _remove_instance_finalizers(resource_kind: str) -> None:
+ 
+ 
+ @step("Deploy the operator")
+-def deploy_operator(test_dir: str, src_dir: str) -> None:
+-    """Deploy the operator"""
++def deploy_operator(test_dir: str, src_dir: str, watch_namespace: str = "") -> None:
++    """Deploy the operator. watch_namespace is the test namespace, used with SHARED_CLUSTER=1."""
+     logger.info("Start PSMDB operator")
+     prefix = "cw-" if os.environ.get("OPERATOR_NS") else ""
+ 
+@@ -70,6 +70,8 @@ def deploy_operator(test_dir: str, src_dir: str) -> None:
+                 env_vars["DISABLE_TELEMETRY"]["value"] = "true"
+             if "LOG_LEVEL" in env_vars:
+                 env_vars["LOG_LEVEL"]["value"] = "DEBUG"
++            if "WATCH_NAMESPACE" in env_vars and prefix and _shared_cluster_operator():
++                env_vars["WATCH_NAMESPACE"]["value"] = watch_namespace
+ 
+     yaml_content = yaml.dump(data, default_flow_style=False)
+     kubectl_bin("apply", "-f", "-", input_data=yaml_content)
+@@ -121,10 +123,26 @@ def apply_rbac(src_dir: str, rbac: str = "rbac") -> None:
+         r"^(\s*)namespace:\s*.*$", rf"\1namespace: {operator_ns}", yaml_content, flags=re.MULTILINE
+     )
+ 
++    if _shared_cluster_operator():
++        docs = [doc for doc in yaml.safe_load_all(modified_yaml) if doc]
++        for doc in docs:
++            if doc["kind"] in ("ClusterRole", "ClusterRoleBinding"):
++                doc["metadata"]["name"] += f"-{operator_ns}"
++            if doc["kind"] == "ClusterRoleBinding":
++                doc["roleRef"]["name"] += f"-{operator_ns}"
++        modified_yaml = yaml.safe_dump_all(docs)
++
+     ns_flag = ["-n", operator_ns] if os.getenv("OPERATOR_NS") else []
+     kubectl_bin("apply", *ns_flag, "-f", "-", input_data=modified_yaml)
+ 
+ 
++def _shared_cluster_operator() -> bool:
++    """SHARED_CLUSTER=1: other tests run on the same cluster at the same time. A cluster-wide
++    operator then gets a ClusterRole and ClusterRoleBinding named after OPERATOR_NS and watches
++    only the test namespace, so each test has its own operator."""
++    return os.getenv("SHARED_CLUSTER") == "1" and bool(os.getenv("OPERATOR_NS"))
++
++
+ def delete_crd_rbac(src_dir: Path) -> None:
+     logger.info("Deleting old CRDs and RBACs")
+     crd_path = (src_dir / "deploy" / "crd.yaml").resolve()
+diff --git a/e2e-tests/select_tests.py b/e2e-tests/select_tests.py
+index 597d397c4..c3fb3c352 100644
+--- a/e2e-tests/select_tests.py
++++ b/e2e-tests/select_tests.py
+@@ -12,13 +12,17 @@ Examples:
+       --operator-mode cluster-wide --mongo-version 8.0
+   uv run e2e-tests/select_tests.py list --suite pr --group backup
+   uv run e2e-tests/select_tests.py list --suite pr -o csv
++  uv run e2e-tests/select_tests.py placement
++  uv run e2e-tests/select_tests.py check-placement
+ """
+ 
+ from __future__ import annotations
+ 
+ import argparse
+ import json
++import re
+ import sys
++from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any
+ 
+@@ -27,6 +31,101 @@ import yaml
+ E2E_ROOT = Path(__file__).resolve().parent
+ TESTS_YAML = E2E_ROOT / "tests.yaml"
+ 
++OWN_CLUSTER = "ownCluster"
++
++
++@dataclass(frozen=True)
++class PlacementRule:
++    """Something a test does that every other test on the same cluster can see.
++
++    `needs` is OWN_CLUSTER (the test runs alone on a cluster) or a lock name (tests with the
++    same lock run one at a time on a cluster, next to tests without it).
++    """
++
++    name: str
++    pattern: re.Pattern[str]
++    needs: str
++    why: str
++
++
++def _rule(name: str, pattern: str, needs: str, why: str) -> PlacementRule:
++    return PlacementRule(name, re.compile(pattern, re.MULTILINE), needs, why)
++
++
++# Checked against every file of a test directory except compare/. A match without the tag in
++# tests.yaml fails `check-placement`. ownCluster satisfies every rule.
++PLACEMENT_RULES = [
++    _rule(
++        "chaos-mesh",
++        r"deploy_chaos_mesh|chaos_mesh",
++        OWN_CLUSTER,
++        "chaos-mesh installs cluster-wide webhooks and daemons, and its teardown removes them",
++    ),
++    _rule(
++        "crd",
++        r"delete_crd|delete crd|/crd\.yaml|^kind: CustomResourceDefinition",
++        OWN_CLUSTER,
++        "replaces or deletes a CRD, which every test on the cluster uses",
++    ),
++    _rule(
++        "released-operator",
++        r"\bGIT_TAG\b",
++        OWN_CLUSTER,
++        "deploys a released operator, with that release's CRD",
++    ),
++    _rule(
++        "default-storageclass",
++        r"is-default-class=true|annotate storageclass",
++        OWN_CLUSTER,
++        "changes the default StorageClass for every new PVC",
++    ),
++    _rule(
++        "admission-webhook",
++        r"^kind: (Mutating|Validating)WebhookConfiguration",
++        OWN_CLUSTER,
++        "an admission webhook acts on objects in every namespace",
++    ),
++    _rule(
++        "vpa",
++        r"install_vpa_crd|vpa-v1-crd|goldilocks",
++        OWN_CLUSTER,
++        "installs the cluster-wide VerticalPodAutoscaler CRD (and for Goldilocks the VPA "
++        "recommender), which the operator watches in every namespace",
++    ),
++    _rule(
++        "cert-manager",
++        r"deploy_cert_manager|cert_manager|^kind: ClusterIssuer",
++        OWN_CLUSTER,
++        "with cert-manager installed the operator issues every test's certificates through it; "
++        "other tests run without it, as in serial runs",
++    ),
++    _rule(
++        "vault",
++        r"deploy_vault|destroy_vault",
++        "vault",
++        "the Vault chart creates cluster-scoped RBAC and a webhook named after the release",
++    ),
++    _rule(
++        "cluster-rbac",
++        r"(create|delete|patch|edit|replace) (clusterrole|clusterrolebinding)\b"
++        r"|clusterrole/|^kind: (ClusterRole|ClusterRoleBinding)$",
++        "cluster-rbac",
++        "creates, changes or deletes ClusterRoles or ClusterRoleBindings",
++    ),
++    _rule(
++        "nodes",
++        r"(label|taint|cordon|uncordon|drain|annotate) nodes?\b",
++        "nodes",
++        "changes labels, taints or scheduling of shared nodes",
++    ),
++    _rule(
++        "storageclass",
++        r"^kind: StorageClass",
++        "storageclass",
++        "creates a cluster-scoped StorageClass",
++    ),
++]
++
+ EXAMPLES = """\
+ examples:
+   # Full PR suite
+@@ -235,6 +334,103 @@ def cmd_list(args: argparse.Namespace) -> int:
+     return 0
+ 
+ 
++def placement_of(meta: dict[str, Any]) -> tuple[bool, list[str]]:
++    return bool(meta.get(OWN_CLUSTER, False)), list(meta.get("locks") or [])
++
++
++def cmd_placement(args: argparse.Namespace) -> int:
++    """Print the tests that cannot share a cluster freely, for the CI runner."""
++    all_tests, _, _ = load_context()
++    out: dict[str, dict[str, Any]] = {}
++    for name in sorted(all_tests):
++        own, locks = placement_of(all_tests[name] or {})
++        if own or locks:
++            out[name] = {OWN_CLUSTER: own, "locks": locks}
++    json.dump(out, sys.stdout, indent=2 if args.pretty else None)
++    print()
++    return 0
++
++
++def test_files(test_dir: Path) -> list[Path]:
++    """Files a test runs or applies: everything except expected objects and caches."""
++    skip = {"compare", "__pycache__"}
++    return sorted(
++        path
++        for path in test_dir.rglob("*")
++        if path.is_file() and not skip.intersection(path.relative_to(test_dir).parts)
++    )
++
++
++def placement_findings(test_dir: Path) -> dict[str, str]:
++    """Map each placement rule a test triggers to the first matching file:line."""
++    findings: dict[str, str] = {}
++    for path in test_files(test_dir):
++        try:
++            text = path.read_text()
++        except (OSError, UnicodeDecodeError):
++            continue
++        for rule in PLACEMENT_RULES:
++            if rule.name in findings:
++                continue
++            match = rule.pattern.search(text)
++            if match:
++                line = text.count("\n", 0, match.start()) + 1
++                findings[rule.name] = f"{path.relative_to(E2E_ROOT)}:{line}"
++    return findings
++
++
++def placement_errors(all_tests: dict[str, Any]) -> list[str]:
++    rules = {rule.name: rule for rule in PLACEMENT_RULES}
++    errors: list[str] = []
++    for name in sorted(all_tests):
++        meta = all_tests[name] or {}
++        own = meta.get(OWN_CLUSTER, False)
++        locks = meta.get("locks") or []
++        if not isinstance(own, bool):
++            errors.append(f"{name}: {OWN_CLUSTER} must be true or false")
++            continue
++        if not isinstance(locks, list) or not all(isinstance(lock, str) for lock in locks):
++            errors.append(f"{name}: locks must be a list of names")
++            continue
++        if own and locks:
++            errors.append(f"{name}: {OWN_CLUSTER} already runs the test alone, drop locks")
++        test_dir = E2E_ROOT / name
++        if own or not test_dir.is_dir():
++            continue
++        missing = [
++            (rules[rule_name], where)
++            for rule_name, where in placement_findings(test_dir).items()
++            if rules[rule_name].needs not in locks
++        ]
++        if not missing:
++            continue
++        if any(rule.needs == OWN_CLUSTER for rule, _ in missing):
++            tag = f"{OWN_CLUSTER}: true"
++        else:
++            wanted = sorted(set(locks) | {rule.needs for rule, _ in missing})
++            tag = f"locks: [{', '.join(wanted)}]"
++        reasons = "; ".join(f"{rule.why} ({where})" for rule, where in missing)
++        errors.append(f"{name}: needs `{tag}`: {reasons}")
++    return errors
++
++
++def cmd_check_placement(args: argparse.Namespace) -> int:
++    """Fail when a test does something cluster-wide without the matching tag in tests.yaml."""
++    all_tests, _, _ = load_context()
++    errors = placement_errors(all_tests)
++    for error in errors:
++        print(error, file=sys.stderr)
++    if errors:
++        print(
++            f"\n{len(errors)} placement problem(s) in {TESTS_YAML.name}. "
++            "See the placement notes at the top of tests.yaml.",
++            file=sys.stderr,
++        )
++        return 1
++    print(f"placement OK for {len(all_tests)} tests")
++    return 0
++
++
+ def build_parser() -> argparse.ArgumentParser:
+     # Load meta early so --help shows known suites/platforms/groups.
+     try:
+@@ -260,6 +456,24 @@ def build_parser() -> argparse.ArgumentParser:
+     add_output_args(p_list)
+     p_list.set_defaults(func=cmd_list)
+ 
++    p_placement = sub.add_parser(
++        "placement",
++        help="Print tests that need their own cluster or a lock, as JSON.",
++        description=(
++            "Print {test: {ownCluster, locks}} for every test that cannot share a cluster "
++            "freely. The CI runner reads it when it runs several tests per cluster."
++        ),
++    )
++    p_placement.add_argument("--pretty", action="store_true", help="Indent the JSON.")
++    p_placement.set_defaults(func=cmd_placement)
++
++    p_check = sub.add_parser(
++        "check-placement",
++        help="Check that tests making cluster-wide changes are tagged in tests.yaml.",
++        description="Exit 1 when a test matches a placement rule without the matching tag.",
++    )
++    p_check.set_defaults(func=cmd_check_placement)
++
+     return parser
+ 
+ 
+diff --git a/e2e-tests/tests.yaml b/e2e-tests/tests.yaml
+index 3a60be31a..0bf7f1016 100644
+--- a/e2e-tests/tests.yaml
++++ b/e2e-tests/tests.yaml
+@@ -62,11 +62,23 @@ mongoVersionSkips:
+ 
+ # suites: pr, release, minikube, distro, backups
+ # groups: backup, chaos, core, monitoring, networking, pitr, security, sharding, storage, tls, upgrade, users
++#
++# Placement, for CI runs with several tests on one cluster. A test without these fields shares
++# the cluster with any other test, so it must touch only its own namespaces.
++#   ownCluster: true   the test changes something every test on the cluster uses (CRDs, a
++#                      released operator, chaos-mesh, the default StorageClass, cert-manager:
++#                      with it installed the operator issues all certificates through it).
++#                      It runs alone.
++#   locks: [name]      the test changes a cluster-wide resource that other tests with the same
++#                      lock also change (vault, cluster-rbac, nodes, storageclass).
++#                      Tests with the same lock run one at a time per cluster, next to the rest.
++# `uv run e2e-tests/select_tests.py check-placement` finds tests that need a tag and prints it.
+ tests:
+   arbiter:
+     suites: [pr, release, minikube, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [core]
++    ownCluster: true
+ 
+   balancer:
+     suites: [pr, release, distro]
+@@ -77,6 +89,7 @@ tests:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [core, tls]
++    ownCluster: true
+ 
+   clustersync:
+     suites: [pr, release]
+@@ -102,6 +115,7 @@ tests:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [tls]
++    ownCluster: true
+ 
+   custom-users-roles:
+     suites: [pr, release, distro]
+@@ -117,16 +131,19 @@ tests:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [security, backup, sharding]
++    locks: [vault]
+ 
+   data-sharded:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [sharding, tls]
++    ownCluster: true
+ 
+   default-cr:
+     suites: [release, minikube, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [core]
++    ownCluster: true
+ 
+   demand-backup:
+     suites: [pr, release, minikube, backups, distro]
+@@ -147,6 +164,7 @@ tests:
+     suites: [pr, release, backups]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [backup, storage]
++    ownCluster: true
+ 
+   demand-backup-gcs-workload-identity:
+     suites: [pr, release]
+@@ -222,6 +240,7 @@ tests:
+     suites: [pr, release, backups, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [backup, tls]
++    ownCluster: true
+ 
+   demand-backup-physical-aws:
+     suites: [pr, release, minikube, backups, distro]
+@@ -252,6 +271,7 @@ tests:
+     suites: [pr, release, backups]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [backup, tls]
++    ownCluster: true
+ 
+   demand-backup-physical-oci:
+     suites: [pr, release, backups, distro]
+@@ -327,6 +347,7 @@ tests:
+     suites: [pr, release, backups, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [backup, security]
++    locks: [vault]
+ 
+   disabled-auth:
+     suites: [pr, release]
+@@ -372,6 +393,7 @@ tests:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [users, security, tls]
++    ownCluster: true
+ 
+   limits:
+     suites: [pr, release, minikube]
+@@ -407,6 +429,7 @@ tests:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [monitoring]
++    ownCluster: true
+ 
+   multi-cluster-service:
+     suites: [pr, release]
+@@ -422,6 +445,7 @@ tests:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [core]
++    ownCluster: true
+ 
+   one-pod:
+     suites: [pr, release, minikube, distro]
+@@ -432,6 +456,7 @@ tests:
+     suites: [pr, release, minikube]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [chaos]
++    ownCluster: true
+ 
+   pitr:
+     suites: [pr, release, minikube, distro]
+@@ -467,31 +492,37 @@ tests:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [storage]
++    locks: [storageclass]
+ 
+   pvc-auto-resize-mongos:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [storage]
++    locks: [storageclass]
+ 
+   pvc-resize:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [storage]
++    locks: [storageclass]
+ 
+   pvc-shrink:
+     suites: [pr, release]
+     operatorModes: [namespaced]
+     groups: [storage]
++    locks: [storageclass]
+ 
+   pvc-shrink-sharded:
+     suites: [pr, release]
+     operatorModes: [namespaced]
+     groups: [storage, sharding]
++    locks: [storageclass]
+ 
+   pvc-shrink-mongos-log:
+     suites: [pr, release]
+     operatorModes: [namespaced]
+     groups: [storage, sharding]
++    locks: [storageclass]
+ 
+   recover-no-primary:
+     suites: [pr, release, distro]
+@@ -527,21 +558,25 @@ tests:
+     suites: [pr, release, minikube, backups]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [backup]
++    locks: [nodes]
+ 
+   security-context:
+     suites: [pr, release, minikube]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [security]
++    locks: [cluster-rbac]
+ 
+   self-healing-chaos:
+     suites: [pr, release, minikube]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [chaos]
++    ownCluster: true
+ 
+   service-per-pod:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [networking]
++    ownCluster: true
+ 
+   serviceless-external-nodes:
+     suites: [pr, release]
+@@ -557,11 +592,13 @@ tests:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [networking, tls]
++    ownCluster: true
+ 
+   split-horizon-manual-tls:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [networking, tls]
++    ownCluster: true
+ 
+   stable-resource-version:
+     suites: [pr, release]
+@@ -572,26 +609,31 @@ tests:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [storage, tls]
++    ownCluster: true
+ 
+   tls-clusterissuer-cert-manager:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide]
+     groups: [tls]
++    ownCluster: true
+ 
+   tls-issue-cert-manager:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [tls]
++    ownCluster: true
+ 
+   tls-issue-cert-manager-renew:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [tls]
++    ownCluster: true
+ 
+   tls-service-per-pod:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [networking, tls]
++    ownCluster: true
+ 
+   unsafe-psa:
+     suites: [pr, release]
+@@ -602,6 +644,7 @@ tests:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [upgrade]
++    ownCluster: true
+ 
+   upgrade-consistency:
+     suites: [pr, release, minikube]
+@@ -612,16 +655,19 @@ tests:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [upgrade, sharding, tls]
++    ownCluster: true
+ 
+   upgrade-partial-backup:
+     suites: [pr, release, backups]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [upgrade, backup]
++    ownCluster: true
+ 
+   upgrade-sharded:
+     suites: [pr, release, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [upgrade, sharding]
++    ownCluster: true
+ 
+   users:
+     suites: [pr, release, minikube, distro]
+@@ -632,6 +678,7 @@ tests:
+     suites: [pr, release, minikube, distro]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [users, security]
++    locks: [vault]
+ 
+   vector-search:
+     suites: [pr, release]
+@@ -647,6 +694,7 @@ tests:
+     suites: [pr, release, minikube]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [core]
++    ownCluster: true
+ 
+   vpa:
+     # Cluster-wide only: test_two_namespaces_do_not_interfere needs the operator
+@@ -654,6 +702,7 @@ tests:
+     suites: [pr, release]
+     operatorModes: [cluster-wide]
+     groups: [core]
++    ownCluster: true
+ 
+   vpa-inplace:
+     # The one VPA suite kept in both operator modes. No VPA logic branches on
+@@ -664,16 +713,19 @@ tests:
+     suites: [pr, release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [core]
++    ownCluster: true
+ 
+   vpa-inplace-sharded:
+     suites: [pr, release]
+     operatorModes: [cluster-wide]
+     groups: [core, sharding]
++    ownCluster: true
+ 
+   vpa-goldilocks:
+     suites: [release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [core]
++    ownCluster: true
+ 
+   vpa-sharded:
+     # Release only: ~18m per run, and the component matrix it covers is also
+@@ -682,4 +734,5 @@ tests:
+     suites: [release]
+     operatorModes: [cluster-wide, namespaced]
+     groups: [core, sharding]
++    ownCluster: true
+ 

@@ -347,6 +347,7 @@ yq eval '(.spec | select(.image == null)).image = "'"$IMAGE_MONGOD"'"' "$test_di
 	| yq eval '(.spec | select(has("initImage"))).initImage = "'"$IMAGE"'"' - \
 	| yq eval '(.spec | select(has("backup"))).backup.image = "'"$IMAGE_BACKUP"'"' - \
 	| yq eval '.spec.upgradeOptions.apply = "Never"' - \
+	| add_arch_to_psmdb - \
 	| kubectl_bin apply -f -
 
 wait_for_running $cluster-rs0 3

@@ -53,7 +53,7 @@ def _nested(node: Any, path: tuple[str, ...]) -> dict[str, Any] | None:
 def _patch_psmdb(spec: dict[str, Any]) -> None:
     for replset in spec.get("replsets") or []:
         add_arch_scheduling(replset)
-        for component in ("arbiter", "nonvoting", "hidden"):
+        for component in ("arbiter", "nonvoting", "hidden", "search"):
             if replset.get(component) is not None:
                 add_arch_scheduling(replset[component])
 
@@ -61,6 +61,9 @@ def _patch_psmdb(spec: dict[str, Any]) -> None:
     for component in ("configsvrReplSet", "mongos"):
         if sharding.get(component) is not None:
             add_arch_scheduling(sharding[component])
+
+    if spec.get("search") is not None:
+        add_arch_scheduling(spec["search"])
 
 
 def _patch_doc(doc: dict[str, Any]) -> bool:
