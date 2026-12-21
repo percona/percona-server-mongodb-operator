@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -73,10 +72,11 @@ func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 }
 
 // TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized covers a
-// bootstrap that created clusterAdmin and then failed on another user. The
-// next reconcile can log in as clusterAdmin, but must still fail instead of
-// marking the replset initialized without that user, also while a restore of
-// the cluster is running.
+// bootstrap that failed on a missing system user. When the next reconcile can
+// log in as clusterAdmin (for example, after a failed CreateUser of a later
+// user), it must still fail instead of marking the replset initialized without
+// that user, also while a restore of the cluster is running. A failed check
+// writes no users.
 func TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized(t *testing.T) {
 	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
 
@@ -103,14 +103,14 @@ func TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized(t *testing.
 
 			_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
 			require.ErrorIs(t, err, errCredentialsNotFound)
-			require.Contains(t, createdUsers(users), "clusterAdmin")
+			require.Empty(t, createdUsers(users))
 
 			provider.clusterAdminErr = nil
 			if tt.restore != nil {
 				rst := &psmdbv1.PerconaServerMongoDBRestore{
-					ObjectMeta: metav1.ObjectMeta{Name: "restore", Namespace: cr.Namespace},
-					Spec:       psmdbv1.PerconaServerMongoDBRestoreSpec{ClusterName: cr.Name},
-					Status:     *tt.restore,
+					Name: "restore", Namespace: cr.Namespace,
+					Spec:   psmdbv1.PerconaServerMongoDBRestoreSpec{ClusterName: cr.Name},
+					Status: *tt.restore,
 				}
 				require.NoError(t, r.client.Create(t.Context(), rst))
 				running, err := r.isRestoreRunning(t.Context(), cr)
@@ -123,6 +123,55 @@ func TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized(t *testing.
 			assert.Contains(t, err.Error(), string(psmdbv1.RoleBackup))
 			assert.False(t, cr.Status.Replsets[rs.Name].Initialized, "initialized must stay false")
 			assert.False(t, hasInitCondition(cr, rs.Name))
+			assert.Empty(t, createdUsers(users))
+		})
+	}
+}
+
+// TestReconcileClusterBootstrapDuringRestoreWritesNothing checks that a
+// replset that is not marked initialized only checks the system user
+// credentials while a restore is running. A logical restore swaps users and
+// roles in admin, so the operator must not connect as userAdmin then.
+func TestReconcileClusterBootstrapDuringRestoreWritesNothing(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	tests := map[string]struct {
+		removeInternal  []string
+		wantErrIs       error
+		wantInitialized bool
+	}{
+		"complete credentials mark the replset initialized": {
+			wantInitialized: true,
+		},
+		"missing credentials keep the replset uninitialized": {
+			removeInternal: roleKeys(psmdbv1.RoleBackup),
+			wantErrIs:      errCredentialsNotFound,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			userAdminErr := errors.New("userAdmin client requested")
+			provider := &initMongoClientProvider{userAdminErr: userAdminErr}
+			r, cr, rs := setupReplsetInitTest(t, provider, &replsetInitExecRecorder{})
+			removeSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), tt.removeInternal...)
+			require.NoError(t, r.client.Create(t.Context(), &psmdbv1.PerconaServerMongoDBRestore{
+				Name: "restore", Namespace: cr.Namespace,
+				Spec:   psmdbv1.PerconaServerMongoDBRestoreSpec{ClusterName: cr.Name},
+				Status: psmdbv1.PerconaServerMongoDBRestoreStatus{State: psmdbv1.RestoreStateRunning},
+			}))
+
+			_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
+			require.NotErrorIs(t, err, userAdminErr, "no userAdmin connection during a restore")
+			if tt.wantErrIs != nil {
+				require.ErrorIs(t, err, tt.wantErrIs)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantInitialized, cr.Status.Replsets[rs.Name].Initialized)
+			assert.Equal(t, tt.wantInitialized, hasInitCondition(cr, rs.Name))
 		})
 	}
 }
@@ -214,7 +263,8 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 
 		wantErrIs    error
 		wantNotFound bool
-		wantUsers    []string
+		// wantUsers is empty on an error: credentials are read before any write.
+		wantUsers []string
 	}{
 		"missing clusterAdmin credentials return an error": {
 			removeInternal: roleKeys(psmdbv1.RoleClusterAdmin),
@@ -229,26 +279,22 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			usersSecret:    true,
 			removeInternal: roleKeys(psmdbv1.RoleClusterMonitor),
 			wantErrIs:      errCredentialsNotFound,
-			wantUsers:      []string{"clusterAdmin"},
 		},
 		"backup only in the users secret returns an error": {
 			usersSecret:    true,
 			removeInternal: roleKeys(psmdbv1.RoleBackup),
 			wantErrIs:      errCredentialsNotFound,
-			wantUsers:      []string{"clusterAdmin", "clusterMonitor"},
 		},
-		"databaseAdmin missing from both secrets returns an error after earlier users are created": {
+		"databaseAdmin missing from both secrets returns an error": {
 			usersSecret:    true,
 			removeInternal: roleKeys(psmdbv1.RoleDatabaseAdmin),
 			removeUsers:    roleKeys(psmdbv1.RoleDatabaseAdmin),
 			wantErrIs:      errCredentialsNotFound,
-			wantUsers:      []string{"clusterAdmin", "clusterMonitor", "backup"},
 		},
 		"databaseAdmin is managed at crVersion 1.13.0": {
 			crVersion:      "1.13.0",
 			removeInternal: roleKeys(psmdbv1.RoleDatabaseAdmin),
 			wantErrIs:      errCredentialsNotFound,
-			wantUsers:      []string{"clusterAdmin", "clusterMonitor", "backup"},
 		},
 		"databaseAdmin is not managed before crVersion 1.13.0": {
 			crVersion:      "1.12.0",
@@ -258,18 +304,15 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 		"backup username without password returns an error": {
 			removeInternal: []string{psmdbv1.EnvMongoDBBackupPassword},
 			wantErrIs:      errCredentialsNotFound,
-			wantUsers:      []string{"clusterAdmin", "clusterMonitor"},
 		},
 		"backup password without username returns an error": {
 			removeInternal: []string{psmdbv1.EnvMongoDBBackupUser},
 			wantErrIs:      errCredentialsNotFound,
-			wantUsers:      []string{"clusterAdmin", "clusterMonitor"},
 		},
 		"databaseAdmin username without password in the internal secret returns an error": {
 			usersSecret:    true,
 			removeInternal: []string{psmdbv1.EnvMongoDBDatabaseAdminPassword},
 			wantErrIs:      errCredentialsNotFound,
-			wantUsers:      []string{"clusterAdmin", "clusterMonitor", "backup"},
 		},
 		"databaseAdmin password without username in the internal secret is pending sync": {
 			usersSecret:    true,
@@ -289,7 +332,6 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 		"search missing from both secrets returns an error": {
 			search:    true,
 			wantErrIs: errCredentialsNotFound,
-			wantUsers: allCoreUsers,
 		},
 		"search user is created once its credentials are synced": {
 			search:      true,
@@ -305,7 +347,6 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			usersSecret:       true,
 			removeInternal:    roleKeys(psmdbv1.RoleClusterMonitor),
 			usersSecretGetErr: errors.New("etcd timeout"),
-			wantUsers:         []string{"clusterAdmin"},
 		},
 		"running: missing clusterAdmin credentials are skipped": {
 			running:        true,
@@ -335,7 +376,6 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 			usersSecret:       true,
 			removeInternal:    roleKeys(psmdbv1.RoleClusterMonitor),
 			usersSecretGetErr: errors.New("etcd timeout"),
-			wantUsers:         []string{"clusterAdmin"},
 		},
 	}
 
@@ -379,6 +419,11 @@ func TestCreateOrUpdateSystemUsersCredentials(t *testing.T) {
 				require.NoError(t, err)
 			}
 			assert.ElementsMatch(t, tt.wantUsers, createdUsers(users))
+			if err != nil {
+				assert.Empty(t, users.roles, "no roles are written when a credential is missing")
+			} else {
+				assert.NotEmpty(t, users.roles)
+			}
 		})
 	}
 }
