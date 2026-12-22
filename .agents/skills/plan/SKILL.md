@@ -61,6 +61,9 @@ The plan contains:
 
 - the problem, in one to three sentences;
 - numbered acceptance criteria, each checkable by a test or a command;
+  one of them is "Docs impact": the personas and the user docs pages that
+  change, or "none" with a reason. `docs/AGENTS.md` says how to pick them;
+  without it, `docs/guidelines/docs-impact.md` does;
 - the steps: the criteria in the order they will be built, each step small
   enough to review on its own and leaving the code building and its tests
   passing;
