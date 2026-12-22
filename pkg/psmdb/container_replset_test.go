@@ -71,6 +71,10 @@ func TestReplSetNameFromStatefulSetArgs(t *testing.T) {
 		sts  *appsv1.StatefulSet
 		want string
 	}{
+		"config server": {
+			sts:  stsWithContainers(naming.ComponentConfigSrv, corev1.Container{Name: naming.ContainerMongod, Args: []string{"--replSet=application-cfg"}}),
+			want: "application-cfg",
+		},
 		"arbiter container": {
 			sts:  stsWithContainers(naming.ComponentArbiter, corev1.Container{Name: naming.ContainerArbiter, Args: []string{"--replSet=application-rs"}}),
 			want: "application-rs",

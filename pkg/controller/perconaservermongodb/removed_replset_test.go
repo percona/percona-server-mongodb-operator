@@ -15,6 +15,7 @@ import (
 
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
@@ -28,6 +29,7 @@ type removedRSMongoProvider struct {
 
 	dialedRS          *psmdbv1.ReplsetSpec
 	dialedReplSetName string
+	dialedReplsets    []string
 	removedShards     []string
 }
 
@@ -39,6 +41,7 @@ func (p *removedRSMongoProvider) Mongo(_ context.Context, _ *psmdbv1.PerconaServ
 		opt(&conf)
 	}
 	p.dialedRS = rs
+	p.dialedReplsets = append(p.dialedReplsets, rs.Name)
 	p.dialedReplSetName = conf.ReplSetName
 	return &removedRSClient{Client: mongoFake.NewClient(), p: p}, nil
 }
@@ -273,6 +276,92 @@ func TestDeleteRemovedReplsetSTS(t *testing.T) {
 					assert.NoError(t, err, "statefulset %s must be kept", sts.GetName())
 				}
 			}
+		})
+	}
+}
+
+// TestDeleteRemovedReplsetSTSKeepsConfigServer checks that the config server
+// StatefulSet, which is not in spec.replsets, is never treated as a removed
+// replset: it is not checked, not removed from the shards and not deleted, also
+// when it has a custom replSetName or sharding is disabled.
+func TestDeleteRemovedReplsetSTSKeepsConfigServer(t *testing.T) {
+	tests := map[string]struct {
+		sharded    bool
+		wantShards []string
+	}{
+		"sharded": {
+			sharded:    true,
+			wantShards: []string{"application-rs"},
+		},
+		"sharding disabled": {},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			const ns = "removed-rs-cfg"
+
+			cr, err := readDefaultCR("removed-rs-cfg-cr", ns)
+			require.NoError(t, err)
+			require.NotNil(t, cr.Spec.Sharding.ConfigsvrReplSet)
+			cr.Spec.Sharding.Enabled = true
+			cr.Spec.Replsets[0].Configuration = "replication:\n  replSetName: application-rs\n"
+			cr.Spec.Sharding.ConfigsvrReplSet.Configuration = "replication:\n  replSetName: application-cfg\n"
+			require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
+
+			oldRS := cr.Spec.Replset("rs0")
+			cfgRS := cr.Spec.Sharding.ConfigsvrReplSet
+			objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
+			for _, rs := range []*psmdbv1.ReplsetSpec{oldRS, cfgRS} {
+				objs = append(objs, &corev1.ConfigMap{
+					Name:      naming.MongodCustomConfigName(cr, rs),
+					Namespace: ns,
+					Data:      map[string]string{"mongod.conf": string(rs.Configuration)},
+				})
+			}
+
+			// Build both StatefulSets as reconcileStatefulSet does, which sets the
+			// cfg component label for the config server.
+			oldSTS, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, oldRS, naming.MongodLabels(cr, oldRS))
+			require.NoError(t, err)
+			cfgLabels := naming.MongodLabels(cr, cfgRS)
+			cfgLabels[naming.LabelKubernetesComponent] = naming.ComponentConfigSrv
+			cfgSTS, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, cfgRS, cfgLabels)
+			require.NoError(t, err)
+			require.Equal(t, cr.Name+"-"+psmdbv1.ConfigReplSetName, cfgSTS.Name)
+			require.Equal(t, "application-cfg", psmdb.ReplSetNameFromStatefulSet(cfgSTS, cfgRS.Name))
+
+			// Replace rs0 with rs1 in the CR.
+			newRS := oldRS.DeepCopy()
+			newRS.Name = "rs1"
+			newRS.Configuration = ""
+			cr.Spec.Replsets = []*psmdbv1.ReplsetSpec{newRS}
+			cr.Spec.Sharding.Enabled = tt.sharded
+
+			r := buildFakeClient(cr, oldSTS, cfgSTS)
+			provider := &removedRSMongoProvider{}
+			r.mongoClientProvider = provider
+
+			removed, err := r.getSTSForDeletionWithTheirRSDetails(ctx, cr)
+			require.NoError(t, err)
+			var removedNames []string
+			for _, rr := range removed {
+				removedNames = append(removedNames, rr.sts.Name+"/"+rr.replSetName)
+			}
+			require.Equal(t, []string{oldSTS.Name + "/application-rs"}, removedNames, "only rs0 is a removed replset")
+
+			for _, rr := range removed {
+				require.NoError(t, r.deleteRemovedReplsetSTS(ctx, cr, rr))
+			}
+
+			assert.Equal(t, []string{"rs0"}, provider.dialedReplsets, "the config server must not be checked for user data")
+			assert.Equal(t, tt.wantShards, provider.removedShards, "the config server must not be removed from the shards")
+
+			err = r.client.Get(ctx, client.ObjectKeyFromObject(oldSTS), new(appsv1.StatefulSet))
+			assert.True(t, k8serrors.IsNotFound(err), "statefulset %s must be deleted, got %v", oldSTS.Name, err)
+			assert.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(cfgSTS), new(appsv1.StatefulSet)), "config server statefulset must be kept")
 		})
 	}
 }
