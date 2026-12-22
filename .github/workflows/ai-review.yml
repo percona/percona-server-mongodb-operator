@@ -4,7 +4,9 @@ name: AI review
 # (.agents/skills/review-pr/SKILL.md) and posts its report as one pull request
 # review: the summary is the review body, and findings that point at one line
 # of the diff are its line comments. Adding the label again reviews the new
-# head and collapses the previous review.
+# head and collapses the previous review. When the review-docs skill reports a
+# user-facing change without user docs, the pull request gets the needs-docs
+# label; a later finished review without that finding removes it.
 # Only pull requests from branches of this repository are reviewed: GitHub
 # gives pull requests from forks no OIDC token.
 #
@@ -137,6 +139,7 @@ jobs:
             Write the review to `ai-review/review.md` in the repository root.
             This checkout is at the head commit and `main` points at the base branch, so review it in place: no worktree, and run every command from the repository root without `cd` or `git -C`.
             Run the reviewers in the foreground and finish only after `ai-review/review.md` is written.
+            Also write `ai-review/docs.txt` with one word: `needs-docs` when the review has the review-docs finding "No user docs for a user-facing change", `ok` when it does not.
             Also write `ai-review/inline.json`, a JSON array with one object per finding that points at one line the pull request adds or keeps as context: {"path": "<file>", "line": <line number in the head commit>, "body": "<severity emoji, severity and title in bold, then what is wrong and the fix in a few lines>"}. When the fix replaces that one line, end the body with a ```suggestion block that holds the new line. Leave out findings that have no such line, and write [] when there are none.
           claude_args: |
             --model us.anthropic.claude-opus-5-5
@@ -316,6 +319,35 @@ jobs:
             // A status comment from an earlier refused or failed run is out of date now.
             for (const c of statusComments) {
               await github.rest.issues.deleteComment({ ...context.repo, comment_id: c.id });
+            }
+
+      # needs-docs marks a user-facing change without user docs. Only a
+      # finished review sets or clears it, and the label never fails the run.
+      - name: Set the needs-docs label
+        if: always() && needs.review.result == 'success'
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const { docsLabelAction } = require('./.github/scripts/ai-review-inline.cjs');
+            let signal = null;
+            try {
+              signal = fs.readFileSync('ai-review/docs.txt', 'utf8');
+            } catch (e) {
+              core.warning(`ai-review/docs.txt is missing, so the needs-docs label stays as it is (${e.message}).`);
+            }
+            const action = docsLabelAction(signal);
+            const issue_number = context.payload.pull_request.number;
+            try {
+              if (action === 'add') {
+                await github.rest.issues.addLabels({ ...context.repo, issue_number, labels: ['needs-docs'] });
+              } else if (action === 'remove') {
+                await github.rest.issues.removeLabel({ ...context.repo, issue_number, name: 'needs-docs' });
+              }
+              core.info(`needs-docs label: ${action}`);
+            } catch (e) {
+              if (e.status !== 404) core.warning(`Could not update the needs-docs label: ${e.message}`);
             }
 
       - name: Remove the label

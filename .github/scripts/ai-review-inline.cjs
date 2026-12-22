@@ -57,4 +57,15 @@ function fitReviewBody(header, summary, footer, runUrl, max = 65000) {
   return header + summary.slice(0, room - note.length) + note + footer;
 }
 
-module.exports = { commentableLines, selectComments, fitReviewBody };
+// What to do with the needs-docs label, from ai-review/docs.txt: "needs-docs"
+// when the review-docs skill reported a user-facing change without user docs,
+// "ok" when the review has no such finding. Anything else, a missing file
+// included, leaves the label as it is.
+function docsLabelAction(signal) {
+  const value = typeof signal === 'string' ? signal.trim() : '';
+  if (value === 'needs-docs') return 'add';
+  if (value === 'ok') return 'remove';
+  return 'keep';
+}
+
+module.exports = { commentableLines, selectComments, fitReviewBody, docsLabelAction };
