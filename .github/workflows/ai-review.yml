@@ -139,7 +139,7 @@ jobs:
             Write the review to `ai-review/review.md` in the repository root.
             This checkout is at the head commit and `main` points at the base branch, so review it in place: no worktree, and run every command from the repository root without `cd` or `git -C`.
             Run the reviewers in the foreground and finish only after `ai-review/review.md` is written.
-            Also write `ai-review/docs.txt` with one word: `needs-docs` when the review has the review-docs finding "No user docs for a user-facing change", `ok` when it does not.
+            Also write `ai-review/docs.txt` with one word: `needs-docs` when the review-docs reviewer reported "No user docs for a user-facing change" and it is still open at the head commit, even if the review leaves it out because people already raised it; `ok` otherwise.
             Also write `ai-review/inline.json`, a JSON array with one object per finding that points at one line the pull request adds or keeps as context: {"path": "<file>", "line": <line number in the head commit>, "body": "<severity emoji, severity and title in bold, then what is wrong and the fix in a few lines>"}. When the fix replaces that one line, end the body with a ```suggestion block that holds the new line. Leave out findings that have no such line, and write [] when there are none.
           claude_args: |
             --model us.anthropic.claude-opus-5-5

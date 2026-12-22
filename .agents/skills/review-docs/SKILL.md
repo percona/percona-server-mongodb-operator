@@ -29,4 +29,7 @@ a patch without a PR has no description; say so in the report.
    section with real page names.
 
 Stay in this discipline: code, tests and compatibility belong to the other
-review skills. The agent drafts; the docs team decides.
+review skills. The agent drafts; the docs team decides. How the docs team
+writes pages:
+[k8spsmdb-docs CONTRIBUTING.md](https://github.com/percona/k8spsmdb-docs/blob/main/CONTRIBUTING.md#contribute-to-documentation-yourself),
+or the guide `docs/AGENTS.md` links to once it exists.
