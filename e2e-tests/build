@@ -25,13 +25,11 @@ else
 fi
 
 build_operator() {
-	if [ "${RELEASE:-1}" = 0 ]; then
-		GO_LDFLAGS="-race"
-	fi
-
 	export IMAGE
 	export DOCKER_DEFAULT_PLATFORM=${DOCKER_DEFAULT_PLATFORM:-"linux/amd64"}
-	export GO_LDFLAGS="-w -s -trimpath $GO_LDFLAGS"
+	# Linker flags for go build -ldflags; set GO_LDFLAGS to add more.
+	# The Dockerfile always builds with -trimpath, which is a go build flag.
+	export GO_LDFLAGS="-w -s ${GO_LDFLAGS:-}"
 
 	if echo "$DOCKER_DEFAULT_PLATFORM" | grep -q ','; then
 		if [ "${DOCKER_PUSH:-1}" = 0 ]; then
