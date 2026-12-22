@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -22,6 +23,7 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/autoconfig"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector/logrotate"
@@ -432,6 +434,139 @@ func TestGetStatefulsetFromReplsetConfigNotInCache(t *testing.T) {
 	t.Run("config map never appears in cache", func(t *testing.T) {
 		_, err := staleCache(100).getStatefulsetFromReplset(ctx, cr, rs, naming.MongodLabels(cr, rs))
 		require.ErrorIs(t, err, errConfigNotInCache)
+	})
+}
+
+func TestGetStatefulsetFromReplsetAutoConfig(t *testing.T) {
+	ctx := t.Context()
+
+	const (
+		ns     = "sts-autoconfig"
+		crName = ns + "-cr"
+	)
+
+	newCR := func(t *testing.T, connections int) (*api.PerconaServerMongoDB, *api.ReplsetSpec) {
+		cr, err := readDefaultCR(crName, ns)
+		require.NoError(t, err)
+		cr.Spec.Replsets[0].AutoConfig = &api.AutoConfigSpec{
+			Enabled: true, LoadType: api.AutoConfigLoadSomeWrites, Connections: connections,
+		}
+		require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
+		return cr, cr.Spec.Replset("rs0")
+	}
+
+	t.Run("failed calculation with no user configuration does not wait for a config map", func(t *testing.T) {
+		// the config map step writes nothing, so there is nothing to wait for
+		cr, rs := newCR(t, 50)
+		rs.AutoConfig.Connections = 0
+		_, _, err := autoconfig.InjectMongodConfig("", cr, rs)
+		require.ErrorIs(t, err, autoconfig.ErrConnectionsRequired)
+
+		objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
+		sts, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, rs, naming.MongodLabels(cr, rs))
+		require.NoError(t, err)
+		assert.Empty(t, sts.Spec.Template.Annotations[naming.AnnotationConfigHash])
+	})
+
+	for name, connections := range map[string]int{
+		"fitting autoConfig waits for its config map":    50,
+		"overloaded autoConfig waits for its config map": 500, // too many for deploy/cr.yaml's 600m / 1Gi
+	} {
+		t.Run(name, func(t *testing.T) {
+			cr, rs := newCR(t, connections)
+			conf, res, err := autoconfig.InjectMongodConfig("", cr, rs)
+			require.NoError(t, err)
+			require.NotEmpty(t, conf)
+			require.Equal(t, connections == 500, res.Overloaded, "deploy/cr.yaml resources changed; pick other connection counts")
+
+			configMapName := naming.MongodCustomConfigName(cr, rs)
+			objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
+			objs = append(objs, &corev1.ConfigMap{
+				Name:      configMapName,
+				Namespace: ns,
+				Data:      map[string]string{"mongod.conf": conf},
+			})
+			misses := 2
+			r := buildFakeClient(objs...)
+			r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.ConfigMap); ok && key.Name == configMapName && misses > 0 {
+						misses--
+						return k8serrors.NewNotFound(corev1.Resource("configmaps"), key.Name)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			sts, err := r.getStatefulsetFromReplset(ctx, cr, rs, naming.MongodLabels(cr, rs))
+			require.NoError(t, err)
+			assert.NotEmpty(t, sts.Spec.Template.Annotations[naming.AnnotationConfigHash])
+		})
+	}
+}
+
+// Hidden and non-voting members keep their own configuration, so their
+// StatefulSet does not wait for a config map autoConfig never writes; the
+// arbiter mounts the replset config map and waits for it.
+func TestGetStatefulsetFromReplsetAutoConfigMembers(t *testing.T) {
+	ctx := t.Context()
+	const (
+		ns     = "sts-autoconfig-members"
+		crName = ns + "-cr"
+	)
+
+	newCR := func(t *testing.T) (*api.PerconaServerMongoDB, *api.ReplsetSpec) {
+		cr, err := readDefaultCR(crName, ns)
+		require.NoError(t, err)
+		rs := cr.Spec.Replsets[0]
+		rs.AutoConfig = &api.AutoConfigSpec{Enabled: true, Connections: 50}
+		rs.Hidden = api.HiddenSpec{Enabled: true, Size: 1}
+		rs.NonVoting.Enabled = true
+		rs.NonVoting.Size = 1
+		rs.Arbiter.Enabled = true
+		rs.Arbiter.Size = 1
+		rs.Size = 4
+		require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
+		return cr, cr.Spec.Replset("rs0")
+	}
+
+	for name, labels := range map[string]func(*api.PerconaServerMongoDB, *api.ReplsetSpec) map[string]string{
+		"hidden":     naming.HiddenLabels,
+		"non-voting": naming.NonVotingLabels,
+	} {
+		t.Run(name+" does not wait for an autoConfig config map", func(t *testing.T) {
+			cr, rs := newCR(t)
+			objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
+			sts, err := buildFakeClient(objs...).getStatefulsetFromReplset(ctx, cr, rs, labels(cr, rs))
+			require.NoError(t, err)
+			assert.Empty(t, sts.Spec.Template.Annotations[naming.AnnotationConfigHash])
+		})
+	}
+
+	t.Run("arbiter waits for the replset config map", func(t *testing.T) {
+		cr, rs := newCR(t)
+		conf, _, err := autoconfig.InjectMongodConfig("", cr, rs)
+		require.NoError(t, err)
+		configMapName := naming.MongodCustomConfigName(cr, rs)
+		objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
+		objs = append(objs, &corev1.ConfigMap{
+			Name: configMapName, Namespace: ns,
+			Data: map[string]string{"mongod.conf": conf},
+		})
+		misses := 2
+		r := buildFakeClient(objs...)
+		r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok && key.Name == configMapName && misses > 0 {
+					misses--
+					return k8serrors.NewNotFound(corev1.Resource("configmaps"), key.Name)
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		sts, err := r.getStatefulsetFromReplset(ctx, cr, rs, naming.ArbiterLabels(cr, rs))
+		require.NoError(t, err)
+		assert.NotEmpty(t, sts.Spec.Template.Annotations[naming.AnnotationConfigHash])
 	})
 }
 
