@@ -71,6 +71,58 @@ func TestReconcileClusterInitFailsOnMissingSystemUserCredentials(t *testing.T) {
 	}
 }
 
+// TestReconcileClusterInitRecoversByDeletingInternalSecret follows the recovery
+// hint of the bootstrap error: delete the internal secret, reconcileUsers
+// recreates it from the users secret, and the next reconcile initializes the
+// replset with every system user.
+func TestReconcileClusterInitRecoversByDeletingInternalSecret(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	users := newUserStoreClient()
+	exec := &replsetInitExecRecorder{authCheckErr: errors.New("Authentication failed")}
+	provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial: no reachable servers"), userAdminClient: users}
+	r, cr, rs := setupReplsetInitTest(t, provider, exec)
+	createUsersSecret(t, r, cr)
+	internal := psmdbv1.InternalUserSecretName(cr)
+	removeSecretKeys(t, r, cr, internal, roleKeys(psmdbv1.RoleClusterMonitor)...)
+
+	_, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
+	require.ErrorIs(t, err, errCredentialsNotFound)
+	require.Contains(t, err.Error(), "delete "+internal)
+	require.False(t, cr.Status.Replsets[rs.Name].Initialized)
+
+	require.NoError(t, r.client.Delete(t.Context(), getTestSecret(t, r, cr, internal)))
+	require.NoError(t, r.reconcileUsers(t.Context(), cr, []*psmdbv1.ReplsetSpec{rs}))
+	_, err = getCredentials(getTestSecret(t, r, cr, internal), psmdbv1.RoleClusterMonitor)
+	require.NoError(t, err, "reconcileUsers recreates the internal secret with the keys")
+
+	_, _, err = r.reconcileCluster(t.Context(), cr, rs, nil)
+	require.NoError(t, err)
+	assert.True(t, cr.Status.Replsets[rs.Name].Initialized)
+	assert.True(t, hasInitCondition(cr, rs.Name))
+	assert.ElementsMatch(t, []string{"clusterAdmin", "clusterMonitor", "backup", "databaseAdmin"}, createdUsers(users))
+}
+
+// TestRoleCredentialsReturnsUnexpectedErrors checks that only a missing
+// username or password is handled as missing credentials. Any other error,
+// such as a role without secret keys, is returned also on an initialized
+// replset, where missing credentials are only logged.
+func TestRoleCredentialsReturnsUnexpectedErrors(t *testing.T) {
+	logf.SetLogger(zap.New(zap.WriteTo(io.Discard)))
+
+	r, cr, _ := setupReplsetInitTest(t, &initMongoClientProvider{}, &replsetInitExecRecorder{})
+	removeSecretKeys(t, r, cr, psmdbv1.InternalUserSecretName(cr), roleKeys(psmdbv1.RoleBackup)...)
+
+	users, err := r.roleCredentials(t.Context(), cr, []psmdbv1.SystemUserRole{psmdbv1.RoleBackup, psmdbv1.RoleClusterAdmin}, false)
+	require.NoError(t, err, "missing credentials are skipped on an initialized replset")
+	require.Len(t, users, 1)
+
+	_, err = r.roleCredentials(t.Context(), cr, []psmdbv1.SystemUserRole{psmdbv1.SystemUserRole("unknown")}, false)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, errCredentialsNotFound)
+	assert.Contains(t, err.Error(), "invalid role unknown")
+}
+
 // TestReconcileClusterRetryAfterFailedBootstrapStaysUninitialized covers a
 // bootstrap that failed on a missing system user. When a later reconcile can
 // log in as clusterAdmin, however clusterAdmin came to exist, it must still
@@ -150,7 +202,7 @@ func TestReconcileClusterBootstrapDuringRestoreWritesNothing(t *testing.T) {
 			removeInternal: roleKeys(psmdbv1.RoleBackup),
 			wantErrIs:      errCredentialsNotFound,
 		},
-		"initialized replset with missing credentials keeps reconciling": {
+		"initialized replset skips the system user step": {
 			initialized:     true,
 			removeInternal:  roleKeys(psmdbv1.RoleBackup),
 			wantInitialized: true,

@@ -1396,8 +1396,6 @@ type systemUserCreds struct {
 // databaseAdmin and search are left out while their credentials are pending
 // sync (see credentialsPendingSync).
 func (r *ReconcilePerconaServerMongoDB) systemUserCredentials(ctx context.Context, cr *api.PerconaServerMongoDB, bootstrap bool) ([]systemUserCreds, error) {
-	log := logf.FromContext(ctx)
-
 	roles := []api.SystemUserRole{api.RoleClusterAdmin, api.RoleClusterMonitor, api.RoleBackup}
 	if cr.CompareVersion("1.13.0") >= 0 {
 		roles = append(roles, api.RoleDatabaseAdmin)
@@ -1405,6 +1403,13 @@ func (r *ReconcilePerconaServerMongoDB) systemUserCredentials(ctx context.Contex
 	if cr.IsSearchEnabled() {
 		roles = append(roles, api.RoleSearch)
 	}
+	return r.roleCredentials(ctx, cr, roles, bootstrap)
+}
+
+// roleCredentials returns the credentials of roles from the internal users
+// secret, with the rules described at systemUserCredentials.
+func (r *ReconcilePerconaServerMongoDB) roleCredentials(ctx context.Context, cr *api.PerconaServerMongoDB, roles []api.SystemUserRole, bootstrap bool) ([]systemUserCreds, error) {
+	log := logf.FromContext(ctx)
 
 	internalSecretName := api.UserSecretName(cr)
 	internalSecret, err := getUserSecret(ctx, r.client, cr, internalSecretName)
@@ -1421,10 +1426,12 @@ func (r *ReconcilePerconaServerMongoDB) systemUserCredentials(ctx context.Contex
 			users = append(users, systemUserCreds{role: role, creds: creds})
 			continue
 		}
-		// For the roles above, getCredentials fails only when the username or the password is empty.
+		if !errors.Is(err, errCredentialsNotFound) {
+			return nil, err
+		}
 		if usersSecret == nil {
 			var readErr error
-			usersSecret, readErr = r.getUsersSecretIfExists(ctx, cr)
+			usersSecret, readErr = getUsersSecretIfExists(ctx, r.client, cr)
 			if readErr != nil {
 				return nil, readErr
 			}
@@ -1437,12 +1444,11 @@ func (r *ReconcilePerconaServerMongoDB) systemUserCredentials(ctx context.Contex
 			log.Error(err, "skip system user without credentials in the internal secret", "role", role, "secret", internalSecretName)
 			continue
 		}
-		msg := fmt.Sprintf("get credentials from secret %s", internalSecretName)
 		if _, usersErr := getCredentials(usersSecret, role); usersErr == nil {
-			msg += fmt.Sprintf("; if the passwords in %s are current, delete %s to recreate it from them",
-				cr.Spec.Secrets.Users, internalSecretName)
+			return nil, errors.Wrapf(err, "get credentials from secret %s; if the passwords in %s are current, delete %s to recreate it from them",
+				internalSecretName, cr.Spec.Secrets.Users, internalSecretName)
 		}
-		return nil, errors.Wrap(err, msg)
+		return nil, errors.Wrapf(err, "get credentials from secret %s", internalSecretName)
 	}
 	return users, nil
 }

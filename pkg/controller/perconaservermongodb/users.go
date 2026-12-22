@@ -272,6 +272,9 @@ func (r *ReconcilePerconaServerMongoDB) updateSysUsers(ctx context.Context, cr *
 			passKey: api.EnvMongoDBUserAdminPassword,
 		},
 	}
+	// databaseAdmin and search are queued only when the internal secret has
+	// their username key. credentialsPendingSync relies on this to skip them
+	// at bootstrap until this function copies their keys; keep both in sync.
 	if _, ok := currUsersSec.Data[api.EnvMongoDBDatabaseAdminUser]; cr.CompareVersion("1.13.0") >= 0 && ok {
 		users = append([]user{
 			{

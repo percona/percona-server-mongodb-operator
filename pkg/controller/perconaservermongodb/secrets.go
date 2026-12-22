@@ -28,8 +28,8 @@ func getUserSecret(ctx context.Context, cl client.Reader, cr *api.PerconaServerM
 
 // getUsersSecretIfExists returns the users secret from spec.secrets.users, or
 // an empty secret if it does not exist.
-func (r *ReconcilePerconaServerMongoDB) getUsersSecretIfExists(ctx context.Context, cr *api.PerconaServerMongoDB) (*corev1.Secret, error) {
-	secret, err := getUserSecret(ctx, r.client, cr, cr.Spec.Secrets.Users)
+func getUsersSecretIfExists(ctx context.Context, cl client.Reader, cr *api.PerconaServerMongoDB) (*corev1.Secret, error) {
+	secret, err := getUserSecret(ctx, cl, cr, cr.Spec.Secrets.Users)
 	if k8serrors.IsNotFound(err) {
 		return &corev1.Secret{}, nil
 	}
@@ -42,7 +42,8 @@ func (r *ReconcilePerconaServerMongoDB) getUsersSecretIfExists(ctx context.Conte
 // credentialsPendingSync reports whether the credentials of role are only in
 // usersSecret and reconcileUsers can copy them to internalSecret without
 // changing MongoDB. That holds for databaseAdmin and search while the internal
-// secret has no username key for them (see updateSysUsers). Once the keys are
+// secret has no username key for them: updateSysUsers queues them only when
+// that key is present. Keep the two conditions in sync. Once the keys are
 // copied, the user is created on a later reconcile. reconcileUsers copies them
 // only while the cluster is ready.
 //
