@@ -50,6 +50,7 @@ import (
 	psmdbconfig "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector/logrotate"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/pmm"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/secret"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
@@ -437,23 +438,8 @@ func (r *ReconcilePerconaServerMongoDB) Reconcile(ctx context.Context, request r
 	}
 
 	for _, rr := range stsForDeletion {
-		log.Info("Deleting STS component from replst", "sts", rr.sts.Name, "rs", rr.rsName, "port", rr.rsPort)
-
-		err = r.checkIfUserDataExistInRS(ctx, cr, rr.rsName, rr.rsPort)
-		if err != nil {
-			return reconcile.Result{}, errors.Wrapf(err, "check remove posibility for rs %s", rr.rsName)
-		}
-
-		if rr.sts.Labels[naming.LabelKubernetesComponent] == "mongod" {
-			err = r.removeRSFromShard(ctx, cr, rr.rsName)
-			if err != nil {
-				return reconcile.Result{}, errors.Wrapf(err, "failed to remove rs %s", rr.rsName)
-			}
-		}
-
-		err = r.client.Delete(ctx, &rr.sts)
-		if err != nil {
-			return reconcile.Result{}, errors.Wrapf(err, "failed to remove rs %s", rr.rsName)
+		if err := r.deleteRemovedReplsetSTS(ctx, cr, rr); err != nil {
+			return reconcile.Result{}, err
 		}
 	}
 
@@ -869,7 +855,10 @@ func (r *ReconcilePerconaServerMongoDB) safeDownscale(ctx context.Context, cr *a
 type statefulSetWithReplicaNameAndPort struct {
 	sts    appsv1.StatefulSet
 	rsName string
-	rsPort int32
+	// replSetName is the replica set name MongoDB uses. It differs from rsName
+	// when the replset configuration sets replication.replSetName.
+	replSetName string
+	rsPort      int32
 }
 
 // getSTSForDeletionWithTheirRSDetails identifies StatefulSets that should be deleted and returns them
@@ -913,7 +902,12 @@ func (r *ReconcilePerconaServerMongoDB) getSTSForDeletionWithTheirRSDetails(ctx 
 		if err != nil {
 			return nil, errors.Wrap(err, "get component port from sts")
 		}
-		removed = append(removed, statefulSetWithReplicaNameAndPort{rsName: rsName, rsPort: port, sts: sts})
+		removed = append(removed, statefulSetWithReplicaNameAndPort{
+			sts:         sts,
+			rsName:      rsName,
+			replSetName: psmdb.ReplSetNameFromStatefulSet(&sts, rsName),
+			rsPort:      port,
+		})
 	}
 
 	// Sorting in reverse order to ensure that we first delete non-voting/arbiter before the main RS sts.
@@ -922,6 +916,31 @@ func (r *ReconcilePerconaServerMongoDB) getSTSForDeletionWithTheirRSDetails(ctx 
 	})
 
 	return removed, nil
+}
+
+// deleteRemovedReplsetSTS deletes the StatefulSet of a replset that is no longer
+// in the CR, after checking that the replset holds no user data and removing it
+// from the cluster shards.
+func (r *ReconcilePerconaServerMongoDB) deleteRemovedReplsetSTS(ctx context.Context, cr *api.PerconaServerMongoDB, rr statefulSetWithReplicaNameAndPort) error {
+	log := logf.FromContext(ctx)
+	log.Info("Deleting STS component from replset", "sts", rr.sts.Name, "replset", rr.rsName, "mongoReplset", rr.replSetName, "port", rr.rsPort)
+
+	if err := r.checkIfUserDataExistInRS(ctx, cr, rr); err != nil {
+		return errors.Wrapf(err, "check remove possibility for rs %s", rr.rsName)
+	}
+
+	if rr.sts.Labels[naming.LabelKubernetesComponent] == "mongod" {
+		// addShard registers the shard under the MongoDB replica set name.
+		if err := r.removeRSFromShard(ctx, cr, rr.replSetName); err != nil {
+			return errors.Wrapf(err, "remove shard %s", rr.replSetName)
+		}
+	}
+
+	if err := r.client.Delete(ctx, &rr.sts); err != nil {
+		return errors.Wrapf(err, "delete statefulset %s", rr.sts.Name)
+	}
+
+	return nil
 }
 
 func getComponentPortFromSTS(sts appsv1.StatefulSet, componentName string) (int32, error) {
@@ -946,7 +965,7 @@ func getComponentPortFromSTS(sts appsv1.StatefulSet, componentName string) (int3
 
 // checkIfUserDataExistInRS verifies if a MongoDB replica set with particular name can be safely removed. It checks
 // whether any user (non-system) databases exist, if they do, that would indicate that the replica set cannot be safely deleted.
-func (r *ReconcilePerconaServerMongoDB) checkIfUserDataExistInRS(ctx context.Context, cr *api.PerconaServerMongoDB, rsName string, port int32) error {
+func (r *ReconcilePerconaServerMongoDB) checkIfUserDataExistInRS(ctx context.Context, cr *api.PerconaServerMongoDB, rr statefulSetWithReplicaNameAndPort) error {
 	log := logf.FromContext(ctx)
 
 	systemDBs := map[string]struct{}{
@@ -955,15 +974,16 @@ func (r *ReconcilePerconaServerMongoDB) checkIfUserDataExistInRS(ctx context.Con
 		"config": {},
 	}
 
-	rs := &api.ReplsetSpec{Name: rsName}
+	rs := &api.ReplsetSpec{Name: rr.rsName}
 	// Setting the port using the mongo configuration because currently we are not
 	// exposing the port on the rs spec as an option.
-	err := rs.Configuration.SetPort(port)
+	err := rs.Configuration.SetPort(rr.rsPort)
 	if err != nil {
-		return errors.Wrap(err, "failed to set port")
+		return errors.Wrap(err, "set port")
 	}
 
-	mc, err := r.mongoClientWithRole(ctx, cr, rs, api.RoleClusterAdmin)
+	// rs.Name finds the pods; the replica set name comes from the old StatefulSet.
+	mc, err := r.mongoClientWithRole(ctx, cr, rs, api.RoleClusterAdmin, mongo.WithReplSetName(rr.replSetName))
 	if err != nil {
 		return errors.Wrap(err, "dial:")
 	}
@@ -977,7 +997,7 @@ func (r *ReconcilePerconaServerMongoDB) checkIfUserDataExistInRS(ctx context.Con
 
 	list, err := mc.ListDBs(ctx)
 	if err != nil {
-		return errors.Wrapf(err, "list databases for rs %s", rsName)
+		return errors.Wrapf(err, "list databases for rs %s", rr.rsName)
 	}
 
 	for _, db := range list.DBs {
