@@ -805,7 +805,7 @@ func TestVPAStatusRecordsWhyNoRecommendation(t *testing.T) {
 	// so that an absent entry means "not configured" rather than "silently broken".
 	r := vpaReaderWith(t)
 	cr := vpaTestCR(true)
-	cr.Spec.Replsets = []*api.ReplsetSpec{{Name: "rs0", Size: 3}}
+	cr.Spec.Replsets = []*api.ReplsetSpec{{Name: "rs0", Size: new(int32(3))}}
 
 	require.NoError(t, r.reconcileVPARecommendations(t.Context(), cr))
 
@@ -817,7 +817,7 @@ func TestVPAStatusRecordsWhyNoRecommendation(t *testing.T) {
 
 func TestVPAStatusMessageExplainsOffMode(t *testing.T) {
 	cr := vpaTestCR(true)
-	cr.Spec.Replsets = []*api.ReplsetSpec{{Name: "rs0", Size: 3}}
+	cr.Spec.Replsets = []*api.ReplsetSpec{{Name: "rs0", Size: new(int32(3))}}
 
 	// No VPA object yet, so the component says the object is missing.
 	require.NoError(t, vpaReaderWith(t).reconcileVPARecommendations(t.Context(), cr))
@@ -840,7 +840,7 @@ func TestVPAStatusMessageExplainsOffMode(t *testing.T) {
 func TestVPAStatusMessageClearsWhenApplying(t *testing.T) {
 	cr := vpaTestCR(true)
 	cr.Spec.VPA.UpdateMode = api.VPAUpdateModeAuto
-	cr.Spec.Replsets = []*api.ReplsetSpec{{Name: "rs0", Size: 3}}
+	cr.Spec.Replsets = []*api.ReplsetSpec{{Name: "rs0", Size: new(int32(3))}}
 
 	// First pass: no object, so the component records why.
 	require.NoError(t, vpaReaderWith(t).reconcileVPARecommendations(t.Context(), cr))
@@ -865,7 +865,7 @@ func windowedCR(mode api.VPAUpdateMode) *api.PerconaServerMongoDB {
 	cr.Spec.VPA.UpdateMode = mode
 	cr.Spec.VPA.StabilizationWindow = metav1.Duration{Duration: time.Hour}
 	cr.Spec.Replsets = []*api.ReplsetSpec{{
-		Name: "rs0", Size: 3,
+		Name: "rs0", Size: new(int32(3)),
 		Resources: corev1.ResourceRequirements{Requests: rl("", "1Gi"), Limits: rl("", "4Gi")},
 	}}
 	return cr

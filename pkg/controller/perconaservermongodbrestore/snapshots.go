@@ -558,7 +558,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) rolloutRestoredPVCs(
 		}
 		components := []component{{
 			sts:    naming.MongodStatefulSetName(cluster, rs),
-			size:   rs.Size,
+			size:   rs.GetMongodSize(),
 			pod:    func(i int) string { return rs.PodName(cluster, i) },
 			labels: labels,
 		}}
@@ -701,7 +701,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) scaleUpStatefulSetsForSnapshotRes
 	// Collect all statefulsets that need to be scaled up.
 	sfsInfos := make(map[types.NamespacedName]int32)
 	for _, rs := range replsets {
-		sfsInfos[types.NamespacedName{Namespace: cluster.Namespace, Name: naming.MongodStatefulSetName(cluster, rs)}] = rs.Size
+		sfsInfos[types.NamespacedName{Namespace: cluster.Namespace, Name: naming.MongodStatefulSetName(cluster, rs)}] = rs.GetMongodSize()
 		if rs.NonVoting.Enabled {
 			sfsInfos[types.NamespacedName{Namespace: cluster.Namespace, Name: naming.NonVotingStatefulSetName(cluster, rs)}] = rs.NonVoting.Size
 		}

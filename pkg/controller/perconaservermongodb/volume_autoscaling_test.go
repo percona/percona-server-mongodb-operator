@@ -1856,3 +1856,55 @@ func TestPodMountsPVC(t *testing.T) {
 		})
 	}
 }
+
+func TestTriggerResizeInstanceGroup(t *testing.T) {
+	sized := func(size string) *api.VolumeSpec {
+		return &api.VolumeSpec{PersistentVolumeClaim: api.PVCSpec{
+			PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(size)},
+				},
+			}}}
+	}
+	storageOf := func(v *api.VolumeSpec) string {
+		q := v.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+		return q.String()
+	}
+
+	ctx := t.Context()
+
+	cr := instanceCR(t, "as-cr", "as", []api.InstanceSpec{
+		{Name: "hot", Replicas: 3, VolumeSpec: sized("10Gi"),
+			RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(2))}},
+		{Name: "cold", Replicas: 1, VolumeSpec: sized("10Gi"),
+			RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(2))}},
+	}, unsafeSize)
+	rs := cr.Spec.Replsets[0]
+
+	r := buildFakeClient(cr)
+
+	volumeSpec, err := componentVolumeSpec(cr, rs, "hot")
+	require.NoError(t, err)
+	require.Same(t, rs.Instance("hot").VolumeSpec, volumeSpec, "the resize must write the CR's own spec")
+
+	pvc := &corev1.PersistentVolumeClaim{
+		Name: "mongod-data-as-cr-rs0-hot-0", Namespace: cr.Namespace,
+		Status: corev1.PersistentVolumeClaimStatus{
+			Capacity: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+		},
+	}
+
+	pvcSpec, err := r.triggerResize(ctx, cr, pvc, resource.MustParse("25Gi"), &volumeSpec.PersistentVolumeClaim)
+	require.NoError(t, err)
+
+	fresh := new(api.PerconaServerMongoDB)
+	require.NoError(t, r.client.Get(ctx,
+		client.ObjectKey{Name: cr.Name, Namespace: cr.Namespace}, fresh))
+
+	assert.Equal(t, "25Gi", storageOf(fresh.Spec.Replsets[0].Instance("hot").VolumeSpec),
+		"the named instance's request is written to the CR")
+	assert.Equal(t, "10Gi", storageOf(fresh.Spec.Replsets[0].Instance("cold").VolumeSpec),
+		"a sibling group is untouched")
+	q := pvcSpec.Resources.Requests[corev1.ResourceStorage]
+	assert.Equal(t, "25Gi", q.String(), "the returned spec carries the new size")
+}

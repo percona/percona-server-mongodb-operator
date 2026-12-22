@@ -48,7 +48,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileSearch(ctx context.Context, cr 
 		return errors.Wrapf(err, "reconcile mongot Service %s", svc.Name)
 	}
 
-	_, err = r.reconcileStatefulSet(ctx, cr, rs, naming.SearchLabels(cr, rs))
+	_, err = r.reconcileStatefulSet(ctx, cr, rs, searchGroup(cr, rs))
 	return errors.Wrap(err, "reconcile mongot StatefulSet")
 }
 

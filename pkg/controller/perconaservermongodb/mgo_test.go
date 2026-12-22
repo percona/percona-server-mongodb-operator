@@ -10,90 +10,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
 )
-
-func TestMongoExpression(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name     string
-		function string
-		argument any
-		expected string
-	}{
-		{
-			name:     "replica set configuration",
-			function: "rs.initiate",
-			argument: map[string]any{
-				"_id": "rs0",
-				"members": []map[string]any{
-					{"_id": 0, "host": "mongo-0:27017", "arbiterOnly": false},
-				},
-				"version": 1,
-			},
-			expected: `rs.initiate({"_id":"rs0","members":[{"_id":0,"arbiterOnly":false,"host":"mongo-0:27017"}],"version":1})`,
-		},
-		{
-			name:     "user credentials with special characters",
-			function: `db.getSiblingDB("admin").createUser`,
-			argument: map[string]any{
-				"user":  "user'Admin",
-				"pwd":   "quote\"back\\slash\n\t$(false);`false`$HOME",
-				"roles": []string{"userAdminAnyDatabase"},
-			},
-			expected: `db.getSiblingDB("admin").createUser({"pwd":"quote\"back\\slash\n\t$(false);` + "`false`" + `$HOME","roles":["userAdminAnyDatabase"],"user":"user'Admin"})`,
-		},
-		{
-			name:     "string argument with special characters",
-			function: "print",
-			argument: `<>&"'\`,
-			expected: `print("\u003c\u003e\u0026\"'\\")`,
-		},
-		{
-			name:     "nil argument",
-			function: "print",
-			expected: "print(null)",
-		},
-		{
-			name:     "empty document",
-			function: "rs.initiate",
-			argument: map[string]any{},
-			expected: "rs.initiate({})",
-		},
-		{
-			name:     "empty array",
-			function: "print",
-			argument: []string{},
-			expected: "print([])",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			expression, err := mongoExpression(tt.function, tt.argument)
-			require.NoError(t, err)
-			assert.Equal(t, tt.expected, expression)
-		})
-	}
-
-	t.Run("unsupported argument", func(t *testing.T) {
-		t.Parallel()
-
-		expression, err := mongoExpression("rs.initiate", map[string]any{"unsupported": make(chan int)})
-		require.ErrorContains(t, err, "marshal mongo expression argument")
-		assert.Empty(t, expression)
-		var unsupportedTypeErr *json.UnsupportedTypeError
-		assert.ErrorAs(t, err, &unsupportedTypeErr)
-	})
-}
 
 func TestCompareTags(t *testing.T) {
 	t.Parallel()
@@ -209,15 +135,22 @@ func TestDefaultRWConcern(t *testing.T) {
 	}
 }
 
+// rwInstance builds an instance group for the write-concern table.
+func rwInstance(name string, replicas int32, cfg *api.MemberConfigSpec) api.InstanceSpec {
+	return api.InstanceSpec{Name: name, Replicas: replicas, RSConfig: cfg}
+}
+
 func TestShouldSetDefaultRWConcern(t *testing.T) {
 	t.Parallel()
 
 	tests := map[string]struct {
 		shardingEnabled bool
 		arbiterEnabled  bool
-		externalNodes   []*api.ExternalNode
-		rwConcern       *api.DefaultRWConcern
-		want            bool
+		// instances replaces the legacy topology when set
+		instances     []api.InstanceSpec
+		externalNodes []*api.ExternalNode
+		rwConcern     *api.DefaultRWConcern
+		want          bool
 	}{
 		"PSS, no custom concern": {
 			want: false,
@@ -267,6 +200,40 @@ func TestShouldSetDefaultRWConcern(t *testing.T) {
 			rwConcern:       &api.DefaultRWConcern{WriteConcern: &api.DefaultWriteConcernSpec{W: "1"}},
 			want:            false,
 		},
+		"instances with an arbiter group": {
+			instances: []api.InstanceSpec{
+				rwInstance("mongod", 2, nil),
+				rwInstance("arb", 1, &api.MemberConfigSpec{
+					ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))}),
+			},
+			want: true,
+		},
+		"instances without an arbiter group": {
+			instances: []api.InstanceSpec{rwInstance("hot", 3, nil)},
+			want:      false,
+		},
+		"instances with a custom concern": {
+			instances: []api.InstanceSpec{rwInstance("hot", 3, nil)},
+			rwConcern: &api.DefaultRWConcern{WriteConcern: &api.DefaultWriteConcernSpec{W: "1"}},
+			want:      true,
+		},
+		"sharded instances with an arbiter group": {
+			shardingEnabled: true,
+			instances: []api.InstanceSpec{
+				rwInstance("mongod", 2, nil),
+				rwInstance("arb", 1, &api.MemberConfigSpec{
+					ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))}),
+			},
+			want: false,
+		},
+		"a nil external node is skipped": {
+			externalNodes: []*api.ExternalNode{nil, {ArbiterOnly: true}},
+			want:          true,
+		},
+		"only a nil external node": {
+			externalNodes: []*api.ExternalNode{nil},
+			want:          false,
+		},
 	}
 
 	for name, tc := range tests {
@@ -277,11 +244,25 @@ func TestShouldSetDefaultRWConcern(t *testing.T) {
 					DefaultRWConcern: tc.rwConcern,
 				},
 			}
+			arbiter := api.Arbiter{Enabled: tc.arbiterEnabled}
+			if tc.arbiterEnabled {
+				arbiter.Size = 1
+			}
 			rs := &api.ReplsetSpec{
-				Arbiter:       api.Arbiter{Enabled: tc.arbiterEnabled},
+				Arbiter:       arbiter,
 				ExternalNodes: tc.externalNodes,
 			}
-			assert.Equal(t, tc.want, shouldSetDefaultRWConcern(cr, rs))
+			if tc.instances != nil {
+				rs = &api.ReplsetSpec{
+					Instances:     tc.instances,
+					ExternalNodes: tc.externalNodes,
+				}
+			}
+
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.want, shouldSetDefaultRWConcern(cr, set, rs))
 		})
 	}
 }
@@ -358,105 +339,6 @@ func TestGetRoles(t *testing.T) {
 			assert.Equal(t, tt.expected, actual)
 		})
 	}
-}
-
-func TestUpdateConfigMembersExternalNodeLimit(t *testing.T) {
-	ctx := context.Background()
-	cr := newTestCR()
-	cr.Spec.ClusterServiceDNSMode = api.DNSModeInternal
-	cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
-	rs := cr.Spec.Replsets[0]
-	rs.Size = 49
-	objects := fakePodsForRS(cr, rs)
-	objects = append(objects, fakeStatefulset(cr, rs, rs.Size, "", naming.ComponentMongod))
-	r := buildFakeClient(objects...)
-	pods, err := psmdb.GetRSPods(ctx, r.client, cr, rs.Name)
-	require.NoError(t, err)
-	require.Len(t, pods.Items, 49)
-
-	initialConfig := mongo.RSConfig{Version: 1}
-	for i := range pods.Items {
-		member, err := r.getConfigMemberForPod(ctx, cr, rs, i, &pods.Items[i])
-		require.NoError(t, err)
-		initialConfig.Members = append(initialConfig.Members, member)
-	}
-	initialConfig.Members.UpdateVotes(ctx, initialConfig.Members, false, "")
-	externalNodes := []*api.ExternalNode{
-		{Host: "external-0.example.com", Port: 27017},
-		{Host: "external-1.example.com", Port: 27017},
-	}
-
-	tests := map[string]struct {
-		externalNodes   int
-		expectedMembers int
-	}{
-		"below limit": {externalNodes: 0, expectedMembers: 49},
-		"at limit":    {externalNodes: 1, expectedMembers: 50},
-		"above limit": {externalNodes: 2, expectedMembers: 50},
-	}
-	for name, tc := range tests {
-		t.Run(name, func(t *testing.T) {
-			rs.ExternalNodes = externalNodes[:tc.externalNodes]
-			cli := mongoFake.NewClientWithConfig(initialConfig)
-
-			// AddNew adds one member per call; repeat to check the 51st stays excluded.
-			for range 2 {
-				_, _, _, err := r.updateConfigMembers(ctx, cli, cr, rs, pods.Items)
-				require.NoError(t, err)
-				config, err := cli.ReadConfig(ctx)
-				require.NoError(t, err)
-
-				var hosts []string
-				for _, member := range config.Members {
-					hosts = append(hosts, member.Host)
-				}
-				assert.Len(t, config.Members, tc.expectedMembers)
-				if tc.externalNodes > 0 {
-					assert.Contains(t, hosts, "external-0.example.com:27017")
-				}
-				assert.NotContains(t, hosts, "external-1.example.com:27017")
-			}
-		})
-	}
-}
-
-// PVC resize and shrink delete the statefulset with orphaned pods. If the
-// cache drops it mid-reconcile, the replset pods can no longer be listed;
-// members must not be removed or lose their votes because of it.
-func TestUpdateConfigMembersStatefulSetOrphanDeleted(t *testing.T) {
-	ctx := t.Context()
-	cr := newTestCR()
-	cr.Spec.ClusterServiceDNSMode = api.DNSModeInternal
-	cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
-	rs := cr.Spec.Replsets[0]
-	rs.Size = 3
-	pods := fakePodsForRS(cr, rs)
-
-	withSts := buildFakeClient(append(pods, fakeStatefulset(cr, rs, rs.Size, "", naming.ComponentMongod))...)
-	podList, err := psmdb.GetRSPods(ctx, withSts.client, cr, rs.Name)
-	require.NoError(t, err)
-	require.Len(t, podList.Items, 3)
-
-	initialConfig := mongo.RSConfig{Version: 1}
-	for i := range podList.Items {
-		member, err := withSts.getConfigMemberForPod(ctx, cr, rs, i, &podList.Items[i])
-		require.NoError(t, err)
-		initialConfig.Members = append(initialConfig.Members, member)
-	}
-	initialConfig.Members.UpdateVotes(ctx, initialConfig.Members, false, "")
-
-	r := buildFakeClient(pods...)
-	noSts, err := psmdb.GetRSPods(ctx, r.client, cr, rs.Name)
-	require.NoError(t, err)
-	require.Empty(t, noSts.Items, "pods must not be listable without the statefulset")
-	cli := mongoFake.NewClientWithConfig(initialConfig)
-
-	_, _, _, err = r.updateConfigMembers(ctx, cli, cr, rs, podList.Items)
-	require.NoError(t, err)
-
-	config, err := cli.ReadConfig(ctx)
-	require.NoError(t, err)
-	assert.Equal(t, initialConfig.Members, config.Members)
 }
 
 func TestCompareRoles(t *testing.T) {
@@ -710,6 +592,463 @@ func TestLiveMembers(t *testing.T) {
 	}
 }
 
+func TestIsUnsafePSA(t *testing.T) {
+	arbiter := func(name string, replicas int32) api.InstanceSpec {
+		return api.InstanceSpec{Name: name, Replicas: replicas, RSConfig: &api.MemberConfigSpec{
+			ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))}}
+	}
+	data := func(name string, replicas int32) api.InstanceSpec {
+		return api.InstanceSpec{Name: name, Replicas: replicas, VolumeSpec: memberVol(),
+			RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(2))}}
+	}
+	nonVoting := func(name string, replicas int32) api.InstanceSpec {
+		return api.InstanceSpec{Name: name, Replicas: replicas, VolumeSpec: memberVol(),
+			RSConfig: &api.MemberConfigSpec{Votes: new(int32(0)), Priority: new(int32(0))}}
+	}
+
+	for _, tt := range []struct {
+		name      string
+		legacy    func(*api.PerconaServerMongoDB)
+		instances []api.InstanceSpec
+		unsafe    bool
+		want      bool
+	}{
+		{
+			name: "legacy PSA",
+			legacy: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].Size = new(int32(2))
+				cr.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
+			},
+			unsafe: true, want: true,
+		},
+		{
+			name: "the same topology without the unsafe flag",
+			legacy: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].Size = new(int32(2))
+				cr.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
+			},
+			unsafe: false, want: false,
+		},
+		{
+			name: "three data members and an arbiter is not a PSA",
+			legacy: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].Size = new(int32(3))
+				cr.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
+			},
+			unsafe: true, want: false,
+		},
+		{
+			name: "a non-voting member takes it out of PSA",
+			legacy: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].Size = new(int32(2))
+				cr.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
+				cr.Spec.Replsets[0].NonVoting = api.NonVotingSpec{Enabled: true, Size: 1}
+			},
+			unsafe: true, want: false,
+		},
+		{
+			name: "hidden members take it out of PSA",
+			legacy: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].Size = new(int32(2))
+				cr.Spec.Replsets[0].Arbiter = api.Arbiter{Enabled: true, Size: 1}
+				cr.Spec.Replsets[0].Hidden = api.HiddenSpec{Enabled: true, Size: 2}
+			},
+			unsafe: true, want: false,
+		},
+		{
+			name:      "instances under the reserved names",
+			instances: []api.InstanceSpec{data("mongod", 2), arbiter("arbiter", 1)},
+			unsafe:    true, want: true,
+		},
+		{
+			name:      "instances under custom names",
+			instances: []api.InstanceSpec{data("hot", 2), arbiter("arb", 1)},
+			unsafe:    true, want: true,
+		},
+		{
+			name:      "two data voters split across groups",
+			instances: []api.InstanceSpec{data("hot", 1), data("cold", 1), arbiter("arb", 1)},
+			unsafe:    true, want: true,
+		},
+		{
+			name:      "three data voters across groups is not a PSA",
+			instances: []api.InstanceSpec{data("hot", 2), data("cold", 1), arbiter("arb", 1)},
+			unsafe:    true, want: false,
+		},
+		{
+			name:      "two arbiters is not a PSA",
+			instances: []api.InstanceSpec{data("hot", 2), arbiter("arb", 2)},
+			unsafe:    true, want: false,
+		},
+		{
+			name:      "no arbiter is not a PSA",
+			instances: []api.InstanceSpec{data("hot", 2)},
+			unsafe:    true, want: false,
+		},
+		{
+			name:      "a non-voting group takes instances out of PSA",
+			instances: []api.InstanceSpec{data("hot", 2), arbiter("arb", 1), nonVoting("ro", 1)},
+			unsafe:    true, want: false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var cr *api.PerconaServerMongoDB
+			if tt.instances != nil {
+				cr = instanceCR(t, "psa-cr", "psa", tt.instances, unsafeSize)
+			} else {
+				cr = legacyCR(t, "psa-cr", "psa", func(c *api.PerconaServerMongoDB) {
+					c.Spec.Unsafe.ReplsetSize = true
+					tt.legacy(c)
+				})
+			}
+			cr.Spec.Unsafe.ReplsetSize = tt.unsafe
+
+			set, err := membergroup.Resolve(cr, cr.Spec.Replsets[0])
+			require.NoError(t, err)
+
+			assert.Equal(t, tt.want, isUnsafePSA(cr, set))
+		})
+	}
+}
+
+func memberVol() *api.VolumeSpec {
+	return &api.VolumeSpec{PersistentVolumeClaim: api.PVCSpec{
+		PersistentVolumeClaimSpec: &corev1.PersistentVolumeClaimSpec{
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+			},
+		}}}
+}
+
+func dataGroup(name string, replicas int32, priority int32) api.InstanceSpec {
+	return api.InstanceSpec{
+		Name: name, Replicas: replicas, VolumeSpec: memberVol(),
+		RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(priority)},
+	}
+}
+
+func TestBootstrapPod(t *testing.T) {
+	type podSpec struct {
+		group   string
+		ordinal int
+		ready   bool
+	}
+
+	for _, tt := range []struct {
+		name      string
+		instances []api.InstanceSpec
+		pods      []podSpec
+		wantPod   string
+		wantGroup string
+		wantErr   string
+	}{
+		{
+			name:      "the lowest ready ordinal of the only group",
+			instances: []api.InstanceSpec{dataGroup("mongod", 3, 2)},
+			pods: []podSpec{
+				{"mongod", 0, true}, {"mongod", 1, true}, {"mongod", 2, true},
+			},
+			wantPod: "boot-cr-rs0-0", wantGroup: "mongod",
+		},
+		{
+			name:      "a pod that is not ready is skipped",
+			instances: []api.InstanceSpec{dataGroup("mongod", 3, 2)},
+			pods: []podSpec{
+				{"mongod", 0, false}, {"mongod", 1, true}, {"mongod", 2, true},
+			},
+			wantPod: "boot-cr-rs0-1", wantGroup: "mongod",
+		},
+		{
+			name:      "a pod beyond the declared replica count is skipped",
+			instances: []api.InstanceSpec{dataGroup("mongod", 2, 2)},
+			pods: []podSpec{
+				{"mongod", 0, false}, {"mongod", 1, false}, {"mongod", 2, true},
+			},
+			wantErr: "no ready primary-eligible member pod",
+		},
+		{
+			name: "the highest-priority group goes first",
+			instances: []api.InstanceSpec{
+				dataGroup("warm", 1, 5), dataGroup("hot", 1, 10), dataGroup("cold", 1, 2),
+			},
+			pods: []podSpec{
+				{"cold", 0, true}, {"hot", 0, true}, {"warm", 0, true},
+			},
+			wantPod: "boot-cr-rs0-hot-0", wantGroup: "hot",
+		},
+		{
+			name: "groups of equal priority break the tie by name",
+			instances: []api.InstanceSpec{
+				dataGroup("b", 1, 5), dataGroup("a", 1, 5), dataGroup("c", 1, 5),
+			},
+			pods: []podSpec{
+				{"a", 0, true}, {"b", 0, true}, {"c", 0, true},
+			},
+			wantPod: "boot-cr-rs0-a-0", wantGroup: "a",
+		},
+		{
+			name: "never an arbiter",
+			instances: []api.InstanceSpec{
+				dataGroup("data", 3, 2),
+				{Name: "arb", Replicas: 1, RSConfig: &api.MemberConfigSpec{
+					ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))}},
+			},
+			pods:    []podSpec{{"arb", 0, true}},
+			wantErr: "no ready primary-eligible member pod",
+		},
+		{
+			name: "never a hidden member",
+			instances: []api.InstanceSpec{
+				dataGroup("data", 3, 2),
+				{Name: "hid", Replicas: 1, VolumeSpec: memberVol(), RSConfig: &api.MemberConfigSpec{
+					Hidden: new(true), Votes: new(int32(1)), Priority: new(int32(0))}},
+			},
+			pods:    []podSpec{{"hid", 0, true}},
+			wantErr: "no ready primary-eligible member pod",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+
+			cr := instanceCR(t, "boot-cr", "boot", tt.instances, unsafeSize)
+			rs := cr.Spec.Replsets[0]
+
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+
+			objs := []client.Object{cr}
+			for _, p := range tt.pods {
+				pod := groupPod(cr, rs, resolveGroup(t, cr, rs, p.group), p.ordinal)
+				if !p.ready {
+					pod = notReady(pod)
+				}
+				objs = append(objs, pod)
+			}
+			r := buildFakeClient(objs...)
+
+			pod, group, err := r.bootstrapPod(ctx, cr, rs, set)
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPod, pod.Name)
+			assert.Equal(t, tt.wantGroup, group.Name)
+		})
+	}
+}
+
+func TestBootstrapPodChecksTheGroupsContainer(t *testing.T) {
+	ctx := t.Context()
+
+	cr := instanceCR(t, "boot-cr", "boot", []api.InstanceSpec{dataGroup("mongod", 1, 2)}, unsafeSize)
+	rs := cr.Spec.Replsets[0]
+
+	set, err := membergroup.Resolve(cr, rs)
+	require.NoError(t, err)
+
+	group := resolveGroup(t, cr, rs, "mongod")
+	pod := groupPod(cr, rs, group, 0)
+
+	// The pod is ready, but the running container is not the group's.
+	pod.Spec.Containers[0].Name = "something-else"
+	pod.Status.ContainerStatuses[0].Name = "something-else"
+
+	r := buildFakeClient(cr, pod)
+
+	_, _, err = r.bootstrapPod(ctx, cr, rs, set)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no ready primary-eligible member pod")
+}
+
+// fakeResolver is a test double for dnsResolver.
+type fakeResolver struct {
+	ips     []net.IPAddr
+	err     error
+	gotHost string
+}
+
+func TestMongoExpression(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		function string
+		argument any
+		expected string
+	}{
+		{
+			name:     "replica set configuration",
+			function: "rs.initiate",
+			argument: map[string]any{
+				"_id": "rs0",
+				"members": []map[string]any{
+					{"_id": 0, "host": "mongo-0:27017", "arbiterOnly": false},
+				},
+				"version": 1,
+			},
+			expected: `rs.initiate({"_id":"rs0","members":[{"_id":0,"arbiterOnly":false,"host":"mongo-0:27017"}],"version":1})`,
+		},
+		{
+			name:     "user credentials with special characters",
+			function: `db.getSiblingDB("admin").createUser`,
+			argument: map[string]any{
+				"user":  "user'Admin",
+				"pwd":   "quote\"back\\slash\n\t$(false);`false`$HOME",
+				"roles": []string{"userAdminAnyDatabase"},
+			},
+			expected: `db.getSiblingDB("admin").createUser({"pwd":"quote\"back\\slash\n\t$(false);` + "`false`" + `$HOME","roles":["userAdminAnyDatabase"],"user":"user'Admin"})`,
+		},
+		{
+			name:     "string argument with special characters",
+			function: "print",
+			argument: `<>&"'\`,
+			expected: `print("\u003c\u003e\u0026\"'\\")`,
+		},
+		{
+			name:     "nil argument",
+			function: "print",
+			expected: "print(null)",
+		},
+		{
+			name:     "empty document",
+			function: "rs.initiate",
+			argument: map[string]any{},
+			expected: "rs.initiate({})",
+		},
+		{
+			name:     "empty array",
+			function: "print",
+			argument: []string{},
+			expected: "print([])",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			expression, err := mongoExpression(tt.function, tt.argument)
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, expression)
+		})
+	}
+
+	t.Run("unsupported argument", func(t *testing.T) {
+		t.Parallel()
+
+		expression, err := mongoExpression("rs.initiate", map[string]any{"unsupported": make(chan int)})
+		require.ErrorContains(t, err, "marshal mongo expression argument")
+		assert.Empty(t, expression)
+		var unsupportedTypeErr *json.UnsupportedTypeError
+		assert.ErrorAs(t, err, &unsupportedTypeErr)
+	})
+}
+
+func TestUpdateConfigMembersExternalNodeLimit(t *testing.T) {
+	ctx := context.Background()
+	cr := newTestCR()
+	cr.Spec.ClusterServiceDNSMode = api.DNSModeInternal
+	cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
+	rs := cr.Spec.Replsets[0]
+	rs.Size = new(int32(49))
+	objects := fakePodsForRS(cr, rs)
+	objects = append(objects, fakeStatefulset(cr, rs, rs.GetMongodSize(), "", naming.ComponentMongod))
+	r := buildFakeClient(objects...)
+	pods, err := psmdb.GetRSPods(ctx, r.client, cr, rs.Name)
+	require.NoError(t, err)
+	require.Len(t, pods.Items, 49)
+	set, err := membergroup.Resolve(cr, rs)
+	require.NoError(t, err)
+
+	initialConfig := mongo.RSConfig{Version: 1}
+	for i := range pods.Items {
+		member, err := r.getConfigMemberForPod(ctx, cr, rs, set, i, &pods.Items[i])
+		require.NoError(t, err)
+		initialConfig.Members = append(initialConfig.Members, member)
+	}
+	initialConfig.Members.UpdateVotes(ctx, initialConfig.Members, false, "")
+	externalNodes := []*api.ExternalNode{
+		{Host: "external-0.example.com", Port: 27017},
+		{Host: "external-1.example.com", Port: 27017},
+	}
+
+	tests := map[string]struct {
+		externalNodes   int
+		expectedMembers int
+	}{
+		"below limit": {externalNodes: 0, expectedMembers: 49},
+		"at limit":    {externalNodes: 1, expectedMembers: 50},
+		"above limit": {externalNodes: 2, expectedMembers: 50},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			rs.ExternalNodes = externalNodes[:tc.externalNodes]
+			cli := mongoFake.NewClientWithConfig(initialConfig)
+
+			// AddNew adds one member per call; repeat to check the 51st stays excluded.
+			for range 2 {
+				_, _, _, err := r.updateConfigMembers(ctx, cli, cr, rs, set, pods.Items)
+				require.NoError(t, err)
+				config, err := cli.ReadConfig(ctx)
+				require.NoError(t, err)
+
+				var hosts []string
+				for _, member := range config.Members {
+					hosts = append(hosts, member.Host)
+				}
+				assert.Len(t, config.Members, tc.expectedMembers)
+				if tc.externalNodes > 0 {
+					assert.Contains(t, hosts, "external-0.example.com:27017")
+				}
+				assert.NotContains(t, hosts, "external-1.example.com:27017")
+			}
+		})
+	}
+}
+
+// PVC resize and shrink delete the statefulset with orphaned pods. If the
+// cache drops it mid-reconcile, the replset pods can no longer be listed;
+// members must not be removed or lose their votes because of it.
+func TestUpdateConfigMembersStatefulSetOrphanDeleted(t *testing.T) {
+	ctx := t.Context()
+	cr := newTestCR()
+	cr.Spec.ClusterServiceDNSMode = api.DNSModeInternal
+	cr.Spec.ClusterServiceDNSSuffix = "svc.cluster.local"
+	rs := cr.Spec.Replsets[0]
+	rs.Size = new(int32(3))
+	pods := fakePodsForRS(cr, rs)
+
+	withSts := buildFakeClient(append(pods, fakeStatefulset(cr, rs, rs.GetMongodSize(), "", naming.ComponentMongod))...)
+	podList, err := psmdb.GetRSPods(ctx, withSts.client, cr, rs.Name)
+	require.NoError(t, err)
+	require.Len(t, podList.Items, 3)
+	set, err := membergroup.Resolve(cr, rs)
+	require.NoError(t, err)
+
+	initialConfig := mongo.RSConfig{Version: 1}
+	for i := range podList.Items {
+		member, err := withSts.getConfigMemberForPod(ctx, cr, rs, set, i, &podList.Items[i])
+		require.NoError(t, err)
+		initialConfig.Members = append(initialConfig.Members, member)
+	}
+	initialConfig.Members.UpdateVotes(ctx, initialConfig.Members, false, "")
+
+	r := buildFakeClient(pods...)
+	noSts, err := psmdb.GetRSPods(ctx, r.client, cr, rs.Name)
+	require.NoError(t, err)
+	require.Empty(t, noSts.Items, "pods must not be listable without the statefulset")
+	cli := mongoFake.NewClientWithConfig(initialConfig)
+
+	_, _, _, err = r.updateConfigMembers(ctx, cli, cr, rs, set, podList.Items)
+	require.NoError(t, err)
+
+	config, err := cli.ReadConfig(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, initialConfig.Members, config.Members)
+}
+
 func TestRemoveUndesiredMembers(t *testing.T) {
 	t.Parallel()
 
@@ -877,13 +1216,6 @@ func TestRemoveUndesiredMembers(t *testing.T) {
 			assert.NotEmptyf(t, cfg.Members, "config must never be left without members")
 		})
 	}
-}
-
-// fakeResolver is a test double for dnsResolver.
-type fakeResolver struct {
-	ips     []net.IPAddr
-	err     error
-	gotHost string
 }
 
 func (f *fakeResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {

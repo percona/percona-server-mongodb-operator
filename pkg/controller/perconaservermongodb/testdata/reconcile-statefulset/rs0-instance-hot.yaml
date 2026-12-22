@@ -2,13 +2,13 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   labels:
-    app.kubernetes.io/component: cfg
+    app.kubernetes.io/component: hot
     app.kubernetes.io/instance: reconcile-statefulset-cr
     app.kubernetes.io/managed-by: percona-server-mongodb-operator
     app.kubernetes.io/name: percona-server-mongodb
     app.kubernetes.io/part-of: percona-server-mongodb
-    app.kubernetes.io/replset: cfg
-  name: reconcile-statefulset-cr-cfg
+    app.kubernetes.io/replset: rs0
+  name: reconcile-statefulset-cr-rs0-hot
   namespace: reconcile-statefulset
   ownerReferences:
   - apiVersion: psmdb.percona.com/v1
@@ -18,39 +18,39 @@ metadata:
     uid: ""
   resourceVersion: "1"
 spec:
-  replicas: 3
+  replicas: 2
   selector:
     matchLabels:
-      app.kubernetes.io/component: cfg
+      app.kubernetes.io/component: hot
       app.kubernetes.io/instance: reconcile-statefulset-cr
       app.kubernetes.io/managed-by: percona-server-mongodb-operator
       app.kubernetes.io/name: percona-server-mongodb
       app.kubernetes.io/part-of: percona-server-mongodb
-      app.kubernetes.io/replset: cfg
-  serviceName: reconcile-statefulset-cr-cfg
+      app.kubernetes.io/replset: rs0
+  serviceName: reconcile-statefulset-cr-rs0
   template:
     metadata:
       annotations:
         percona.com/configuration-hash: e0844d27afffb9c39679f2f44ffe3d7e
       labels:
-        app.kubernetes.io/component: cfg
+        app.kubernetes.io/component: hot
         app.kubernetes.io/instance: reconcile-statefulset-cr
         app.kubernetes.io/managed-by: percona-server-mongodb-operator
         app.kubernetes.io/name: percona-server-mongodb
         app.kubernetes.io/part-of: percona-server-mongodb
-        app.kubernetes.io/replset: cfg
+        app.kubernetes.io/replset: rs0
     spec:
       affinity:
         podAntiAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
           - labelSelector:
               matchLabels:
-                app.kubernetes.io/component: cfg
+                app.kubernetes.io/component: hot
                 app.kubernetes.io/instance: reconcile-statefulset-cr
                 app.kubernetes.io/managed-by: percona-server-mongodb-operator
                 app.kubernetes.io/name: percona-server-mongodb
                 app.kubernetes.io/part-of: percona-server-mongodb
-                app.kubernetes.io/replset: cfg
+                app.kubernetes.io/replset: rs0
             topologyKey: kubernetes.io/hostname
       containers:
       - args:
@@ -58,16 +58,16 @@ spec:
         - --auth
         - --dbpath=/data/db
         - --port=27017
-        - --replSet=cfg
+        - --replSet=rs0
         - --storageEngine=wiredTiger
         - --relaxPermChecks
         - --sslAllowInvalidCertificates
         - --clusterAuthMode=x509
         - --tlsMode=preferTLS
-        - --configsvr
+        - --shardsvr
         - --enableEncryption
         - --encryptionKeyFile=/etc/mongodb-encryption/encryption-key
-        - --wiredTigerCacheSizeGB=0.25
+        - --wiredTigerCacheSizeGB=1.36
         - --wiredTigerIndexPrefixCompression=true
         - --quiet
         command:
@@ -80,19 +80,19 @@ spec:
         - name: MONGODB_PORT
           value: "27017"
         - name: MONGODB_REPLSET
-          value: cfg
+          value: rs0
         - name: LOGCOLLECTOR_ENABLED
           value: "true"
-        - name: CFG_TEST_ENV1
-          value: cfg-test-value1
-        - name: CFG_TEST_ENV2
-          value: cfg-test-value2
+        - name: TEST_ENV1
+          value: test-value1
+        - name: TEST_ENV2
+          value: test-value2
         envFrom:
         - secretRef:
             name: internal-reconcile-statefulset-cr-users
             optional: false
         - configMapRef:
-            name: test-configmap-cfg
+            name: test-configmap
             optional: true
         image: percona/percona-server-mongodb:sometag
         imagePullPolicy: Always
@@ -118,6 +118,32 @@ spec:
         ports:
         - containerPort: 27017
           name: mongodb
+        readinessProbe:
+          exec:
+            command:
+            - /opt/percona/mongodb-healthcheck
+            - k8s
+            - readiness
+            - --component
+            - mongod
+            - --ssl
+            - --sslInsecure
+            - --sslCAFile
+            - /etc/mongodb-ssl/ca.crt
+            - --sslPEMKeyFile
+            - /tmp/tls.pem
+          failureThreshold: 8
+          initialDelaySeconds: 10
+          periodSeconds: 3
+          successThreshold: 1
+          timeoutSeconds: 2
+        resources:
+          limits:
+            cpu: "2"
+            memory: 4G
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1001
         startupProbe:
           exec:
             command:
@@ -136,40 +162,9 @@ spec:
           periodSeconds: 10
           successThreshold: 1
           timeoutSeconds: 10
-        readinessProbe:
-          exec:
-            command:
-            - /opt/percona/mongodb-healthcheck
-            - k8s
-            - readiness
-            - --component
-            - mongod
-            - --ssl
-            - --sslInsecure
-            - --sslCAFile
-            - /etc/mongodb-ssl/ca.crt
-            - --sslPEMKeyFile
-            - /tmp/tls.pem
-          failureThreshold: 3
-          initialDelaySeconds: 10
-          periodSeconds: 3
-          successThreshold: 1
-          timeoutSeconds: 2
-        resources:
-          limits:
-            cpu: 600m
-            memory: 1Gi
-          requests:
-            cpu: 300m
-            memory: 1Gi
-        securityContext:
-          runAsNonRoot: true
-          runAsUser: 1001
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
-        - mountPath: /data/db/logs
-          name: mongod-logs
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -204,7 +199,7 @@ spec:
               name: internal-reconcile-statefulset-cr-users
               optional: false
         - name: PBM_MONGODB_REPLSET
-          value: cfg
+          value: rs0
         - name: PBM_MONGODB_PORT
           value: "27017"
         - name: PBM_AGENT_SIDECAR
@@ -264,8 +259,8 @@ spec:
             cpu: 200m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db/logs
-          name: mongod-logs
+        - mountPath: /data/db
+          name: mongod-data
         - mountPath: /opt/percona
           name: bin
         - mountPath: /opt/percona/logcollector/fluentbit/custom
@@ -302,8 +297,8 @@ spec:
             cpu: 200m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db/logs
-          name: mongod-logs
+        - mountPath: /data/db
+          name: mongod-data
         - mountPath: /opt/percona
           name: bin
         - mountPath: /etc/users-secret
@@ -320,11 +315,8 @@ spec:
         name: mongo-init
         resources:
           limits:
-            cpu: 600m
-            memory: 1Gi
-          requests:
-            cpu: 300m
-            memory: 1Gi
+            cpu: "2"
+            memory: 4G
         volumeMounts:
         - mountPath: /opt/percona
           name: bin
@@ -377,17 +369,8 @@ spec:
       - ReadWriteOnce
       resources:
         requests:
-          storage: 3Gi
-    status: {}
-  - metadata:
-      name: mongod-logs
-      namespace: reconcile-statefulset
-    spec:
-      accessModes:
-      - ReadWriteOnce
-      resources:
-        requests:
-          storage: 2Gi
+          storage: 42Gi
+      storageClassName: fast-nvme
     status: {}
 status:
   availableReplicas: 0
