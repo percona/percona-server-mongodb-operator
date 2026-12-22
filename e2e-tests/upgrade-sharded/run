@@ -23,6 +23,8 @@ if [[ ${INIT_OPERATOR_VER} == "${TARGET_OPERATOR_VER}" ]]; then
 	INIT_OPERATOR_VER=$(curl -s https://check.percona.com/versions/v1/psmdb-operator | jq -r '.versions[].operator' | sort -V | tail -n2 | head -n1)
 fi
 GIT_TAG="v${INIT_OPERATOR_VER}"
+# the backup is taken before crVersion is raised
+backup_ext=$(default_backup_extension "${INIT_OPERATOR_VER}")
 
 case $(curl -s -o /dev/null -w "%{http_code}" 'https://check.percona.com/versions/v1/psmdb-operator/'${INIT_OPERATOR_VER}/'latest?databaseVersion='${MONGO_VER}'') in
 	'200')
@@ -267,7 +269,7 @@ function main() {
 	desc 'drop collection and do restore with new version'
 	run_mongos 'use myApp\n db.test.drop()' "myApp:myPass@${cluster}-mongos.${namespace}"
 
-	check_backup_in_storage ${backup_name_local_s3} local-s3 rs0 'myApp.test.gz'
+	check_backup_in_storage ${backup_name_local_s3} local-s3 rs0 "myApp.test.${backup_ext}"
 	run_mongos 'use myApp\n db.test.insert({ x: 100501 })' "myApp:myPass@${cluster}-mongos.${namespace}"
 	compare_mongos_cmd "find" "myApp:myPass@$cluster-mongos.$namespace" "-2nd" ".svc.cluster.local" "myApp" "test"
 	run_restore "$backup_name_local_s3"

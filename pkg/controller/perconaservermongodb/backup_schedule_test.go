@@ -16,6 +16,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	"github.com/percona/percona-backup-mongodb/pbm/compress"
+
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 )
@@ -116,6 +118,46 @@ func TestCatchUpMissedScheduledBackup(t *testing.T) {
 	list := api.PerconaServerMongoDBBackupList{}
 	require.NoError(t, cl.List(t.Context(), &list, &client.ListOptions{Namespace: "db"}))
 	assert.GreaterOrEqual(t, len(list.Items), 2, "expected a catch-up PerconaServerMongoDBBackup after a missed daily tick")
+}
+
+func TestCatchUpMissedScheduledBackupSkipsTaskEdit(t *testing.T) {
+	t.Parallel()
+
+	cr := &api.PerconaServerMongoDB{
+		Name: "cluster1", Namespace: "db",
+		Spec: api.PerconaServerMongoDBSpec{CRVersion: "1.26.0"},
+	}
+	task := api.BackupTaskSpec{
+		Name:            "daily",
+		Enabled:         true,
+		Schedule:        "0 1 * * *",
+		StorageName:     "s3-us-west",
+		CompressionType: compress.CompressionTypeGZIP,
+	}
+	old := &api.PerconaServerMongoDBBackup{
+		Name:              "cron-old",
+		Namespace:         "db",
+		CreationTimestamp: metav1.NewTime(time.Date(2026, 7, 12, 1, 0, 0, 0, time.UTC)),
+		Labels:            naming.ScheduledBackupLabels(cr, &task),
+		Spec: api.PerconaServerMongoDBBackupSpec{
+			ClusterName: cr.Name,
+			StorageName: task.StorageName,
+		},
+		Status: api.PerconaServerMongoDBBackupStatus{State: api.BackupStateReady},
+	}
+	r := buildFakeClient(cr, old)
+	r.crons = stoppedCronRegistry()
+
+	beforeTick := time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, r.createOrUpdateBackupTaskAt(t.Context(), cr, task, beforeTick))
+
+	task.CompressionType = compress.CompressionTypeS2
+	afterTick := time.Date(2026, 7, 13, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, r.createOrUpdateBackupTaskAt(t.Context(), cr, task, afterTick))
+
+	list := api.PerconaServerMongoDBBackupList{}
+	require.NoError(t, r.client.List(t.Context(), &list, &client.ListOptions{Namespace: "db"}))
+	assert.Len(t, list.Items, 1, "editing a registered task must not start a backup")
 }
 
 func TestCatchUpMissedScheduledBackupSkipsFirstInstall(t *testing.T) {

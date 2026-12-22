@@ -1761,6 +1761,16 @@ func (cr *PerconaServerMongoDB) CompareVersion(version string) int {
 	return cr.Version().Compare(v.Must(v.NewVersion(version)))
 }
 
+// DefaultBackupCompression returns the compression type for a backup that does
+// not set one. Levels mean different things per type, so a backup that sets
+// only the level keeps gzip, the type the level was chosen for.
+func (cr *PerconaServerMongoDB) DefaultBackupCompression(level *int) compress.CompressionType {
+	if cr.CompareVersion("1.26.0") < 0 || level != nil {
+		return compress.CompressionTypeGZIP
+	}
+	return compress.CompressionTypeS2
+}
+
 func (cr *PerconaServerMongoDB) CompareMongoDBVersion(version string) (int, error) {
 	mongoVer, err := v.NewVersion(cr.Status.MongoVersion)
 	if err != nil {

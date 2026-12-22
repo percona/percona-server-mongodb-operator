@@ -8,6 +8,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/robfig/cron/v3"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -113,7 +114,7 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateBackupTaskAt(ctx context.C
 	if ok {
 		t = bj.(BackupScheduleJob)
 
-		if t.Schedule == task.Schedule && t.StorageName == task.StorageName {
+		if equality.Semantic.DeepEqual(t.BackupTaskSpec, task) {
 			return nil
 		}
 	}
@@ -130,9 +131,13 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateBackupTaskAt(ctx context.C
 		logf.FromContext(ctx).Info(".keep option does not work with incremental backups", "name", task.Name, "namespace", cr.Namespace)
 	}
 
-	if err := r.catchUpMissedScheduledBackup(ctx, cr, task, now); err != nil {
-		r.crons.crons.Remove(jobID)
-		return err
+	// A registered job has not missed a tick, so editing its task must not start
+	// a backup.
+	if !ok {
+		if err := r.catchUpMissedScheduledBackup(ctx, cr, task, now); err != nil {
+			r.crons.crons.Remove(jobID)
+			return err
+		}
 	}
 
 	r.crons.backupJobs.Store(task.JobName(cr), BackupScheduleJob{
