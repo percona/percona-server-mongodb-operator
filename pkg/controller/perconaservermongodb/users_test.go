@@ -15,6 +15,12 @@ type userStoreClient struct {
 	mongo.Client
 	users     map[string]*mongo.User
 	passwords map[string]string
+	roles     []string
+}
+
+func (c *userStoreClient) CreateRole(_ context.Context, _ string, role mongo.Role) error {
+	c.roles = append(c.roles, role.Role)
+	return nil
 }
 
 func newUserStoreClient(users ...string) *userStoreClient {

@@ -23,16 +23,54 @@ import (
 func getUserSecret(ctx context.Context, cl client.Reader, cr *api.PerconaServerMongoDB, name string) (corev1.Secret, error) {
 	secrets := corev1.Secret{}
 	err := cl.Get(ctx, types.NamespacedName{Name: name, Namespace: cr.Namespace}, &secrets)
-	return secrets, errors.Wrap(err, "get user secrets")
+	return secrets, errors.Wrapf(err, "get secret %s", name)
+}
+
+// getUsersSecretIfExists returns the users secret from spec.secrets.users, or
+// an empty secret if it does not exist.
+func getUsersSecretIfExists(ctx context.Context, cl client.Reader, cr *api.PerconaServerMongoDB) (*corev1.Secret, error) {
+	secret, err := getUserSecret(ctx, cl, cr, cr.Spec.Secrets.Users)
+	if k8serrors.IsNotFound(err) {
+		return &corev1.Secret{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &secret, nil
+}
+
+// credentialsPendingSync reports whether the credentials of role are only in
+// usersSecret and reconcileUsers can copy them to internalSecret without
+// changing MongoDB. That holds for databaseAdmin and search while the internal
+// secret has no username key for them: updateSysUsers queues them only when
+// that key is present. Keep the two conditions in sync. Once the keys are
+// copied, the user is created on a later reconcile. reconcileUsers copies them
+// only while the cluster is ready.
+//
+// The other roles are never pending: reconcileUsers renames them in MongoDB
+// before it copies the secret, which fails while the user does not exist, and
+// the mongod healthcheck logs in as clusterMonitor.
+func credentialsPendingSync(role api.SystemUserRole, internalSecret, usersSecret *corev1.Secret) bool {
+	if role != api.RoleDatabaseAdmin && role != api.RoleSearch {
+		return false
+	}
+	if _, ok := internalSecret.Data[role.EnvKeyUsername()]; ok {
+		return false
+	}
+	_, err := getCredentials(usersSecret, role)
+	return err == nil
 }
 
 func getInternalCredentials(ctx context.Context, cl client.Reader, cr *api.PerconaServerMongoDB, role api.SystemUserRole) (psmdb.Credentials, error) {
 	usersSecret, err := getUserSecret(ctx, cl, cr, api.UserSecretName(cr))
 	if err != nil {
-		return psmdb.Credentials{}, errors.Wrap(err, "failed to get user secret")
+		return psmdb.Credentials{}, err
 	}
 	return getCredentials(&usersSecret, role)
 }
+
+// errCredentialsNotFound means the secret has no username or password for a role.
+var errCredentialsNotFound = errors.New("credentials not found")
 
 func getCredentials(secret *corev1.Secret, role api.SystemUserRole) (psmdb.Credentials, error) {
 	creds := psmdb.Credentials{AuthSource: "admin"}
@@ -44,7 +82,7 @@ func getCredentials(secret *corev1.Secret, role api.SystemUserRole) (psmdb.Crede
 	creds.Password = string(secret.Data[envKeyPass])
 
 	if creds.Username == "" || creds.Password == "" {
-		return creds, errors.Errorf("can't find credentials for role %s", role)
+		return creds, errors.Wrapf(errCredentialsNotFound, "role %s", role)
 	}
 
 	return creds, nil

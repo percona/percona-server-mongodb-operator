@@ -197,7 +197,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCluster(ctx context.Context, cr
 			return api.AppStateInit, nil, errors.Wrap(err, "handleReplsetInit")
 		}
 
-		err = r.createOrUpdateSystemUsers(ctx, cr, replset)
+		err = r.createOrUpdateSystemUsers(ctx, cr, replset, true)
 		if err != nil {
 			return api.AppStateInit, nil, errors.Wrap(err, "create system users")
 		}
@@ -238,10 +238,24 @@ func (r *ReconcilePerconaServerMongoDB) reconcileCluster(ctx context.Context, cr
 		return api.AppStateInit, nil, errors.Wrap(err, "failed to check running restore")
 	}
 
-	if !rstRunning {
-		err = r.createOrUpdateSystemUsers(ctx, cr, replset)
+	// A replset that is not marked initialized yet is still bootstrapping, even
+	// when clusterAdmin can log in: an earlier attempt may have created
+	// clusterAdmin and then failed on another user.
+	bootstrap := !cr.Status.Replsets[replset.Name].Initialized
+	switch {
+	case !rstRunning:
+		err = r.createOrUpdateSystemUsers(ctx, cr, replset, bootstrap)
 		if err != nil {
 			return api.AppStateInit, nil, errors.Wrap(err, "create system users")
+		}
+	case bootstrap:
+		// A logical restore swaps users and roles in admin, so nothing is written
+		// to MongoDB here. The credentials are still checked, so the replset is
+		// not marked initialized below without them. The users are created
+		// after the restore.
+		_, err = r.systemUserCredentials(ctx, cr, true)
+		if err != nil {
+			return api.AppStateInit, nil, errors.Wrap(err, "check system user credentials")
 		}
 	}
 
@@ -1246,8 +1260,17 @@ func compareRoles(x []mongo.Role, y []mongo.Role) bool {
 	return true
 }
 
-func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec) error {
+// createOrUpdateSystemUsers creates the system users and updates their roles.
+// It reads their credentials with systemUserCredentials before it connects, so
+// during bootstrap a missing credential is an error and this function writes
+// nothing to MongoDB.
+func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec, bootstrap bool) error {
 	log := logf.FromContext(ctx)
+
+	users, err := r.systemUserCredentials(ctx, cr, bootstrap)
+	if err != nil {
+		return err
+	}
 
 	cli, err := r.mongoClientWithRole(ctx, cr, replset, api.RoleUserAdmin)
 	if err != nil {
@@ -1334,17 +1357,8 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 		return errors.Wrap(err, "create or update system role")
 	}
 
-	users := []api.SystemUserRole{api.RoleClusterAdmin, api.RoleClusterMonitor, api.RoleBackup, api.RoleDatabaseAdmin}
-	if cr.IsSearchEnabled() {
-		users = append(users, api.RoleSearch)
-	}
-
-	for _, role := range users {
-		creds, err := getInternalCredentials(ctx, r.client, cr, role)
-		if err != nil {
-			log.Error(err, "failed to get credentials", "role", role)
-			continue
-		}
+	for _, u := range users {
+		role, creds := u.role, u.creds
 		user, err := cli.GetUserInfo(ctx, creds.Username, "admin")
 		if err != nil {
 			return errors.Wrap(err, "get user info")
@@ -1353,7 +1367,7 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 			log.Info("Creating user", "database", "admin", "user", creds.Username)
 			err = cli.CreateUser(ctx, "admin", creds.Username, creds.Password, getRoles(cr, role)...)
 			if err != nil {
-				return errors.Wrapf(err, "failed to create user %s", role)
+				return errors.Wrapf(err, "create user %s", role)
 			}
 			continue
 		}
@@ -1361,11 +1375,82 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 			log.Info("Updating user roles", "database", "admin", "user", creds.Username, "currentRoles", user.Roles, "newRoles", getRoles(cr, role))
 			err = cli.UpdateUserRoles(ctx, "admin", creds.Username, getRoles(cr, role))
 			if err != nil {
-				return errors.Wrapf(err, "failed to create user %s", role)
+				return errors.Wrapf(err, "update roles of user %s", role)
 			}
 		}
 	}
 	return nil
+}
+
+type systemUserCreds struct {
+	role  api.SystemUserRole
+	creds psmdb.Credentials
+}
+
+// systemUserCredentials returns the credentials of the system users from the
+// internal users secret. It does not connect to MongoDB.
+//
+// bootstrap is true while the replset is not marked initialized. Then a system
+// user without credentials in the internal users secret is an error. On an
+// initialized replset such a user is logged and left out. In both cases
+// databaseAdmin and search are left out while their credentials are pending
+// sync (see credentialsPendingSync).
+func (r *ReconcilePerconaServerMongoDB) systemUserCredentials(ctx context.Context, cr *api.PerconaServerMongoDB, bootstrap bool) ([]systemUserCreds, error) {
+	roles := []api.SystemUserRole{api.RoleClusterAdmin, api.RoleClusterMonitor, api.RoleBackup}
+	if cr.CompareVersion("1.13.0") >= 0 {
+		roles = append(roles, api.RoleDatabaseAdmin)
+	}
+	if cr.IsSearchEnabled() {
+		roles = append(roles, api.RoleSearch)
+	}
+	return r.roleCredentials(ctx, cr, roles, bootstrap)
+}
+
+// roleCredentials returns the credentials of roles from the internal users
+// secret, with the rules described at systemUserCredentials.
+func (r *ReconcilePerconaServerMongoDB) roleCredentials(ctx context.Context, cr *api.PerconaServerMongoDB, roles []api.SystemUserRole, bootstrap bool) ([]systemUserCreds, error) {
+	log := logf.FromContext(ctx)
+
+	internalSecretName := api.UserSecretName(cr)
+	internalSecret, err := getUserSecret(ctx, r.client, cr, internalSecretName)
+	if err != nil {
+		return nil, err
+	}
+
+	var users []systemUserCreds
+	// usersSecret is read only when a role has no credentials in the internal secret.
+	var usersSecret *corev1.Secret
+	for _, role := range roles {
+		creds, err := getCredentials(&internalSecret, role)
+		if err == nil {
+			users = append(users, systemUserCreds{role: role, creds: creds})
+			continue
+		}
+		if !errors.Is(err, errCredentialsNotFound) {
+			return nil, err
+		}
+		if usersSecret == nil {
+			var readErr error
+			usersSecret, readErr = getUsersSecretIfExists(ctx, r.client, cr)
+			if readErr != nil {
+				return nil, readErr
+			}
+		}
+		switch {
+		case credentialsPendingSync(role, &internalSecret, usersSecret):
+			log.Info("system user credentials not synced to the internal secret yet, will retry", "role", role)
+			continue
+		case !bootstrap:
+			log.Error(err, "skip system user without credentials in the internal secret", "role", role, "secret", internalSecretName)
+			continue
+		}
+		if _, usersErr := getCredentials(usersSecret, role); usersErr == nil {
+			return nil, errors.Wrapf(err, "get credentials from secret %s; if the passwords in %s are current, delete %s to recreate it from them",
+				internalSecretName, cr.Spec.Secrets.Users, internalSecretName)
+		}
+		return nil, errors.Wrapf(err, "get credentials from secret %s", internalSecretName)
+	}
+	return users, nil
 }
 
 func (r *ReconcilePerconaServerMongoDB) physicalRestoreInProgress(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec) (bool, error) {
