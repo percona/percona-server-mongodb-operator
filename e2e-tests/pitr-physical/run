@@ -6,6 +6,11 @@ test_dir=$(realpath $(dirname $0))
 . ${test_dir}/../functions
 set_debug
 
+# A part started from another directory (E2E_TEST_PART) gets its own namespace name.
+if [[ -n ${E2E_TEST_PART:-} ]]; then
+	namespace="$(basename "$test_dir")-${E2E_TEST_PART}-${RANDOM}"
+fi
+
 run_backup() {
 	local name=$1
 	local idx=$2
@@ -22,6 +27,51 @@ run_backup() {
 	sleep 5
 }
 
+# Restore to a date: write after the backup, restore to the last oplog chunk that has the write.
+restore_to_date() {
+	run_backup $backup_name_local_s3 2 physical
+
+	write_document "-2nd"
+
+	last_write=$(date +%s)
+	last_chunk=$(get_latest_oplog_chunk_ts $cluster)
+
+	log "last write: ${last_write}"
+	log "last chunk: ${last_chunk}"
+
+	retries=0
+	until [[ ${last_chunk} -gt ${last_write} ]]; do
+		if [[ $retries -gt 30 ]]; then
+			echo "Last oplog chunk ($(format_date ${last_chunk})) is not greater than last write ($(format_date ${last_write}))"
+			exit 1
+		fi
+		last_chunk=$(get_latest_oplog_chunk_ts $cluster)
+		retries=$((retries + 1))
+		log "Waiting for last oplog chunk ($(format_date ${last_chunk})) to be greater than last write ($(format_date ${last_write}))"
+		sleep 10
+	done
+
+	sleep 10
+
+	check_recovery $backup_name_local_s3-2 date "${last_chunk}" "-2nd" "$cluster"
+
+	desc 'backups and PITR keep working after the restore'
+	run_backup $backup_name_local_s3 3 physical
+	compare_latest_restorable_time "${cluster}-rs0" "${backup_name_local_s3}-3"
+}
+
+# Restore to the latest point: the data matches the state after restore_to_date.
+restore_to_latest() {
+	write_document "-2nd"
+
+	run_backup $backup_name_local_s3 4 physical
+	compare_latest_restorable_time "${cluster}-rs0" "${backup_name_local_s3}-4"
+
+	check_recovery $backup_name_local_s3-4 latest "" "-3rd" "$cluster"
+}
+
+# The test runs in two parts, so that neither takes more than 25 minutes in CI. pitr-physical
+# runs the date restore, pitr-physical-latest sets E2E_TEST_PART=latest.
 main() {
 	create_infra $namespace
 	deploy_s3_storage
@@ -62,36 +112,14 @@ main() {
 	sleep 360
 
 	backup_name_local_s3="backup-local-s3"
-	run_backup $backup_name_local_s3 2 physical
-
-	write_document "-2nd" '130'
-
-	last_write=$(date +%s)
-	last_chunk=$(get_latest_oplog_chunk_ts $cluster)
-
-	log "last write: ${last_write}"
-	log "last chunk: ${last_chunk}"
-
-	retries=0
-	until [[ ${last_chunk} -gt ${last_write} ]]; do
-		if [[ $retries -gt 30 ]]; then
-			echo "Last oplog chunk ($(format_date ${last_chunk})) is not greater than last write ($(format_date ${last_write}))"
+	case "${E2E_TEST_PART:-date}" in
+		date) restore_to_date ;;
+		latest) restore_to_latest ;;
+		*)
+			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected date or latest"
 			exit 1
-		fi
-		last_chunk=$(get_latest_oplog_chunk_ts $cluster)
-		retries=$((retries + 1))
-		log "Waiting for last oplog chunk ($(format_date ${last_chunk})) to be greater than last write ($(format_date ${last_write}))"
-		sleep 10
-	done
-
-	sleep 10
-
-	check_recovery $backup_name_local_s3-2 date "${last_chunk}" "-2nd" "$cluster"
-
-	run_backup $backup_name_local_s3 3 physical
-	compare_latest_restorable_time "${cluster}-rs0" "${backup_name_local_s3}-3"
-
-	check_recovery $backup_name_local_s3-3 latest "" "-3rd" "$cluster"
+			;;
+	esac
 
 	destroy $namespace
 	desc 'test passed'

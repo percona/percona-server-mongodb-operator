@@ -6,6 +6,11 @@ test_dir=$(realpath $(dirname $0))
 . ${test_dir}/../functions
 set_debug
 
+# A part started from another directory (E2E_TEST_PART) gets its own namespace name.
+if [[ -n ${E2E_TEST_PART:-} ]]; then
+	namespace="$(basename "$test_dir")-${E2E_TEST_PART}-${RANDOM}"
+fi
+
 write_document() {
 	local cmp_postfix=$1
 	local cluster_name="${2:-$cluster}"
@@ -25,15 +30,6 @@ write_initial_data() {
 	run_mongo \
 		'db.createUser({user:"myApp",pwd:"myPass",roles:[{db:"myApp",role:"readWrite"}]})' \
 		"userAdmin:userAdmin123456@$cluster.$namespace"
-	sleep 2
-	write_document
-}
-
-reset_collection() {
-	desc 'reset data'
-	run_mongo \
-		'use myApp\n db.test.remove({})' \
-		"myApp:myPass@$cluster.$namespace"
 	sleep 2
 	write_document
 }
@@ -59,23 +55,30 @@ check_recovery() {
 	local selective_collection=$7
 	local restore_name="restore-${8:-"$backup_name"}"
 	local restore_file="${9:-"restore.yml"}"
+	# The cluster whose oplog the restore reads, or "none" when that oplog cannot grow any more.
+	local chunk_cluster="${10:-$cluster_name}"
 
 	local cluster
 	cluster="$cluster_name-rs0"
 
 	desc "write more data before restore by $restore_type"
-	sleep 60
+	# The restore date has a precision of one second, so the write must come at least a second later.
+	sleep 2
 	run_mongo \
 		"use myApp\n db.test.insert({ x: 100501 })" \
 		"myApp:myPass@$cluster.$namespace"
+	local write_time
+	# shellcheck disable=SC2154 # $date (GNU date) comes from functions
+	write_time=$(TZ=UTC $date -d "$(get_time_now)" +%s)
 
 	if [ -n "$selective_collection" ]; then
 		run_mongo \
 			"use myApp\n db.$selective_collection.drop()" \
 			"myApp:myPass@$cluster.$namespace"
 	fi
-	desc 'waiting for chunks to be uploaded'
-	sleep 120
+	if [[ $chunk_cluster != none ]]; then
+		wait_for_oplog_chunk_after "$chunk_cluster" "$write_time"
+	fi
 
 	desc "check restore by $restore_type"
 	if [ -z "$backupSource" ]; then
@@ -137,13 +140,15 @@ run_recovery_check_namespace_remap() {
 	local restore_name="restore-$backup_name-remapped"
 
 	desc "write more data before namespace remap restore by date"
-	sleep 60
+	sleep 2
 	run_mongo \
 		"use $database\n db.$src_collection.insert({ x: 100501 })" \
 		"myApp:myPass@$cluster.$namespace"
+	local write_time
+	# shellcheck disable=SC2154 # $date (GNU date) comes from functions
+	write_time=$(TZ=UTC $date -d "$(get_time_now)" +%s)
 
-	desc 'waiting for chunks to be uploaded'
-	sleep 120
+	wait_for_oplog_chunk_after "$cluster_name" "$write_time"
 
 	run_mongo \
 		"use $database\n db.$dst_collection.drop()" \
@@ -159,7 +164,7 @@ run_recovery_check_namespace_remap() {
 		| yq ".metadata.name=\"$restore_name\"" \
 		| yq ".spec.clusterName=\"$cluster_name\"" \
 		| yq ".spec.backupName=\"$backup_name\"" \
-		| yq ".spec.pitr.type=\"date\"" \
+		| yq '.spec.pitr.type="date"' \
 		| yq ".spec.pitr.date=\"$restore_date\"" \
 		| yq ".spec.selective.nsFrom=\"$database.$src_collection\"" \
 		| yq ".spec.selective.nsTo=\"$database.$dst_collection\"" \
@@ -190,6 +195,77 @@ function get_time_now() {
 		| cut -c1-19 | tr T " "
 }
 
+# Restores of the cluster from its own backups: to a date (selective), to the latest point and
+# to a date with a namespace remap.
+restore_from_backups() {
+	run_mongo \
+		'use myApp\n db.test2.insert({ x: 100501 })' \
+		"myApp:myPass@$cluster.$namespace"
+
+	desc 'restore pitr date'
+	run_backup $backup_name_local_s3 0
+	write_document "-2nd"
+	sleep 2
+	time_now=$(get_time_now)
+	check_recovery $backup_name_local_s3-0 date "$time_now" "-2nd" "" "${cluster/-rs0/}" "test2"
+
+	desc 'restore pitr latest'
+	run_backup $backup_name_local_s3 1
+	compare_latest_restorable_time "${cluster}" "${backup_name_local_s3}-1"
+	check_recovery $backup_name_local_s3-1 latest "" "-3rd" "" "${cluster/-rs0/}"
+
+	desc 'pitr restore with namespace remap'
+	run_backup $backup_name_local_s3 2
+	compare_latest_restorable_time "${cluster}" "${backup_name_local_s3}-2"
+	time_now=$(get_time_now)
+	run_recovery_check_namespace_remap "$backup_name_local_s3-2" "${time_now}" "${cluster/-rs0/}" "myApp" "test" "testRemapped"
+
+	kubectl patch psmdb "some-name" --type='merge' --patch '{"spec": {"backup": {"pitr": {"enabled": false}}}}'
+}
+
+# Restores through backupSource: to a date and to the latest point on the same cluster, then on a
+# second cluster that uses another prefix in the storage.
+restore_from_backup_source() {
+	desc 'restore pitr date using backupSource'
+	run_backup $backup_name_local_s3 3
+	compare_latest_restorable_time "${cluster}" "${backup_name_local_s3}-3"
+	time_now=$(get_time_now)
+	check_recovery "${backup_name_local_s3}-3" date "$time_now" "" backupSource "${cluster/-rs0/}"
+
+	desc 'restore pitr latest using backupSource'
+	run_backup $backup_name_local_s3 4
+	compare_latest_restorable_time "${cluster}" "${backup_name_local_s3}-4"
+	check_recovery "${backup_name_local_s3}-4" latest "" "-4th" backupSource "${cluster/-rs0/}"
+
+	desc 'restore pitr using backupSource on second cluster with another prefix in storage'
+
+	second_cluster="cluster2-rs0"
+	apply_cluster "$test_dir/conf/$second_cluster.yml"
+	wait_for_running $second_cluster 3
+	wait_backup_agent $second_cluster-0
+	wait_backup_agent $second_cluster-1
+	wait_backup_agent $second_cluster-2
+	run_mongo \
+		'db.createUser({user:"myApp",pwd:"myPass",roles:[{db:"myApp",role:"readWrite"}]})' \
+		"userAdmin:userAdmin123456@$second_cluster.$namespace"
+	sleep 2
+	# The restore reads the first cluster's oplog. PBM stopped slicing it after the restore above
+	# and resumes only after a new backup, so its last chunk is final and there is nothing to wait for.
+	check_recovery "${backup_name_local_s3}-4" latest "" "-4th" backupSource "${second_cluster/-rs0/}" "" "${backup_name_local_s3}-4-second-cluster" "restore2.yml" none
+
+	backup_name_local_s3_2="backup-local-s3-2"
+	run_backup $backup_name_local_s3_2 0
+	time_now=$(get_time_now)
+	write_document "-5th" "$second_cluster"
+	sleep 2
+	check_recovery $backup_name_local_s3_2-0 date "$time_now" "-4th" "" "${second_cluster/-rs0/}"
+
+	kubectl patch psmdb "some-name" --type='merge' --patch '{"spec": {"backup": {"pitr": {"enabled": false}}}}'
+	kubectl patch psmdb "${second_cluster/-rs0/}" --type='merge' --patch '{"spec": {"backup": {"pitr": {"enabled": false}}}}'
+}
+
+# The test runs in two parts, so that neither takes more than 25 minutes in CI. pitr restores
+# from the cluster's own backups, pitr-backup-source sets E2E_TEST_PART=backup-source.
 main() {
 	create_infra $namespace
 	deploy_s3_storage
@@ -217,64 +293,14 @@ main() {
 	wait_backup_agent $cluster-2
 
 	backup_name_local_s3="backup-local-s3"
-
-	run_mongo \
-		'use myApp\n db.test2.insert({ x: 100501 })' \
-		"myApp:myPass@$cluster.$namespace"
-
-	desc 'restore pitr date'
-	run_backup $backup_name_local_s3 0
-	write_document "-2nd"
-	sleep 2
-	time_now=$(get_time_now)
-	check_recovery $backup_name_local_s3-0 date "$time_now" "-2nd" "" "${cluster/-rs0/}" "test2"
-
-	desc 'restore pitr latest'
-	run_backup $backup_name_local_s3 1
-	compare_latest_restorable_time "${cluster}" "${backup_name_local_s3}-1"
-	check_recovery $backup_name_local_s3-1 latest "" "-3rd" "" "${cluster/-rs0/}"
-
-	desc 'pitr restore with namespace remap'
-	run_backup $backup_name_local_s3 2
-	compare_latest_restorable_time "${cluster}" "${backup_name_local_s3}-2"
-	time_now=$(get_time_now)
-	run_recovery_check_namespace_remap "$backup_name_local_s3-2" "${time_now}" "${cluster/-rs0/}" "myApp" "test" "testRemapped"
-
-	desc 'restore pitr date using backupSource'
-	reset_collection
-	run_backup $backup_name_local_s3 3
-	compare_latest_restorable_time "${cluster}" "${backup_name_local_s3}-3"
-	time_now=$(get_time_now)
-	check_recovery "${backup_name_local_s3}-3" date "$time_now" "" backupSource "${cluster/-rs0/}"
-
-	desc 'restore pitr latest using backupSource'
-	run_backup $backup_name_local_s3 4
-	compare_latest_restorable_time "${cluster}" "${backup_name_local_s3}-4"
-	check_recovery "${backup_name_local_s3}-4" latest "" "-4th" backupSource "${cluster/-rs0/}"
-
-	desc 'restore pitr using backupSource on second cluster with another prefix in storage'
-
-	second_cluster="cluster2-rs0"
-	apply_cluster "$test_dir/conf/$second_cluster.yml"
-	wait_for_running $second_cluster 3
-	wait_backup_agent $second_cluster-0
-	wait_backup_agent $second_cluster-1
-	wait_backup_agent $second_cluster-2
-	run_mongo \
-		'db.createUser({user:"myApp",pwd:"myPass",roles:[{db:"myApp",role:"readWrite"}]})' \
-		"userAdmin:userAdmin123456@$second_cluster.$namespace"
-	sleep 2
-	check_recovery "${backup_name_local_s3}-4" latest "" "-4th" backupSource "${second_cluster/-rs0/}" "" "${backup_name_local_s3}-4-second-cluster" "restore2.yml"
-
-	backup_name_local_s3_2="backup-local-s3-2"
-	run_backup $backup_name_local_s3_2 0
-	time_now=$(get_time_now)
-	write_document "-5th" "$second_cluster"
-	sleep 2
-	check_recovery $backup_name_local_s3_2-0 date "$time_now" "-4th" "" "${second_cluster/-rs0/}"
-
-	kubectl patch psmdb "some-name" --type='merge' --patch '{"spec": {"backup": {"pitr": {"enabled": false}}}}'
-	kubectl patch psmdb "${second_cluster/-rs0/}" --type='merge' --patch '{"spec": {"backup": {"pitr": {"enabled": false}}}}'
+	case "${E2E_TEST_PART:-backups}" in
+		backups) restore_from_backups ;;
+		backup-source) restore_from_backup_source ;;
+		*)
+			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected backups or backup-source"
+			exit 1
+			;;
+	esac
 	sleep 20
 
 	kubectl_bin delete psmdb-backup --all

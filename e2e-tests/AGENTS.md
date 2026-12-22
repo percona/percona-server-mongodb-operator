@@ -30,6 +30,26 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. These rules cover
   `PLACEMENT_RULES` (`select_tests.py`) in the same PR.
 - Many tests run at the same time on one CI machine. Write local files into a
   `mktemp -d` directory, never to a fixed path such as `/tmp/s3-cert.pem`.
+- Keep a test under 25 minutes in CI, so the PR check can spread the tests
+  over its clusters. Most of a long test's time goes to a few operations that
+  restart every pod or create a cluster: a certificate renewal, a `crVersion`
+  upgrade that changes the StatefulSets, an expose type change, a restore, a
+  new or recreated cluster. A renewal or an upgrade rollout takes about
+  6 minutes on a sharded cluster.
+- Split a longer test by feature, so each part runs each of these operations
+  once, and start a part at the state it needs (create the cluster at that
+  version) instead of repeating another part's steps. Compare the total
+  cluster time before and after, not only the longest test. Example: the
+  sharded upgrade test became `upgrade-consistency-sharded` (upgrades) and
+  `upgrade-minor-sharded-tls` (certificate renewals): 22 minutes at most and
+  39 cluster-minutes, where three parts that each repeated the renewals took
+  78.
+- Each part has its own cluster and its own directory with its own test
+  code, not a call into another test's `run`. Write a new part in pytest,
+  also when it splits a bash test, with shared steps in `lib/` and its own
+  copies of the conf and compare files it reads. Older bash parts such as
+  `pitr-backup-source` still start a shared `run` through `E2E_TEST_PART`;
+  do not add new ones.
 
 ## Running locally
 
