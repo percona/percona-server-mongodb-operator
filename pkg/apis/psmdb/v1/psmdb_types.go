@@ -448,6 +448,11 @@ const (
 	// recommendations. It is False when spec.vpa.enabled is set but the VerticalPodAutoscaler
 	// CRD is not installed in the cluster, and absent when spec.vpa is disabled.
 	ConditionTypeVPAReady AppState = "VPAReady"
+
+	// ConditionTypeRestoreBootstrap is True while a replset restored from a physical or
+	// snapshot backup runs only a majority of its voting members, until its first write
+	// is majority-committed. Its message names the replsets that are waiting.
+	ConditionTypeRestoreBootstrap AppState = "RestoreBootstrap"
 )
 
 type ClusterCondition struct {

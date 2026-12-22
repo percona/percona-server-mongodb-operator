@@ -7,6 +7,11 @@ const (
 	AnnotationPBMTLSHash      = perconaPrefix + "pbm-tls-hash"
 	AnnotationSSLInternalHash = perconaPrefix + "ssl-internal-hash"
 	AnnotationConfigHash      = perconaPrefix + "configuration-hash"
+
+	// AnnotationRestoreBootstrap lists, comma separated, the replsets of a cluster that
+	// start with only a majority of their voting members after a physical or snapshot
+	// restore (see backup.RestoreBootstrapSize).
+	AnnotationRestoreBootstrap = perconaPrefix + "restore-bootstrap"
 )
 
 const AnnotationKubectlRestartedAt = "kubectl.kubernetes.io/restartedAt"
