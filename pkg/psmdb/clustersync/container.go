@@ -53,11 +53,8 @@ func volumeMounts(cr *api.PerconaServerMongoDBClusterSync, tls TLS) []corev1.Vol
 		MountPath: config.SSLDir,
 		ReadOnly:  true,
 	}}
-	if readOnlyRootFilesystemEnabled(cr.Spec.ContainerSecurityContext) {
-		mounts = append(mounts, corev1.VolumeMount{
-			Name:      tmpVolumeName,
-			MountPath: tmpMountPath,
-		})
+	if config.ReadOnlyRootFilesystem(cr.Spec.ContainerSecurityContext) {
+		mounts = append(mounts, config.TmpVolumeMount())
 	}
 	return mounts
 }

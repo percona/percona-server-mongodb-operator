@@ -1,0 +1,71 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: sec-context-ro
+spec:
+  image:
+  imagePullPolicy: Always
+  # No runAsUser and no workload service account here: on OpenShift the
+  # restricted SCC then runs every container with a random UID, which is the
+  # case logrotate has to handle on a read-only root filesystem.
+  initContainerSecurityContext:
+    readOnlyRootFilesystem: true
+  secrets:
+    users: some-users
+  logcollector:
+    enabled: true
+    containerSecurityContext:
+      readOnlyRootFilesystem: true
+  backup:
+    enabled: true
+    image: perconalab/percona-server-mongodb-operator:1.2.0-backup
+    containerSecurityContext:
+      readOnlyRootFilesystem: true
+    storages:
+      local-s3:
+        type: s3
+        s3:
+          credentialsSecret: s3-secret
+          region: us-east-1
+          bucket: operator-testing
+          prefix: sec-context-ro
+          endpointUrl: http://s3-storage-all-in-one:8333/
+          insecureSkipTLSVerify: false
+  sharding:
+    enabled: true
+    configsvrReplSet:
+      size: 3
+      affinity:
+        antiAffinityTopologyKey: none
+      containerSecurityContext:
+        readOnlyRootFilesystem: true
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    mongos:
+      size: 2
+      affinity:
+        antiAffinityTopologyKey: none
+      containerSecurityContext:
+        readOnlyRootFilesystem: true
+  replsets:
+  - name: rs0
+    size: 3
+    affinity:
+      antiAffinityTopologyKey: none
+    containerSecurityContext:
+      readOnlyRootFilesystem: true
+    resources:
+      limits:
+        cpu: 500m
+        memory: 1G
+      requests:
+        cpu: 100m
+        memory: 0.1G
+    volumeSpec:
+      persistentVolumeClaim:
+        resources:
+          requests:
+            storage: 1Gi

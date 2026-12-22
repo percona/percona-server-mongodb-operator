@@ -27,6 +27,11 @@ const (
 	BinVolumeName              = "bin"
 	BinMountPath               = "/opt/percona"
 
+	// TmpVolumeName and TmpMountPath define the writable /tmp emptyDir the
+	// operator adds to containers that run with readOnlyRootFilesystem.
+	TmpVolumeName = "tmp"
+	TmpMountPath  = "/tmp"
+
 	MongoshHomeVolumeName = "mongosh"
 	MongoshHomeMountPath  = "/.mongodb"
 
@@ -214,4 +219,29 @@ func MongosLogVolume() LogVolume {
 		Name:      MongosLogVolClaimName,
 		MountPath: MongodContainerDataLogsDir,
 	}
+}
+
+// ReadOnlyRootFilesystem reports whether the container security context
+// requests a read-only root filesystem.
+func ReadOnlyRootFilesystem(sc *corev1.SecurityContext) bool {
+	return sc != nil && sc.ReadOnlyRootFilesystem != nil && *sc.ReadOnlyRootFilesystem
+}
+
+// TmpVolumeMount returns the mount of the writable /tmp emptyDir.
+func TmpVolumeMount() corev1.VolumeMount {
+	return corev1.VolumeMount{Name: TmpVolumeName, MountPath: TmpMountPath}
+}
+
+// AddTmpVolume adds the writable /tmp emptyDir to volumes unless it is already
+// there, so containers of one pod share a single volume.
+func AddTmpVolume(volumes []corev1.Volume) []corev1.Volume {
+	for i := range volumes {
+		if volumes[i].Name == TmpVolumeName {
+			return volumes
+		}
+	}
+	return append(volumes, corev1.Volume{
+		Name:     TmpVolumeName,
+		EmptyDir: &corev1.EmptyDirVolumeSource{},
+	})
 }

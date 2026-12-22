@@ -835,9 +835,14 @@ func (r *ReconcilePerconaServerMongoDB) handleReplsetInit(ctx context.Context, c
 			return nil, nil, fmt.Errorf("exec --version: %v / %s / %s", err, outb.String(), errb.String())
 		}
 
-		mongoArgs := []string{"mongosh"}
+		// The shell writes its history to ~/.mongodb. When it can't, mongosh
+		// prints a warning to stdout, which breaks the output parsed below. The
+		// image user's home is on the root filesystem, read-only with
+		// readOnlyRootFilesystem, so run the shell with HOME=/tmp, as
+		// ps-entry.sh does. /tmp is writable in the mongod container either way.
+		mongoArgs := []string{"env", "HOME=/tmp", "mongosh"}
 		if strings.Contains(outb.String(), "v4.4") || strings.Contains(outb.String(), "v5.0") {
-			mongoArgs[0] = "mongo"
+			mongoArgs[2] = "mongo"
 		}
 
 		if cr.TLSEnabled() {

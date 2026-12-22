@@ -26,10 +26,8 @@ const (
 	URISecretTargetKey = "target-uri"
 
 	sslVolumeName = "ssl"
-	tmpVolumeName = "tmp"
-	tmpMountPath  = "/tmp"
 
-	TLSPEMFile = tmpMountPath + "/tls.pem"
+	TLSPEMFile = config.TmpMountPath + "/tls.pem"
 	TLSCAFile  = config.SSLDir + "/ca.crt"
 
 	defaultTopologyKey = "kubernetes.io/hostname"
@@ -166,17 +164,10 @@ func volumes(cr *api.PerconaServerMongoDBClusterSync, tls TLS) []corev1.Volume {
 			DefaultMode: &secretFileMode,
 		},
 	}}
-	if readOnlyRootFilesystemEnabled(cr.Spec.ContainerSecurityContext) {
-		volumes = append(volumes, corev1.Volume{
-			Name:     tmpVolumeName,
-			EmptyDir: &corev1.EmptyDirVolumeSource{},
-		})
+	if config.ReadOnlyRootFilesystem(cr.Spec.ContainerSecurityContext) {
+		volumes = config.AddTmpVolume(volumes)
 	}
 	return volumes
-}
-
-func readOnlyRootFilesystemEnabled(sc *corev1.SecurityContext) bool {
-	return sc != nil && sc.ReadOnlyRootFilesystem != nil && *sc.ReadOnlyRootFilesystem
 }
 
 // podAffinity defaults to preferred anti-affinity, from cluster crVersion
