@@ -160,6 +160,9 @@ func TestRecreateStsForLogStorageIfNeeded(t *testing.T) {
 				cr.Spec.CRVersion = tt.crVersion
 			}
 			rs := cr.Spec.Replsets[0]
+			// the groups exist only while their role is enabled
+			rs.Hidden.Enabled = true
+			rs.Arbiter.Enabled = true
 			rs.Hidden.LogStorage = tt.hiddenStorage
 			if tt.component == naming.ComponentHidden {
 				rs.Hidden.LogStorage = tt.storage
@@ -190,7 +193,7 @@ func TestRecreateStsForLogStorageIfNeeded(t *testing.T) {
 
 			desired := sts.DeepCopy()
 			desired.ResourceVersion = "999"
-			recreated, err := r.recreateStsForStorageIfNeeded(t.Context(), cr, desired)
+			recreated, err := r.recreateStsForStorageIfNeeded(t.Context(), cr, desired, mustStsGroup(cr, desired))
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantRecreated, recreated)
 
@@ -265,7 +268,7 @@ func TestReconcileLogPVCs(t *testing.T) {
 
 			r := buildFakeClient(cr, sts, pod, logPVC, dataPVC)
 
-			err = r.reconcileExtraPVCs(t.Context(), cr, sts, ls, config.MongodLogVolClaimName, logStorage(cr, sts))
+			err = r.reconcileExtraPVCs(t.Context(), cr, sts, mustStsGroup(cr, sts), config.MongodLogVolClaimName, logStorage(cr, sts))
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 			} else {
@@ -284,7 +287,7 @@ func TestReconcileLogPVCs(t *testing.T) {
 
 			updatedCR := new(api.PerconaServerMongoDB)
 			require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), updatedCR))
-			gotSpec := updatedCR.Spec.Replsets[0].LogPVC(updatedCR, naming.ComponentMongod).Resources.Requests[corev1.ResourceStorage]
+			gotSpec := api.LogPVC(updatedCR, updatedCR.Spec.Replsets[0].LogStorage).Resources.Requests[corev1.ResourceStorage]
 			assert.Equal(t, tt.wantSpecSize, gotSpec.String(), "log storage request in the CR")
 		})
 	}
@@ -343,7 +346,7 @@ func TestReconcileLogPVCsDuringDataResize(t *testing.T) {
 			stale := sts.DeepCopy()
 			stale.Annotations = nil
 
-			require.NoError(t, r.reconcileExtraPVCs(t.Context(), cr, stale, ls, config.MongodLogVolClaimName, logStorage(cr, stale)))
+			require.NoError(t, r.reconcileExtraPVCs(t.Context(), cr, stale, mustStsGroup(cr, stale), config.MongodLogVolClaimName, logStorage(cr, stale)))
 
 			err = r.client.Get(t.Context(), client.ObjectKeyFromObject(sts), new(appsv1.StatefulSet))
 			if tt.wantStsExists {
@@ -386,6 +389,10 @@ func TestRevertLogVolumeTemplatePerComponent(t *testing.T) {
 
 			cr, err := readDefaultCR("some-cluster", ns)
 			require.NoError(t, err)
+			// the groups exist only while their role is enabled
+			cr.Spec.Replsets[0].NonVoting.Enabled = true
+			cr.Spec.Replsets[0].Hidden.Enabled = true
+			cr.Spec.Replsets[0].Arbiter.Enabled = true
 
 			rs := cr.Spec.Replsets[0]
 			rs.LogStorage = logStorageSpec("3Gi")
@@ -430,11 +437,12 @@ func TestComponentStorage(t *testing.T) {
 				Name:           "rs0",
 				JournalStorage: journal["rs0"],
 				LogStorage:     logs["rs0"],
-				NonVoting:      api.NonVotingSpec{JournalStorage: journal["rs0-nv"], LogStorage: logs["rs0-nv"]},
-				Hidden:         api.HiddenSpec{JournalStorage: journal["rs0-hidden"], LogStorage: logs["rs0-hidden"]},
+				Arbiter:        api.Arbiter{Enabled: true, Size: 1},
+				NonVoting:      api.NonVotingSpec{Enabled: true, JournalStorage: journal["rs0-nv"], LogStorage: logs["rs0-nv"]},
+				Hidden:         api.HiddenSpec{Enabled: true, JournalStorage: journal["rs0-hidden"], LogStorage: logs["rs0-hidden"]},
 			}},
 			Sharding: api.Sharding{
-				ConfigsvrReplSet: &api.ReplsetSpec{Name: "cfg", JournalStorage: journal["cfg"], LogStorage: logs["cfg"]},
+				ConfigsvrReplSet: &api.ReplsetSpec{Name: "cfg", ClusterRole: api.ClusterRoleConfigSvr, JournalStorage: journal["cfg"], LogStorage: logs["cfg"]},
 			},
 		},
 	}
@@ -468,8 +476,9 @@ func TestComponentStorage(t *testing.T) {
 				assert.Nil(t, logStorage(cr, sts), "logs")
 				return
 			}
-			assert.Same(t, journal[tt.want].PersistentVolumeClaim, journalStorage(cr, sts), "journal")
-			assert.Same(t, logs[tt.want].PersistentVolumeClaim, logStorage(cr, sts), "logs")
+			// a group holds a copy of the spec it owns
+			assert.Equal(t, journal[tt.want].PersistentVolumeClaim, journalStorage(cr, sts), "journal")
+			assert.Equal(t, logs[tt.want].PersistentVolumeClaim, logStorage(cr, sts), "logs")
 		})
 	}
 }

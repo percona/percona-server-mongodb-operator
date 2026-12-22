@@ -2,13 +2,13 @@ apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   labels:
-    app.kubernetes.io/component: cfg
+    app.kubernetes.io/component: hidden
     app.kubernetes.io/instance: reconcile-statefulset-cr
     app.kubernetes.io/managed-by: percona-server-mongodb-operator
     app.kubernetes.io/name: percona-server-mongodb
     app.kubernetes.io/part-of: percona-server-mongodb
     app.kubernetes.io/replset: cfg
-  name: reconcile-statefulset-cr-cfg
+  name: reconcile-statefulset-cr-cfg-hidden
   namespace: reconcile-statefulset
   ownerReferences:
   - apiVersion: psmdb.percona.com/v1
@@ -18,10 +18,10 @@ metadata:
     uid: ""
   resourceVersion: "1"
 spec:
-  replicas: 3
+  replicas: 2
   selector:
     matchLabels:
-      app.kubernetes.io/component: cfg
+      app.kubernetes.io/component: hidden
       app.kubernetes.io/instance: reconcile-statefulset-cr
       app.kubernetes.io/managed-by: percona-server-mongodb-operator
       app.kubernetes.io/name: percona-server-mongodb
@@ -33,7 +33,7 @@ spec:
       annotations:
         percona.com/configuration-hash: e0844d27afffb9c39679f2f44ffe3d7e
       labels:
-        app.kubernetes.io/component: cfg
+        app.kubernetes.io/component: hidden
         app.kubernetes.io/instance: reconcile-statefulset-cr
         app.kubernetes.io/managed-by: percona-server-mongodb-operator
         app.kubernetes.io/name: percona-server-mongodb
@@ -45,7 +45,7 @@ spec:
           requiredDuringSchedulingIgnoredDuringExecution:
           - labelSelector:
               matchLabels:
-                app.kubernetes.io/component: cfg
+                app.kubernetes.io/component: hidden
                 app.kubernetes.io/instance: reconcile-statefulset-cr
                 app.kubernetes.io/managed-by: percona-server-mongodb-operator
                 app.kubernetes.io/name: percona-server-mongodb
@@ -67,7 +67,6 @@ spec:
         - --configsvr
         - --enableEncryption
         - --encryptionKeyFile=/etc/mongodb-encryption/encryption-key
-        - --wiredTigerCacheSizeGB=0.25
         - --wiredTigerIndexPrefixCompression=true
         - --quiet
         command:
@@ -114,10 +113,32 @@ spec:
           initialDelaySeconds: 60
           periodSeconds: 30
           timeoutSeconds: 10
-        name: mongod
+        name: mongod-hidden
         ports:
         - containerPort: 27017
           name: mongodb
+        readinessProbe:
+          exec:
+            command:
+            - /opt/percona/mongodb-healthcheck
+            - k8s
+            - readiness
+            - --component
+            - mongod
+            - --ssl
+            - --sslInsecure
+            - --sslCAFile
+            - /etc/mongodb-ssl/ca.crt
+            - --sslPEMKeyFile
+            - /tmp/tls.pem
+          failureThreshold: 3
+          initialDelaySeconds: 10
+          periodSeconds: 3
+          timeoutSeconds: 2
+        resources: {}
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1001
         startupProbe:
           exec:
             command:
@@ -136,35 +157,6 @@ spec:
           periodSeconds: 10
           successThreshold: 1
           timeoutSeconds: 10
-        readinessProbe:
-          exec:
-            command:
-            - /opt/percona/mongodb-healthcheck
-            - k8s
-            - readiness
-            - --component
-            - mongod
-            - --ssl
-            - --sslInsecure
-            - --sslCAFile
-            - /etc/mongodb-ssl/ca.crt
-            - --sslPEMKeyFile
-            - /tmp/tls.pem
-          failureThreshold: 3
-          initialDelaySeconds: 10
-          periodSeconds: 3
-          successThreshold: 1
-          timeoutSeconds: 2
-        resources:
-          limits:
-            cpu: 600m
-            memory: 1Gi
-          requests:
-            cpu: 300m
-            memory: 1Gi
-        securityContext:
-          runAsNonRoot: true
-          runAsUser: 1001
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
@@ -318,13 +310,7 @@ spec:
         image: percona/percona-server-mongodb-operator:sometag
         imagePullPolicy: Always
         name: mongo-init
-        resources:
-          limits:
-            cpu: 600m
-            memory: 1Gi
-          requests:
-            cpu: 300m
-            memory: 1Gi
+        resources: {}
         volumeMounts:
         - mountPath: /opt/percona
           name: bin
