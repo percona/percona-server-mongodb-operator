@@ -1,9 +1,11 @@
 package logcollector
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 
@@ -161,6 +163,10 @@ func TestContainers(t *testing.T) {
 			containers, err := Containers(cr, 27017, config.MongodLogVolume())
 
 			if tt.expectedContainers != nil {
+				if cr.CompareVersion("1.26.0") >= 0 {
+					logs := &tt.expectedContainers[0]
+					logs.Env = slices.Insert(logs.Env, 3, corev1.EnvVar{Name: "FLB_DB_DIR", Value: "/data/db/logs/fluentbit"})
+				}
 				var gotNames []string
 				for _, c := range containers {
 					gotNames = append(gotNames, c.Name)
@@ -174,6 +180,53 @@ func TestContainers(t *testing.T) {
 				assert.EqualError(t, err, tt.expectedErr.Error())
 			}
 
+		})
+	}
+}
+
+func TestLogContainerFluentBitDBDir(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]struct {
+		crVersion string
+		logVolume config.LogVolume
+		expected  []corev1.EnvVar
+	}{
+		"1.25.0 keeps the database in the container": {
+			crVersion: "1.25.0",
+			logVolume: config.MongodLogVolume(),
+		},
+		"1.26.0 on the data volume": {
+			crVersion: "1.26.0",
+			logVolume: config.MongodLogVolume(),
+			expected:  []corev1.EnvVar{{Name: "FLB_DB_DIR", Value: "/data/db/logs/fluentbit"}},
+		},
+		"1.26.0 on the mongos log volume": {
+			crVersion: "1.26.0",
+			logVolume: config.MongosLogVolume(),
+			expected:  []corev1.EnvVar{{Name: "FLB_DB_DIR", Value: "/data/db/logs/fluentbit"}},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := &api.PerconaServerMongoDB{
+				Spec: api.PerconaServerMongoDBSpec{
+					CRVersion:    tt.crVersion,
+					LogCollector: &api.LogCollectorSpec{Enabled: true},
+				},
+			}
+
+			container, err := logContainer(cr, tt.logVolume)
+			require.NoError(t, err)
+
+			var actual []corev1.EnvVar
+			for _, env := range container.Env {
+				if env.Name == "FLB_DB_DIR" {
+					actual = append(actual, env)
+				}
+			}
+			assert.Equal(t, tt.expected, actual)
 		})
 	}
 }

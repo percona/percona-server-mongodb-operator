@@ -71,6 +71,13 @@ func logContainer(cr *api.PerconaServerMongoDB, logVol config.LogVolume) (*corev
 		},
 	}
 
+	if cr.CompareVersion("1.26.0") >= 0 {
+		envs = append(envs, corev1.EnvVar{
+			Name:  "FLB_DB_DIR",
+			Value: config.MongodContainerDataLogsDir + "/fluentbit",
+		})
+	}
+
 	container := corev1.Container{
 		Name:            "logs",
 		Image:           cr.Spec.LogCollector.Image,
