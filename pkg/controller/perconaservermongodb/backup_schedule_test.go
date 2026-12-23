@@ -56,6 +56,9 @@ func TestMissedCronTick(t *testing.T) {
 		{name: "missed daily 01:00", schedule: "0 1 * * *", last: last, now: now, want: true},
 		{name: "already ran today", schedule: "0 1 * * *", last: time.Date(2026, 7, 13, 1, 0, 2, 0, time.UTC), now: now, want: false},
 		{name: "still before next tick", schedule: "0 1 * * *", last: last, now: time.Date(2026, 7, 12, 12, 0, 0, 0, time.UTC), want: false},
+		{name: "created just before its own tick", schedule: "0 1 * * *", last: time.Date(2026, 7, 13, 0, 59, 59, 0, time.UTC), now: now, want: false},
+		{name: "created just before its own tick, next tick missed", schedule: "0 1 * * *", last: time.Date(2026, 7, 12, 0, 59, 59, 0, time.UTC), now: now, want: true},
+		{name: "every minute, next tick missed", schedule: "* * * * *", last: last, now: last.Add(61 * time.Second), want: true},
 	}
 
 	for _, tt := range tests {
@@ -116,6 +119,54 @@ func TestCatchUpMissedScheduledBackup(t *testing.T) {
 	list := api.PerconaServerMongoDBBackupList{}
 	require.NoError(t, cl.List(t.Context(), &list, &client.ListOptions{Namespace: "db"}))
 	assert.GreaterOrEqual(t, len(list.Items), 2, "expected a catch-up PerconaServerMongoDBBackup after a missed daily tick")
+}
+
+func TestCatchUpMissedScheduledBackupSkipsEarlyCreationTimestamp(t *testing.T) {
+	t.Parallel()
+
+	// The fake client returns timestamps in the local time zone.
+	now := time.Date(2026, 7, 13, 12, 0, 0, 0, time.Local)
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, api.SchemeBuilder.AddToScheme(scheme))
+
+	cr := &api.PerconaServerMongoDB{
+		Name: "cluster1", Namespace: "db",
+		Spec: api.PerconaServerMongoDBSpec{
+			CRVersion: "1.23.0",
+			Backup:    api.BackupSpec{Enabled: true},
+		},
+	}
+	task := api.BackupTaskSpec{
+		Name:        "daily",
+		Enabled:     true,
+		Schedule:    "0 1 * * *",
+		StorageName: "s3-us-west",
+	}
+	latest := &api.PerconaServerMongoDBBackup{
+		Name:              "cron-latest",
+		Namespace:         "db",
+		CreationTimestamp: metav1.NewTime(time.Date(2026, 7, 13, 0, 59, 59, 0, time.Local)),
+		Labels:            naming.ScheduledBackupLabels(cr, &task),
+		Spec: api.PerconaServerMongoDBBackupSpec{
+			ClusterName: cr.Name,
+			StorageName: task.StorageName,
+		},
+		Status: api.PerconaServerMongoDBBackupStatus{State: api.BackupStateReady},
+	}
+
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cr, latest).Build()
+	r := &ReconcilePerconaServerMongoDB{
+		client: cl,
+		scheme: scheme,
+		crons:  stoppedCronRegistry(),
+	}
+
+	require.NoError(t, r.createOrUpdateBackupTaskAt(t.Context(), cr, task, now))
+
+	list := api.PerconaServerMongoDBBackupList{}
+	require.NoError(t, cl.List(t.Context(), &list, &client.ListOptions{Namespace: "db"}))
+	assert.Len(t, list.Items, 1, "the tick already has a backup, no catch-up expected")
 }
 
 func TestCatchUpMissedScheduledBackupSkipsFirstInstall(t *testing.T) {
