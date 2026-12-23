@@ -12,7 +12,7 @@ from urllib.parse import quote_plus
 import pytest
 from lib.config import apply_cluster
 from lib.kubectl import kubectl_bin, wait_for_cluster_state, wait_for_running
-from lib.utils import Paths
+from lib.utils import Paths, retry
 
 logger = logging.getLogger(__name__)
 
@@ -320,6 +320,62 @@ def _check_log_rotation_failure(pod: str, tls_enabled: bool) -> None:
         _check_pem_permissions(pod)
 
 
+def _append_to_mongod_log(pod: str, marker: str) -> None:
+    kubectl_bin(
+        "exec",
+        pod,
+        "-c",
+        "logs",
+        "--",
+        "sh",
+        "-c",
+        'printf "%s\\n" "$1" >> "$2"',
+        "sh",
+        marker,
+        f"{LOG_DIR}/mongod.log",
+    )
+
+
+def _collected_count(pod: str, marker: str) -> int:
+    lines = kubectl_bin("exec", pod, "-c", "logs", "--", "cat", f"{LOG_DIR}/mongod.full.log")
+    return lines.count(marker)
+
+
+def _wait_collected(pod: str, marker: str) -> None:
+    try:
+        retry(
+            lambda: _collected_count(pod, marker),
+            max_attempts=30,
+            delay=2,
+            condition=lambda count: count > 0,
+        )
+    except RuntimeError:
+        pytest.fail(f"{marker} did not reach mongod.full.log on {pod}")
+
+
+def _check_log_position_persists(cluster: str) -> None:
+    """A recreated pod continues reading mongod.log where the old one stopped."""
+    pod = f"{cluster}-rs0-0"
+    before = f"e2e-before-restart-{time.time_ns()}"
+    _append_to_mongod_log(pod, before)
+    _wait_collected(pod, before)
+
+    logger.info(f"Recreating {pod}")
+    kubectl_bin("delete", "pod", pod)
+    wait_for_running(f"{cluster}-rs0", 3)
+
+    # Collecting a newer line proves that fluent-bit has read past the old one.
+    after = f"e2e-after-restart-{time.time_ns()}"
+    _append_to_mongod_log(pod, after)
+    _wait_collected(pod, after)
+
+    count = _collected_count(pod, before)
+    assert count == 1, f"{before} is {count} times in mongod.full.log on {pod}, expected once"
+    stdout = kubectl_bin("logs", pod, "-c", "logs")
+    assert after in stdout, f"{after} is not in the logs container output of {pod}"
+    assert before not in stdout, f"{pod} sent {before} to stdout again after the restart"
+
+
 class TestLogCollector:
     """Test log rotation with TLS, then disable TLS on the same cluster."""
 
@@ -406,3 +462,13 @@ class TestLogCollector:
     def test_plaintext_password_rotation(self, config: LogCollectorConfig) -> None:
         """Rotate logs after a password change while TLS is disabled."""
         _check_password_rotation(config.cluster, tls_enabled=False)
+
+    @pytest.mark.dependency(depends=["TestLogCollector::test_create_cluster"])
+    def test_log_position_persists(self, config: LogCollectorConfig) -> None:
+        """Do not collect the same lines again after a pod is recreated"""
+        cr_version = kubectl_bin(
+            "get", "psmdb", config.cluster, "-o", "jsonpath={.spec.crVersion}"
+        ).strip()
+        if tuple(int(part) for part in cr_version.split(".")) < (1, 26, 0):
+            pytest.skip(f"crVersion {cr_version} keeps log positions in /tmp, needs 1.26.0")
+        _check_log_position_persists(config.cluster)

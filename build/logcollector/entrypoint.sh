@@ -79,9 +79,55 @@ run_logrotate() {
 	run_cron "$LOGROTATE_SCHEDULE" "$logrotate_cmd"
 }
 
+# fluent-bit exits when it can't use a database. On the log volume a bad one would
+# stop it on every start, so remove it: the cost is reading the current log again.
+remove_unusable_fluentbit_dbs() {
+	local db file usable
+	for db in "$FLB_DB_DIR"/flb_*_"$FLB_DB_VER".db; do
+		[[ -s $db ]] || continue
+		usable=true
+		[[ $(head -c 15 "$db" 2>/dev/null) == "SQLite format 3" ]] || usable=false
+		for file in "$db" "$db-wal" "$db-shm"; do
+			[[ ! -e $file || -w $file ]] || usable=false
+		done
+		if [[ $usable == false ]]; then
+			echo "WARNING: $db is not usable, removing it" >&2
+			rm -f "$db" "$db-wal" "$db-shm" || true
+		fi
+	done
+}
+
+# The operator sets FLB_DB_DIR to a directory on the log volume from crVersion
+# 1.26.0. If the fluent-bit tail databases are lost with the container, fluent-bit
+# reads the logs from the start and duplicates every line.
+set_fluentbit_db_env() {
+	# One database per major version. Within a major version fluent-bit adds the
+	# columns that an older database lacks, so an update keeps the positions.
+	FLB_DB_VER="$(fluent-bit --version 2>/dev/null | grep -oE 'v[0-9]+' | head -1)" || true
+	FLB_DB_VER="${FLB_DB_VER:-v0}"
+
+	if [[ -n ${FLB_DB_DIR:-} ]]; then
+		# This container can start before mongod creates the log directory. Keep it
+		# group writable, so that mongod can use it when it runs as another UID.
+		(umask 002 && mkdir -p "$FLB_DB_DIR") || true
+		remove_unusable_fluentbit_dbs
+
+		# A new database needs some free space.
+		if ! head -c 65536 /dev/zero 2>/dev/null >"$FLB_DB_DIR/.write-test"; then
+			echo "WARNING: can't write to $FLB_DB_DIR, log positions will be lost on restart" >&2
+			rm -f "$FLB_DB_DIR/.write-test" || true
+			FLB_DB_DIR=/tmp
+		else
+			rm -f "$FLB_DB_DIR/.write-test"
+		fi
+	fi
+	export FLB_DB_DIR="${FLB_DB_DIR:-/tmp}" FLB_DB_VER
+}
+
 run_fluentbit() {
 	local fluentbit_opt=(-c /opt/percona/logcollector/fluentbit/fluentbit.conf)
 	mkdir -p /tmp/fluentbit/custom
+	set_fluentbit_db_env
 	set +e
 	local fluentbit_conf_dir="/opt/percona/logcollector/fluentbit/custom"
 	for conf_file in $fluentbit_conf_dir/*.conf; do
