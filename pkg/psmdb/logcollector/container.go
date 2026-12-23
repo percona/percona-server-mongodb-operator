@@ -72,7 +72,6 @@ func logContainer(cr *api.PerconaServerMongoDB, logVol config.LogVolume) (*corev
 	}
 
 	if cr.CompareVersion("1.26.0") >= 0 {
-		// On the log volume the fluent-bit read positions survive a restart.
 		envs = append(envs, corev1.EnvVar{
 			Name:  "FLB_DB_DIR",
 			Value: config.MongodContainerDataLogsDir + "/fluentbit",

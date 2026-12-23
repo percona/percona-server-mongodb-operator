@@ -79,8 +79,7 @@ run_logrotate() {
 	run_cron "$LOGROTATE_SCHEDULE" "$logrotate_cmd"
 }
 
-# fluent-bit exits when it can't use a database. On the log volume a bad one would
-# stop it on every start, so remove it: the cost is reading the current log again.
+# fluent-bit exits on every start if it can't use its database.
 remove_unusable_fluentbit_dbs() {
 	local db file usable
 	for db in "$FLB_DB_DIR"/flb_*_"$FLB_DB_VER".db; do
@@ -97,22 +96,18 @@ remove_unusable_fluentbit_dbs() {
 	done
 }
 
-# The operator sets FLB_DB_DIR to a directory on the log volume from crVersion
-# 1.26.0. If the fluent-bit tail databases are lost with the container, fluent-bit
-# reads the logs from the start and duplicates every line.
+# The operator sets FLB_DB_DIR from crVersion 1.26.0.
 set_fluentbit_db_env() {
-	# One database per major version. Within a major version fluent-bit adds the
-	# columns that an older database lacks, so an update keeps the positions.
+	# Major version only, so that minor updates keep the log positions.
 	FLB_DB_VER="$(fluent-bit --version 2>/dev/null | grep -oE 'v[0-9]+' | head -1)" || true
 	FLB_DB_VER="${FLB_DB_VER:-v0}"
 
 	if [[ -n ${FLB_DB_DIR:-} ]]; then
-		# This container can start before mongod creates the log directory. Keep it
-		# group writable, so that mongod can use it when it runs as another UID.
+		# This can create the log directory before mongod does, and mongod may run
+		# as another UID, so keep it group writable.
 		(umask 002 && mkdir -p "$FLB_DB_DIR") || true
 		remove_unusable_fluentbit_dbs
 
-		# A new database needs some free space.
 		if ! head -c 65536 /dev/zero 2>/dev/null >"$FLB_DB_DIR/.write-test"; then
 			echo "WARNING: can't write to $FLB_DB_DIR, log positions will be lost on restart" >&2
 			rm -f "$FLB_DB_DIR/.write-test" || true
