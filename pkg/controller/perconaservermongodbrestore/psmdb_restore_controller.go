@@ -191,6 +191,11 @@ func (r *ReconcilePerconaServerMongoDBRestore) Reconcile(ctx context.Context, re
 	cluster := new(psmdbv1.PerconaServerMongoDB)
 	err = r.client.Get(ctx, types.NamespacedName{Name: cr.Spec.ClusterName, Namespace: cr.Namespace}, cluster)
 	if err != nil {
+		if k8serrors.IsNotFound(err) && cr.Status.State == psmdbv1.RestoreStateNew {
+			err = nil
+			log.Info("cluster not found, will retry", "cluster", cr.Spec.ClusterName)
+			return rr, nil
+		}
 		return rr, errors.Wrapf(err, "get cluster %s/%s", cr.Namespace, cr.Spec.ClusterName)
 	}
 

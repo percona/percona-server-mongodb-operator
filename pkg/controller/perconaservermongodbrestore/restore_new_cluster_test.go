@@ -134,6 +134,43 @@ func expectLogicalRestoreStart(pbmc *MockPBM) {
 	pbmc.EXPECT().SendCmd(gomock.Any(), gomock.Any()).Return(nil)
 }
 
+func TestReconcileClusterNotFound(t *testing.T) {
+	t.Run("new restore waits and starts once the cluster is created", func(t *testing.T) {
+		cluster, bcp, restore, secret := newClusterRestoreObjects(t)
+
+		r, pbmc := newClusterRestoreReconciler(t, bcp, restore, secret)
+
+		for range 2 {
+			got, res, err := reconcileRestore(t, r, restore)
+			require.NoError(t, err)
+			assert.Equal(t, psmdbv1.RestoreStateNew, got.Status.State)
+			assert.Empty(t, got.Status.Error)
+			assert.Equal(t, r.reconcileIn, res.RequeueAfter)
+		}
+
+		require.NoError(t, r.client.Create(t.Context(), cluster))
+
+		pbmc.EXPECT().ValidateBackup(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil)
+		expectLogicalRestoreStart(pbmc)
+
+		got, _, err := reconcileRestore(t, r, restore)
+		require.NoError(t, err)
+		assert.Equal(t, psmdbv1.RestoreStateRequested, got.Status.State)
+		assert.Empty(t, got.Status.Error)
+	})
+
+	t.Run("started restore fails as before", func(t *testing.T) {
+		_, bcp, restore, secret := newClusterRestoreObjects(t)
+		restore.Status.State = psmdbv1.RestoreStateRunning
+
+		r, _ := newClusterRestoreReconciler(t, bcp, restore, secret)
+
+		got, _, err := reconcileRestore(t, r, restore)
+		require.ErrorContains(t, err, "get cluster")
+		assert.Equal(t, psmdbv1.RestoreStateError, got.Status.State)
+	})
+}
+
 func TestReconcileWaitsForBackupVersion(t *testing.T) {
 	t.Run("logical restore waits and starts once the version is set", func(t *testing.T) {
 		cluster, bcp, restore, secret := newClusterRestoreObjects(t)
