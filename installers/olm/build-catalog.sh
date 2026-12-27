@@ -155,19 +155,12 @@ resolve_bundle_image() {
 }
 
 download_operatorhub() {
-	local archive="${TMP_DIR}/operatorhub.tar.gz"
+	echo "[olm] Downloading ${GITHUB_REPO}/${OPERATOR_PATH}"
 
-	echo "[olm] Downloading ${GITHUB_REPO}"
+	git clone --quiet --branch main --single-branch --depth=1 --filter=blob:none --sparse \
+		"https://github.com/${GITHUB_REPO}.git" "$OPERATORHUB_DIR"
 
-	mkdir -p "$OPERATORHUB_DIR"
-
-	curl -fsSL \
-		"https://github.com/${GITHUB_REPO}/archive/refs/heads/main.tar.gz" \
-		-o "$archive"
-
-	tar -xzf "$archive" \
-		-C "$OPERATORHUB_DIR" \
-		--strip-components=1
+	git -C "$OPERATORHUB_DIR" sparse-checkout set --cone "$OPERATOR_PATH"
 }
 
 find_previous_versions() {
@@ -384,7 +377,7 @@ run_build() {
 	[[ -z "$CATALOG_PREVIOUS_MINORS" || "$CATALOG_PREVIOUS_MINORS" =~ ^[1-9][0-9]*$ ]] ||
 		die "CATALOG_PREVIOUS_MINORS must be a positive integer"
 
-	for command in curl tar jq yq opm "$CONTAINER"; do
+	for command in git jq yq opm "$CONTAINER"; do
 		require "$command"
 	done
 

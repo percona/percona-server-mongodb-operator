@@ -6,26 +6,89 @@ test_dir=$(realpath "$(dirname "$0")")
 . "${test_dir}/../functions"
 set_debug
 
+get_balancer_state() {
+	local cluster=$1
+	run_mongosh 'sh.getBalancerState()' "clusterAdmin:clusterAdmin123456@${cluster}-cfg.${namespace}" \
+		| grep -E -v 'Warning|cfg' | grep -E 'true|false' || true
+}
+
 check_balancer() {
 	local cluster=$1
 	local expected=$2 # should be "true" (enabled) or "false" (disabled)
-	local delay=${3:-"0"}
-	local balancer_running
+	local timeout=${3:-30}
+	local resource=${4:-""}
+	local balancer_running=""
+	local empty_reads=0
+	local deadline=$((SECONDS + timeout))
 
-	log "sleeping for ${delay} seconds..."
-	sleep ${delay}
+	log "checking if balancer status is ${expected}"
+	while [[ $SECONDS -lt $deadline ]]; do
+		if [[ -n $resource ]]; then
+			local res_state
+			res_state=$(kubectl_bin get "${resource}" -o jsonpath='{.status.state}' 2>/dev/null || true)
+			if [[ $res_state == "error" ]]; then
+				log "${resource} entered error state while waiting for balancer to be ${expected}"
+				exit 1
+			fi
+		fi
 
-	balancer_running=$(run_mongosh 'sh.getBalancerState()' "clusterAdmin:clusterAdmin123456@${cluster}-cfg.${namespace}" \
-		| grep -E -v 'Warning|cfg' | grep -E 'true|false')
+		balancer_running=$(get_balancer_state "${cluster}")
+		if [[ $balancer_running == "$expected" ]]; then
+			log "balancer status is ${expected}: OK"
+			return 0
+		fi
 
-	echo -n "checking if balancer status is ${expected}..."
-	if [[ $balancer_running != "$expected" ]]; then
-		echo
-		log "Unexpected output from \"sh.getBalancerState()\": $balancer_running"
-		log "Expected: $expected"
-		exit 1
-	fi
-	echo "OK"
+		if [[ -z $balancer_running ]]; then
+			empty_reads=$((empty_reads + 1))
+			if [[ $empty_reads -ge 3 ]]; then
+				log "sh.getBalancerState() returned empty output ${empty_reads} times in a row"
+				exit 1
+			fi
+		else
+			empty_reads=0
+		fi
+
+		sleep 2
+	done
+
+	log "Unexpected output from \"sh.getBalancerState()\": $balancer_running"
+	log "Expected: $expected"
+	exit 1
+}
+
+check_balancer_stays() {
+	local cluster=$1
+	local expected=$2
+	local duration=${3:-10}
+	local balancer_running=""
+	local empty_reads=0
+	local deadline=$((SECONDS + duration))
+
+	# Soak across operator reconcile cycles to ensure the balancer does not flip state.
+	log "checking that balancer status stays ${expected} for ${duration}s"
+	while true; do
+		balancer_running=$(get_balancer_state "${cluster}")
+		if [[ -z $balancer_running ]]; then
+			empty_reads=$((empty_reads + 1))
+			if [[ $empty_reads -ge 3 ]]; then
+				log "sh.getBalancerState() returned empty output ${empty_reads} times in a row"
+				exit 1
+			fi
+		else
+			empty_reads=0
+			if [[ $balancer_running != "$expected" ]]; then
+				log "Unexpected output from \"sh.getBalancerState()\": $balancer_running"
+				log "Expected to stay: $expected"
+				exit 1
+			fi
+			if [[ $SECONDS -ge $deadline ]]; then
+				log "balancer status stayed ${expected} for ${duration}s: OK"
+				return 0
+			fi
+		fi
+
+		sleep 2
+	done
 }
 
 check_backup_and_restore() {
@@ -39,24 +102,32 @@ check_backup_and_restore() {
 	wait_backup "${backup_name}" "requested"
 
 	log "checking if balancer is disabled"
-	check_balancer ${cluster} "false"
+	check_balancer "${cluster}" "false" 30 "psmdb-backup/${backup_name}"
 	wait_backup "${backup_name}" "ready"
 
 	log "checking if balancer is ${balancer_end_state} after backup"
-	check_balancer ${cluster} ${balancer_end_state} 10
+	if [[ $balancer_end_state == "false" ]]; then
+		check_balancer_stays "${cluster}" "false" 10
+	else
+		check_balancer "${cluster}" "${balancer_end_state}"
+	fi
 
 	log "running restore: restore-${backup_name}"
 	run_restore "${backup_name}"
 
-	wait_restore ${backup_name} ${cluster} "requested" 0
+	wait_restore "${backup_name}" "${cluster}" "requested" 0
 
 	log "checking if balancer is disabled"
-	check_balancer ${cluster} "false" 5
+	check_balancer "${cluster}" "false" 30 "psmdb-restore/restore-${backup_name}"
 
-	wait_restore ${backup_name} ${cluster} "ready" 1
+	wait_restore "${backup_name}" "${cluster}" "ready" 1
 
 	log "checking if balancer is ${balancer_end_state} after restore"
-	check_balancer ${cluster} ${balancer_end_state} 10
+	if [[ $balancer_end_state == "false" ]]; then
+		check_balancer_stays "${cluster}" "false" 10
+	else
+		check_balancer "${cluster}" "${balancer_end_state}"
+	fi
 }
 
 write_data() {
@@ -113,21 +184,21 @@ main() {
 	log 'check if mongos pods started'
 	wait_for_running $cluster-mongos 3
 
-	check_balancer ${cluster} "true" 10
+	check_balancer "${cluster}" "true"
 
-	write_data ${cluster}
+	write_data "${cluster}"
 
-	check_backup_and_restore ${cluster} "0" "true"
+	check_backup_and_restore "${cluster}" "0" "true"
 
 	log 'disabling balancer'
 	kubectl patch psmdb some-name --type=merge -p '{"spec":{"sharding":{"balancer":{"enabled":false}}}}'
-	check_balancer ${cluster} "false" 10
+	check_balancer "${cluster}" "false"
 
-	check_backup_and_restore ${cluster} "1" "false"
+	check_backup_and_restore "${cluster}" "1" "false"
 
 	log 'enabling balancer'
 	kubectl patch psmdb some-name --type=merge -p '{"spec":{"sharding":{"balancer":{"enabled":true}}}}'
-	check_balancer ${cluster} "true" 10
+	check_balancer "${cluster}" "true"
 
 	destroy "$namespace"
 

@@ -17,6 +17,13 @@ targets that run tests. For Go code under `pkg/` without test changes, check
 that each new branch, CR field or behavior has a unit or envtest test
 (`qa.md`, "What a test must prove").
 
+Before the rest of the review, list every wait or poll loop the diff adds or
+changes: bash `for`, `until` and `while` loops with a `sleep` or a retry
+count, and Python retry or polling loops. For each one, write down what
+happens after its last try and which existing helper in `e2e-tests/functions`
+or `e2e-tests/lib` waits for the same thing, and check it against the wait
+items of the `qa.md` e2e checklist.
+
 For a diff of more than a few hundred lines, go through the checklist items
 of `qa.md` one by one for each changed file, instead of reading the diff once
 and reporting what stood out.

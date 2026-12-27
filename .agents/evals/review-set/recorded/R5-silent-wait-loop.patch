@@ -1,0 +1,517 @@
+diff --git a/e2e-tests/functions b/e2e-tests/functions
+index fb40247fd..f11440635 100755
+--- a/e2e-tests/functions
++++ b/e2e-tests/functions
+@@ -2065,16 +2065,19 @@ curl_qan_values() {
+ 		| jq -e 'any(.rows[]?; .sparkline != null)'
+ }
+ 
++# get_qan_values polls PMM until QAN has data for the environment: attempts tries, 2 seconds apart.
+ get_qan_values() {
+ 	local service_type=$1
+ 	local environment=$2
+ 	local user_pass=$3
+ 	local auth_type=${4:-basic}
++	local attempts=${5:-30}
+ 	local start
+ 	local end
+ 	local endpoint
+ 	start=$($date -u -d '-12 hour' '+%Y-%m-%dT%H:%M:%S%:z')
+-	end=$($date -u '+%Y-%m-%dT%H:%M:%S%:z')
++	# In the future, so that every attempt of the poll below also sees data that arrives later.
++	end=$($date -u -d '+1 hour' '+%Y-%m-%dT%H:%M:%S%:z')
+ 	endpoint=$(get_service_endpoint monitoring-service)
+ 
+ 	cat >payload.json <<EOF
+@@ -2109,7 +2112,7 @@ get_qan_values() {
+ }
+ EOF
+ 
+-	retry 30 2 curl_qan_values payload.json "$endpoint" "$user_pass" "$auth_type"
++	retry "$attempts" 2 curl_qan_values payload.json "$endpoint" "$user_pass" "$auth_type"
+ 	rm -f payload.json
+ }
+ 
+@@ -3063,6 +3066,26 @@ get_latest_oplog_chunk_ts() {
+ 	echo $(kubectl_bin exec ${cluster}-rs0-0 -c backup-agent -- pbm status -o json | jq '.backups.pitrChunks.pitrChunks | last | .range.end')
+ }
+ 
++# Waits until PBM has uploaded an oplog chunk of the cluster that ends after the given time
++# (seconds since epoch, from the cluster's clock), so a restore can reach a write made at that time.
++wait_for_oplog_chunk_after() {
++	local cluster_name=$1
++	local after=$2
++	local chunk=''
++	local retries=0
++
++	desc 'waiting for chunks to be uploaded'
++	until [[ ${chunk} =~ ^[0-9]+$ && ${chunk} -gt ${after} ]]; do
++		if [[ $retries -gt 36 ]]; then
++			echo "No oplog chunk of ${cluster_name} ends after $(format_date "${after}"), last chunk ends at '${chunk}'"
++			exit 1
++		fi
++		retries=$((retries + 1))
++		sleep 10
++		chunk=$(get_latest_oplog_chunk_ts "${cluster_name}")
++	done
++}
++
+ format_date() {
+ 	local timestamp=$1
+ 	echo $(TZ=UTC $date -d@${timestamp} '+%Y-%m-%d %H:%M:%S')
+@@ -3454,6 +3477,35 @@ check_autoscaling_status() {
+ 	done
+ }
+ 
++# Waits until every pod of the StatefulSet runs its current template and is ready, and, when a
++# container is given, until the template has that container. With min_generation, it first waits
++# until the operator has updated the StatefulSet to at least that generation. The operator's
++# StatefulSets use OnDelete, so `kubectl rollout status` does not work for them.
++wait_for_sts_rollout() {
++	local sts=$1
++	local container=${2:-}
++	local timeout=${3:-600}
++	local min_generation=${4:-0}
++	local waited=0
++
++	desc "wait for every pod of statefulset/$sts to run its template${container:+ with container $container}"
++	until kubectl_bin get statefulset "$sts" -o json \
++		| jq -e --arg c "$container" --argjson g "$min_generation" '
++			($c == "" or ([.spec.template.spec.containers[].name] | index($c) != null))
++			and .metadata.generation >= $g
++			and .status.observedGeneration == .metadata.generation
++			and .status.updatedReplicas == .spec.replicas
++			and .status.readyReplicas == .spec.replicas' >/dev/null; do
++		if [[ $waited -ge $timeout ]]; then
++			echo "statefulset/$sts did not roll out${container:+ container $container} in ${timeout}s"
++			kubectl_bin get statefulset "$sts" -o jsonpath='{.status}'
++			exit 1
++		fi
++		sleep 5
++		waited=$((waited + 5))
++	done
++}
++
+ wait_sts_vct() {
+ 	local sts=$1
+ 	local claim=$2
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls-upgrade-1/run b/e2e-tests/upgrade-consistency-sharded-tls-upgrade-1/run
+new file mode 100755
+index 000000000..33193e668
+--- /dev/null
++++ b/e2e-tests/upgrade-consistency-sharded-tls-upgrade-1/run
+@@ -0,0 +1,8 @@
++#!/bin/bash
++
++# Upgrade step 1 of upgrade-consistency-sharded-tls, split off so that each part runs in under
++# 25 minutes. The steps, versions, conf and compare files are in ../upgrade-consistency-sharded-tls.
++set -o errexit
++
++export E2E_TEST_PART=upgrade-1
++exec "$(dirname "$0")/../upgrade-consistency-sharded-tls/run"
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls-upgrade-2/run b/e2e-tests/upgrade-consistency-sharded-tls-upgrade-2/run
+new file mode 100755
+index 000000000..1c266d78f
+--- /dev/null
++++ b/e2e-tests/upgrade-consistency-sharded-tls-upgrade-2/run
+@@ -0,0 +1,8 @@
++#!/bin/bash
++
++# Upgrade step 2 of upgrade-consistency-sharded-tls, split off so that each part runs in under
++# 25 minutes. The steps, versions, conf and compare files are in ../upgrade-consistency-sharded-tls.
++set -o errexit
++
++export E2E_TEST_PART=upgrade-2
++exec "$(dirname "$0")/../upgrade-consistency-sharded-tls/run"
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1220-oc.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1220-oc.yml
+index 77f2b7d7f..648e60ebc 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1220-oc.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1220-oc.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 3
+   labels:
+     app.kubernetes.io/component: cfg
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1220.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1220.yml
+index 9031502ed..47538a1c7 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1220.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1220.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 3
+   labels:
+     app.kubernetes.io/component: cfg
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1231-oc.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1231-oc.yml
+index aa4868e14..a4252d684 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1231-oc.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1231-oc.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 6
+   labels:
+     app.kubernetes.io/component: cfg
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1231.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1231.yml
+index 9ee68da6b..adbaf774a 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1231.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1231.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 6
+   labels:
+     app.kubernetes.io/component: cfg
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1240-oc.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1240-oc.yml
+index a4f4e8119..b17b406a3 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1240-oc.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1240-oc.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 9
+   labels:
+     app.kubernetes.io/component: cfg
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1240.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1240.yml
+index fbffdf13f..812136425 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1240.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-cfg-1240.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 9
+   labels:
+     app.kubernetes.io/component: cfg
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1220-oc.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1220-oc.yml
+index ce8bb6d1f..917285097 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1220-oc.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1220-oc.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 3
+   labels:
+     app.kubernetes.io/component: mongod
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1220.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1220.yml
+index 4d8f7fa16..5723afbfc 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1220.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1220.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 3
+   labels:
+     app.kubernetes.io/component: mongod
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1231-oc.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1231-oc.yml
+index 8f38b265a..0a5cca92b 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1231-oc.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1231-oc.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 6
+   labels:
+     app.kubernetes.io/component: mongod
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1231.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1231.yml
+index 2981d6288..7f0d3ac82 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1231.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1231.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 6
+   labels:
+     app.kubernetes.io/component: mongod
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1240-oc.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1240-oc.yml
+index bed875449..3001002ab 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1240-oc.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1240-oc.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 9
+   labels:
+     app.kubernetes.io/component: mongod
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1240.yml b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1240.yml
+index 743bfeb1a..6962aa9be 100644
+--- a/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1240.yml
++++ b/e2e-tests/upgrade-consistency-sharded-tls/compare/statefulset_some-name-rs0-1240.yml
+@@ -2,7 +2,6 @@ apiVersion: apps/v1
+ kind: StatefulSet
+ metadata:
+   annotations: {}
+-  generation: 9
+   labels:
+     app.kubernetes.io/component: mongod
+     app.kubernetes.io/instance: some-name
+diff --git a/e2e-tests/upgrade-consistency-sharded-tls/run b/e2e-tests/upgrade-consistency-sharded-tls/run
+index f910b788e..264ac44df 100755
+--- a/e2e-tests/upgrade-consistency-sharded-tls/run
++++ b/e2e-tests/upgrade-consistency-sharded-tls/run
+@@ -6,8 +6,16 @@ test_dir=$(realpath "$(dirname "$0")")
+ . "${test_dir}/../functions"
+ set_debug
+ 
++# A part started from another directory (E2E_TEST_PART) gets its own namespace name.
++if [[ -n ${E2E_TEST_PART:-} ]]; then
++	namespace="$(basename "$test_dir")-${E2E_TEST_PART}-${RANDOM}"
++fi
++
+ CLUSTER='some-name'
+ 
++# The upgrade path, oldest first. `make update-upgrade-consistency-test` rewrites these versions.
++VERSIONS=(1.22.0 1.23.1 1.24.0)
++
+ wait_cluster() {
+ 	wait_for_running ${CLUSTER}-rs0 3
+ 	wait_for_running ${CLUSTER}-cfg 3
+@@ -15,104 +23,128 @@ wait_cluster() {
+ 	wait_cluster_consistency ${CLUSTER}
+ }
+ 
+-main() {
+-	create_infra "$namespace"
+-	deploy_cert_manager
++# Waits until the operator has applied a change to both StatefulSets and the pods run it, then
++# checks that the change bumped their generation exactly to the expected one.
++wait_generation() {
++	local generation=$1
++
++	local rs0_generation cfg_generation
++	for _ in {1..60}; do
++		rs0_generation=$(kubectl_bin get statefulset "${CLUSTER}-rs0" -o jsonpath='{.metadata.generation}')
++		cfg_generation=$(kubectl_bin get statefulset "${CLUSTER}-cfg" -o jsonpath='{.metadata.generation}')
++		if [[ ${rs0_generation} -ge ${generation} && ${cfg_generation} -ge ${generation} ]]; then
++			break
++		fi
++		sleep 2
++	done
++	wait_for_sts_rollout "${CLUSTER}-rs0"
++	wait_for_sts_rollout "${CLUSTER}-cfg"
++	desc 'check if Pod started'
++	wait_cluster
++	compare_generation "${generation}" "statefulset" "${CLUSTER}-rs0"
++	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
++}
+ 
+-	desc 'create secrets and start client'
+-	kubectl_bin apply -f "$conf_dir/secrets.yml"
+-	kubectl_bin apply -f "$conf_dir/client_with_tls.yml"
+-	deploy_cmctl
++# Creates the cluster with the given crVersion and checks that a reconcile without changes does
++# not touch the StatefulSets.
++start_cluster() {
++	local version=$1
++	local cr_dir
+ 
+-	desc "create first PSMDB cluster 1.22.0 $CLUSTER"
+-	apply_cluster "$test_dir/conf/${CLUSTER}.yml"
++	desc "create first PSMDB cluster ${version} $CLUSTER"
++	cr_dir=$(mktemp -d)
++	yq eval ".spec.crVersion = \"${version}\"" "$test_dir/conf/${CLUSTER}.yml" >"${cr_dir}/${CLUSTER}.yml"
++	apply_cluster "${cr_dir}/${CLUSTER}.yml"
++	rm -rf "${cr_dir}"
+ 
+ 	desc 'check if Pod started'
+ 	wait_cluster
+-
+ 	compare_generation "1" "statefulset" "${CLUSTER}-rs0"
+ 	compare_generation "1" "statefulset" "${CLUSTER}-cfg"
+ 
+ 	# Wait for at least one reconciliation
+ 	sleep 20
+-	desc 'check if Pod started'
+ 	wait_cluster
++	compare_generation "1" "statefulset" "${CLUSTER}-rs0"
++	compare_generation "1" "statefulset" "${CLUSTER}-cfg"
++}
+ 
+-	renew_certificate "some-name-ssl"
+-	sleep 20
+-	wait_cluster
+-	compare_generation "2" "statefulset" "${CLUSTER}-rs0"
+-	compare_generation "2" "statefulset" "${CLUSTER}-cfg"
++upgrade_to() {
++	local version=$1
++	local generation=$2
+ 
+-	renew_certificate "some-name-ssl-internal"
+-	sleep 20
+-	wait_cluster
+-	compare_generation "3" "statefulset" "${CLUSTER}-rs0"
+-	compare_generation "3" "statefulset" "${CLUSTER}-cfg"
++	desc "test ${version}"
++	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{"spec": {"crVersion": "'"${version}"'"}}'
++	wait_generation "${generation}"
++}
+ 
+-	desc 'check if service and statefulset created with expected config'
+-	compare_kubectl service/${CLUSTER}-rs0 "-1220"
+-	compare_kubectl service/${CLUSTER}-cfg "-1220"
+-	compare_kubectl statefulset/${CLUSTER}-rs0 "-1220"
+-	compare_kubectl statefulset/${CLUSTER}-cfg "-1220"
+-
+-	desc 'test 1.23.1'
+-	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{
+-        "spec": {"crVersion":"1.23.1"}
+-    }'
+-	# Wait for at least one reconciliation
+-	sleep 20
+-	desc 'check if Pod started'
+-	wait_cluster
+-	compare_generation "4" "statefulset" "${CLUSTER}-rs0"
+-	compare_generation "4" "statefulset" "${CLUSTER}-cfg"
++# Each certificate renewal restarts the pods once, so it bumps the generation by one.
++renew_certificates() {
++	local generation=$1
+ 
+ 	renew_certificate "some-name-ssl"
+-	sleep 20
+-	wait_cluster
+-	compare_generation "5" "statefulset" "${CLUSTER}-rs0"
+-	compare_generation "5" "statefulset" "${CLUSTER}-cfg"
+-
++	wait_generation "$((generation + 1))"
+ 	renew_certificate "some-name-ssl-internal"
+-	sleep 20
+-	wait_cluster
+-	compare_generation "6" "statefulset" "${CLUSTER}-rs0"
+-	compare_generation "6" "statefulset" "${CLUSTER}-cfg"
++	wait_generation "$((generation + 2))"
++}
++
++check_config() {
++	local version=$1
++	local generation=$2
++	local suffix="-${version//./}"
+ 
+ 	desc 'check if service and statefulset created with expected config'
+-	compare_kubectl service/${CLUSTER}-rs0 "-1231"
+-	compare_kubectl service/${CLUSTER}-cfg "-1231"
+-	compare_kubectl statefulset/${CLUSTER}-rs0 "-1231"
+-	compare_kubectl statefulset/${CLUSTER}-cfg "-1231"
+-
+-	desc 'test 1.24.0'
+-	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{
+-        "spec": {"crVersion":"1.24.0"}
+-    }'
+-	# Wait for at least one reconciliation
+-	sleep 20
+-	desc 'check if Pod started'
+-	wait_cluster
+-	compare_generation "7" "statefulset" "${CLUSTER}-rs0"
+-	compare_generation "7" "statefulset" "${CLUSTER}-cfg"
++	compare_kubectl service/${CLUSTER}-rs0 "${suffix}"
++	compare_kubectl service/${CLUSTER}-cfg "${suffix}"
++	# compare_generation checks the generation, so the compare files leave it out.
++	compare_kubectl statefulset/${CLUSTER}-rs0 "${suffix}" 1
++	compare_kubectl statefulset/${CLUSTER}-cfg "${suffix}" 1
+ 
+-	renew_certificate "some-name-ssl"
++	# No late change after the last step.
+ 	sleep 20
+-	wait_cluster
+-	compare_generation "8" "statefulset" "${CLUSTER}-rs0"
+-	compare_generation "8" "statefulset" "${CLUSTER}-cfg"
++	compare_generation "${generation}" "statefulset" "${CLUSTER}-rs0"
++	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
++}
+ 
+-	renew_certificate "some-name-ssl-internal"
+-	sleep 20
+-	wait_cluster
+-	compare_generation "9" "statefulset" "${CLUSTER}-rs0"
+-	compare_generation "9" "statefulset" "${CLUSTER}-cfg"
++# The test runs in three parts, so that none takes more than 25 minutes in CI. Each part starts a
++# new cluster:
++# - upgrade-consistency-sharded-tls: the oldest version, certificate renewals.
++# - upgrade-consistency-sharded-tls-upgrade-1 (E2E_TEST_PART=upgrade-1): oldest to middle version.
++# - upgrade-consistency-sharded-tls-upgrade-2 (E2E_TEST_PART=upgrade-2): oldest to middle to newest
++#   version, so the newest StatefulSets come from a cluster created at the oldest version.
++main() {
++	create_infra "$namespace"
++	deploy_cert_manager
+ 
+-	desc 'check if service and statefulset created with expected config'
+-	compare_kubectl service/${CLUSTER}-rs0 "-1240"
+-	compare_kubectl service/${CLUSTER}-cfg "-1240"
+-	compare_kubectl statefulset/${CLUSTER}-rs0 "-1240"
+-	compare_kubectl statefulset/${CLUSTER}-cfg "-1240"
++	desc 'create secrets and start client'
++	kubectl_bin apply -f "$conf_dir/secrets.yml"
++	kubectl_bin apply -f "$conf_dir/client_with_tls.yml"
++	deploy_cmctl
++
++	case "${E2E_TEST_PART:-oldest}" in
++		oldest)
++			start_cluster "${VERSIONS[0]}"
++			renew_certificates 1
++			check_config "${VERSIONS[0]}" 3
++			;;
++		upgrade-1)
++			start_cluster "${VERSIONS[0]}"
++			upgrade_to "${VERSIONS[1]}" 2
++			renew_certificates 2
++			check_config "${VERSIONS[1]}" 4
++			;;
++		upgrade-2)
++			start_cluster "${VERSIONS[0]}"
++			upgrade_to "${VERSIONS[1]}" 2
++			upgrade_to "${VERSIONS[2]}" 3
++			renew_certificates 3
++			check_config "${VERSIONS[2]}" 5
++			;;
++		*)
++			echo "Unknown E2E_TEST_PART '${E2E_TEST_PART}', expected oldest, upgrade-1 or upgrade-2"
++			exit 1
++			;;
++	esac
+ 
+ 	destroy "$namespace"
+ 
+diff --git a/e2e-tests/tests.yaml b/e2e-tests/tests.yaml
+index 2d86937fc..c0e68dcd5 100644
+--- a/e2e-tests/tests.yaml
++++ b/e2e-tests/tests.yaml
+@@ -672,6 +698,18 @@ tests:
+     groups: [upgrade, sharding, tls]
+     ownCluster: true
+ 
++  upgrade-consistency-sharded-tls-upgrade-1:
++    suites: [pr, release]
++    operatorModes: [cluster-wide, namespaced]
++    groups: [upgrade, sharding, tls]
++    ownCluster: true
++
++  upgrade-consistency-sharded-tls-upgrade-2:
++    suites: [pr, release]
++    operatorModes: [cluster-wide, namespaced]
++    groups: [upgrade, sharding, tls]
++    ownCluster: true
++
+   upgrade-partial-backup:
+     suites: [pr, release, backups]
+     operatorModes: [cluster-wide, namespaced]

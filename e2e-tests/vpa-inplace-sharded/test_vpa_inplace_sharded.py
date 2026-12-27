@@ -33,6 +33,7 @@ from lib.vpa import (
     pod_identity,
     pod_ip,
     pod_resources,
+    require_inplace_supported,
     set_vpa_recommendation,
     status_key,
     wait_for_pod_resources,
@@ -112,6 +113,7 @@ class InPlaceShardedConfig:
 
 @pytest.fixture(scope="class", autouse=True)
 def config(create_infra: Callable[[str], str]) -> InPlaceShardedConfig:
+    require_inplace_supported()
     return InPlaceShardedConfig(namespace=create_infra("vpa-inplace-sharded"))
 
 

@@ -8,7 +8,10 @@ The review skill `review-go-style` applies this file.
 
 ## Tooling
 
-- Go version: `go.mod` (`go 1.27.1`); the image builds with `golang:1.27`.
+- Go version: the `go` directive in `go.mod`. GitHub workflows and
+  `Jenkinsfile` read it from there, and `build/Dockerfile` uses the same
+  minor version. `.github/workflows/go-version-bump.yml` opens a PR that
+  raises it when a new Go release is out.
 - golangci-lint runs in CI with its default linter set and
   `only-new-issues: true` (`.github/workflows/reviewdog.yml`). There is no
   `.golangci.yml`.

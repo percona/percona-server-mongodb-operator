@@ -159,6 +159,8 @@ Labels:
 
 A test that failed on a PR keeps the Jenkins check failed until it passes, also after new pushes and when a later `/run` of other tests passes. The test report comment lists these tests with a `/run` command to rerun them. Failures of tests that are no longer in the PR suite (renamed or removed) are ignored. The report also says when a build ran selected tests only.
 
+The PR has one test report comment. Each build replaces it with a new one at the bottom of the PR. The report lists failed and errored tests; passed tests and tests that did not run in the build are in a collapsed table. A collapsed "Earlier runs on this PR" list keeps one line per earlier build (time, commit, trigger, passed count, tests that did not pass, job duration and total test time, links), newest first, up to 20 builds.
+
 ## Python development setup
 
 The e2e tests are being migrated to pytest. This section covers setting up the Python environment.
@@ -289,7 +291,7 @@ You can use environment variables to override the default images used for testin
 * `IMAGE_PMM_CLIENT` - PMM client, `perconalab/pmm-client:3-dev-latest` by default
 * `IMAGE_PMM_SERVER` - PMM server, `perconalab/pmm-server:3-dev-latest` by default
 * `IMAGE_LOGCOLLECTOR` - log collector, `perconalab/fluentbit:main-logcollector` by default
-* `IMAGE_CLUSTERSYNC` - cluster sync, `percona/percona-clustersync-mongodb:1.0.0` by default
+* `IMAGE_CLUSTERSYNC` - cluster sync, `perconalab/percona-clustersync-mongodb:latest` by default
 
 `REGISTRY_NAME` changes the registry prefix for `percona/*` and `perconalab/*`
 images. It defaults to `docker.io`.
@@ -314,7 +316,7 @@ The PR check in the `Jenkinsfile` runs several tests at the same time on each cl
 * `SHARED_CLUSTER=1` - other tests run on the same cluster. With `OPERATOR_NS` set, the test's operator gets its own namespace (`<test>-<hex>-op`), a ClusterRole and ClusterRoleBinding named after it, and `WATCH_NAMESPACE` set to the test namespace, so each test has its own operator and tests do not reconcile each other's clusters. Tests tagged `ownCluster` in `tests.yaml` run without it and keep the operator that watches all namespaces. One operator per test, rather than one cluster-wide operator for all tests on the cluster, keeps tests apart: tests restart, upgrade or kill their operator and read its logs, and one operator would reconcile all clusters through one queue (`MAX_CONCURRENT_RECONCILES` is 1 by default).
 * `E2E_NAMESPACE_OWNER` - `create_namespace` (bash) and the `create_namespace` / `create_infra` fixtures (pytest) label each namespace they create with `e2e.percona.com/owner=<value>`. After the test the runner deletes the namespaces with its label, so create test namespaces with these helpers.
 
-Which tests may share a cluster is set by `ownCluster` and `locks` in `tests.yaml`; `uv run e2e-tests/select_tests.py check-placement` finds tests that need them.
+Which tests may share a cluster is set by `ownCluster` and `locks` in `tests.yaml`; `uv run e2e-tests/select_tests.py check-placement` finds tests that need them. These tags are for cluster-wide state, not for heavy tests. Load is handled by the start guard in the `Jenkinsfile`: next to running tests, a slot does not start a new test while the busiest node is at 60% CPU or memory, a pod is `Unschedulable` for lack of CPU, memory or pod slots, or a node is lost, in the last two samples (taken every 30s), nor within 120s of the previous start on the cluster. Samples that stop coming keep the cluster busy. A cluster with nothing running always starts a test. The job log prints each wait per cluster, and a test that waited shows "Waited for cluster load" in the Allure report.
 
 ### Using automatic clean-up after testing
 

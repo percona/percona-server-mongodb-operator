@@ -1,0 +1,8 @@
+#!/bin/bash
+
+# The latest-point restore of pitr-physical, split off so that each part runs in under 25
+# minutes. The steps, conf and compare files are in ../pitr-physical.
+set -o errexit
+
+export E2E_TEST_PART=latest
+exec "$(dirname "$0")/../pitr-physical/run"

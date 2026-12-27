@@ -6,10 +6,9 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
 
 import pytest
-import yaml
+from lib.cert_manager import deploy_cmctl
 from lib.config import apply_cluster, compare_kubectl
 from lib.kubectl import kubectl_bin, wait_for_delete, wait_for_running
 from lib.utils import Paths, retry
@@ -37,26 +36,6 @@ def _check_tls_secret(secret_name: str) -> None:
     data = json.loads(kubectl_bin("get", f"secrets/{secret_name}", "-o", "json"))
     for key in ("ca.crt", "tls.crt", "tls.key"):
         assert data.get("data", {}).get(key), f"Secret {secret_name} missing data key {key}"
-
-
-def _deploy_cmctl(src_dir: str, conf_dir: str) -> None:
-    """Deploy cmctl pod with RBAC that includes certificates/status access."""
-    rbac_path = Path(src_dir) / "deploy" / "rbac.yaml"
-    raw = rbac_path.read_text().replace("percona-server-mongodb-operator", "cmctl")
-
-    docs = list(yaml.safe_load_all(raw))
-    for doc in docs:
-        if not doc:
-            continue
-        for rule in doc.get("rules", []):
-            if "cert-manager.io" in rule.get("apiGroups", []):
-                resources = rule.get("resources", [])
-                if "certificates/status" not in resources:
-                    resources.append("certificates/status")
-
-    combined = "\n---\n".join(yaml.dump(d) for d in docs if d)
-    kubectl_bin("apply", "-f", "-", input_data=combined)
-    kubectl_bin("apply", "-f", f"{conf_dir}/cmctl.yml")
 
 
 class TestUserManagedCertManager:
@@ -96,7 +75,7 @@ class TestUserManagedCertManager:
                 delay=10,
             )
 
-        _deploy_cmctl(test_paths["src_dir"], test_paths["conf_dir"])
+        deploy_cmctl(test_paths["src_dir"], test_paths["conf_dir"])
         time.sleep(60)
 
     @pytest.mark.dependency()

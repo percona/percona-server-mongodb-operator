@@ -46,6 +46,7 @@ run one-pod
 run operator-self-healing-chaos
 run pitr-sharded
 run pitr
+run pitr-backup-source
 run recover-no-primary
 run rs-shard-migration
 run scaling

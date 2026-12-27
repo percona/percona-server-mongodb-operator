@@ -164,8 +164,6 @@ spec:
   customresourcedefinitions:
     owned: [ ]
     required: [ ]
-    install:
-      strategy: deployment
   maturity: stable
   installModes:
     - supported: true

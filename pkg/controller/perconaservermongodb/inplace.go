@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -12,7 +13,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	k8sErrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	k8sversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -64,17 +64,6 @@ func findContainer(containers []corev1.Container, name string) *corev1.Container
 		}
 	}
 	return nil
-}
-
-func (r *ReconcilePerconaServerMongoDB) inPlaceResizeSupported() bool {
-	if r.serverVersion == nil {
-		return false
-	}
-	v, err := k8sversion.ParseGeneric(r.serverVersion.Info.GitVersion)
-	if err != nil {
-		return false
-	}
-	return v.AtLeast(k8sversion.MajorMinor(1, 33))
 }
 
 func (r *ReconcilePerconaServerMongoDB) revisionTemplate(ctx context.Context, namespace, name string) (corev1.PodTemplateSpec, error) {
@@ -156,13 +145,19 @@ func (r *ReconcilePerconaServerMongoDB) planInPlaceResize(
 	if !cr.VPAInPlaceResizeEnabled() {
 		return nil, inPlaceDisabledReason(cr), nil
 	}
-	if !r.inPlaceResizeSupported() {
-		return nil, "Kubernetes server is older than 1.33", nil
-	}
 
 	container := managedContainer(pod.Labels[naming.LabelKubernetesComponent])
 	if container == "" {
 		return nil, "component is not managed by VPA", nil
+	}
+
+	served, err := r.resizeServed(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if !served {
+		return nil, "the API server does not serve pods/resize; in-place resize usually needs " +
+			"Kubernetes 1.33+, or 1.32 with the InPlacePodVerticalScaling feature gate on", nil
 	}
 
 	cur, err := r.revisionTemplate(ctx, pod.Namespace, pod.Labels["controller-revision-hash"])
@@ -291,6 +286,37 @@ func (r *ReconcilePerconaServerMongoDB) resizePod(ctx context.Context, pod *core
 	orig := pod.DeepCopy()
 	c.Resources = plan.target
 	return r.client.SubResource("resize").Patch(ctx, pod, client.StrategicMergeFrom(orig))
+}
+
+// podsResizeCache remembers whether the API server serves pods/resize. Only a
+// successful lookup is kept, so a failed one is retried on the next call. An
+// operator restart picks up a change after a cluster upgrade.
+type podsResizeCache struct {
+	mu     sync.Mutex
+	served *bool
+}
+
+func (r *ReconcilePerconaServerMongoDB) resizeServed(ctx context.Context) (bool, error) {
+	r.podsResize.mu.Lock()
+	defer r.podsResize.mu.Unlock()
+
+	if r.podsResize.served != nil {
+		return *r.podsResize.served, nil
+	}
+
+	resources, err := r.discovery.ServerResourcesForGroupVersionWithContext(ctx, "v1")
+	if err != nil {
+		return false, errors.Wrap(err, "discover core v1 resources")
+	}
+	served := false
+	for _, res := range resources.APIResources {
+		if res.Name == "pods/resize" {
+			served = true
+			break
+		}
+	}
+	r.podsResize.served = &served
+	return served, nil
 }
 
 // waitPodResized polls the pod until the kubelet has applied plan.target.

@@ -1,0 +1,117 @@
+#!/bin/bash
+
+set -o errexit
+
+test_dir=$(realpath "$(dirname "$0")")
+. "${test_dir}/../functions"
+set_debug
+
+CLUSTER='some-name'
+
+# The upgrade path, oldest first. `make update-upgrade-consistency-test` rewrites these versions.
+VERSIONS=(1.23.1 1.24.0 1.25.0)
+
+wait_cluster() {
+	wait_for_running ${CLUSTER}-rs0 3
+	wait_for_running ${CLUSTER}-cfg 3
+	wait_for_running ${CLUSTER}-mongos 3
+	wait_cluster_consistency ${CLUSTER}
+}
+
+# Waits until the operator has applied a change to both StatefulSets and the pods run it, then
+# checks that the change bumped their generation exactly to the expected one.
+wait_generation() {
+	local generation=$1
+
+	wait_for_sts_rollout "${CLUSTER}-rs0" "" 600 "${generation}"
+	wait_for_sts_rollout "${CLUSTER}-cfg" "" 600 "${generation}"
+	desc 'check if Pod started'
+	wait_cluster
+	compare_generation "${generation}" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
+}
+
+# Creates the cluster with the given crVersion and checks that a reconcile without changes does
+# not touch the StatefulSets.
+start_cluster() {
+	local version=$1
+	local cr_dir
+
+	desc "create first PSMDB cluster ${version} $CLUSTER"
+	cr_dir=$(mktemp -d)
+	yq eval ".spec.crVersion = \"${version}\"" "$test_dir/conf/${CLUSTER}.yml" >"${cr_dir}/${CLUSTER}.yml"
+	apply_cluster "${cr_dir}/${CLUSTER}.yml"
+	rm -rf "${cr_dir}"
+
+	desc 'check if Pod started'
+	wait_cluster
+	compare_generation "1" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "1" "statefulset" "${CLUSTER}-cfg"
+
+	# Wait for at least one reconciliation
+	sleep 20
+	wait_cluster
+	compare_generation "1" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "1" "statefulset" "${CLUSTER}-cfg"
+}
+
+# Sets crVersion and checks the StatefulSet generation after it. An upgrade that does not change the
+# StatefulSets keeps the generation: then the test waits for one reconcile and checks it did not
+# change.
+upgrade_to() {
+	local version=$1
+	local generation=$2
+	local current
+
+	desc "test ${version}"
+	current=$(kubectl_bin get statefulset "${CLUSTER}-rs0" -o jsonpath='{.metadata.generation}')
+	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{"spec": {"crVersion": "'"${version}"'"}}'
+	if [[ ${generation} == "${current}" ]]; then
+		sleep 20
+	fi
+	wait_generation "${generation}"
+}
+
+check_config() {
+	local version=$1
+	local generation=$2
+	local suffix="-${version//./}"
+
+	desc 'check if service and statefulset created with expected config'
+	compare_kubectl service/${CLUSTER}-rs0 "${suffix}"
+	compare_kubectl service/${CLUSTER}-cfg "${suffix}"
+	# compare_generation checks the generation, so the compare files leave it out.
+	compare_kubectl statefulset/${CLUSTER}-rs0 "${suffix}" 1
+	compare_kubectl statefulset/${CLUSTER}-cfg "${suffix}" 1
+
+	# No late change after the last step.
+	sleep 20
+	compare_generation "${generation}" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
+}
+
+# The cluster is created at the oldest version and upgraded to the middle and the newest one, with
+# the config compared at each version. The upgrade from the middle to the newest version does not
+# change the StatefulSets, so it keeps the generation. upgrade-minor-sharded-tls covers the upgrade
+# to the newest version with certificate renewal.
+main() {
+	create_infra "$namespace"
+	deploy_cert_manager
+
+	desc 'create secrets and start client'
+	kubectl_bin apply -f "$conf_dir/secrets.yml"
+	kubectl_bin apply -f "$conf_dir/client_with_tls.yml"
+
+	start_cluster "${VERSIONS[0]}"
+	check_config "${VERSIONS[0]}" 1
+	upgrade_to "${VERSIONS[1]}" 2
+	check_config "${VERSIONS[1]}" 2
+	upgrade_to "${VERSIONS[2]}" 2
+	check_config "${VERSIONS[2]}" 2
+
+	destroy "$namespace"
+
+	desc 'test passed'
+}
+
+main
