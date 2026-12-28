@@ -1136,6 +1136,12 @@ func (r *ReconcilePerconaServerMongoDB) ensureSecurityKey(ctx context.Context, c
 // whose StatefulSet is gone or being shrunk is skipped: it is being recreated
 // and its pods and PVCs are in flux.
 func (r *ReconcilePerconaServerMongoDB) deleteOrphanPVCs(ctx context.Context, cr *api.PerconaServerMongoDB) error {
+	// A pause sets the desired replicas to zero in memory, so every PVC would
+	// look orphaned. The cluster needs them to resume.
+	if cr.Spec.Pause {
+		return nil
+	}
+
 	log := logf.FromContext(ctx)
 
 	optedIn := false
@@ -2550,7 +2556,7 @@ func (r *ReconcilePerconaServerMongoDB) shutdownTarget(
 		}
 		for j := range og.live {
 			pod := og.live[j]
-			if !isContainerAndPodRunning(pod, og.group.ContainerName) || !isPodReady(pod) {
+			if !k8sutils.IsContainerAndPodRunning(pod, og.group.ContainerName) || !isPodReady(pod) {
 				continue
 			}
 			readyDataBearing++

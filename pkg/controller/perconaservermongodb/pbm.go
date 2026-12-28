@@ -817,8 +817,8 @@ func (r *ReconcilePerconaServerMongoDB) pbmDiscoveryPod(ctx context.Context, cr 
 					group.DataBearing &&
 					backup.EligibleForBackup(group, cr) == nil &&
 					k8s.IsPodReady(*pod) &&
-					isContainerAndPodRunning(*pod, group.ContainerName) &&
-					isContainerAndPodRunning(*pod, naming.ContainerBackupAgent) &&
+					k8s.IsContainerAndPodRunning(*pod, group.ContainerName) &&
+					k8s.IsContainerAndPodRunning(*pod, naming.ContainerBackupAgent) &&
 					isPodUpToDate(pod, revision, cr.Spec.Backup.Image)
 			})
 		if err == nil {

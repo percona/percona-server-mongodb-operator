@@ -14,6 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
@@ -262,7 +263,7 @@ var errNoEligibleMemberPod = errors.New("no eligible member pod")
 
 func IsReadyDataBearingPod(group membergroup.Group, pod *corev1.Pod) bool {
 	return group.DataBearing &&
-		isContainerAndPodRunning(*pod, group.ContainerName) &&
+		k8s.IsContainerAndPodRunning(*pod, group.ContainerName) &&
 		isPodReady(*pod)
 }
 

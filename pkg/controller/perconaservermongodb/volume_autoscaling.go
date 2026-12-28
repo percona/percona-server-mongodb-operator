@@ -15,6 +15,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 )
 
@@ -191,7 +192,7 @@ func (r *ReconcilePerconaServerMongoDB) checkAndResizePVC(
 		return nil
 	}
 
-	if !isContainerAndPodRunning(*pod, container) {
+	if !k8s.IsContainerAndPodRunning(*pod, container) {
 		log.V(1).Info("skipping PVC metrics check: container and pod not running",
 			"phase", pod.Status.Phase, "container", container)
 		return nil

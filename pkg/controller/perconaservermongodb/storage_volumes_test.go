@@ -16,11 +16,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
 func TestDeleteOrphanPVCs(t *testing.T) {
@@ -167,6 +169,106 @@ func TestDeleteOrphanPVCs(t *testing.T) {
 					assert.NoError(t, err, "PVC %s must be kept", name)
 				}
 			}
+		})
+	}
+}
+
+// Pausing scales every group to zero in memory. The PVCs are what the cluster
+// resumes from, so none of them is an orphan, whatever the finalizers say.
+func TestReconcilePausedKeepsPVCs(t *testing.T) {
+	t.Parallel()
+
+	const (
+		crName = "some-cluster"
+		ns     = "paused-pvcs"
+		size   = 3
+	)
+
+	tests := map[string]struct {
+		mutate func(cr *api.PerconaServerMongoDB)
+		// rs0Pods is how many rs0 pods are not terminated yet
+		rs0Pods int
+	}{
+		"unsharded": {
+			mutate: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Sharding.Enabled = false
+				cr.Spec.Pause = true
+			},
+		},
+		"sharded": {
+			mutate: func(cr *api.PerconaServerMongoDB) { cr.Spec.Pause = true },
+		},
+		"instances": {
+			mutate: func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Sharding.Enabled = false
+				cr.Spec.Pause = true
+				rs := cr.Spec.Replsets[0]
+				rs.Instances = []api.InstanceSpec{voting(naming.GroupMongod, size)}
+				rs.Size = nil
+				rs.VolumeSpec = nil
+			},
+		},
+		// the toggle pauses the cluster in memory until its pods are gone
+		"sharding is being enabled": {
+			mutate: func(cr *api.PerconaServerMongoDB) {
+				cr.Status.AddCondition(api.ClusterCondition{Type: api.AppStateSharding, Status: api.ConditionFalse})
+			},
+			rs0Pods: 1,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr, err := readDefaultCR(crName, ns)
+			require.NoError(t, err)
+			cr.Finalizers = []string{naming.FinalizerDeletePVC}
+			tt.mutate(cr)
+
+			defaulted := cr.DeepCopy()
+			require.NoError(t, defaulted.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+			objs := []client.Object{cr}
+			var want []string
+			for _, rs := range defaulted.GetAllReplsets() {
+				group := resolveGroup(t, defaulted, rs, naming.GroupMongod)
+				pods := 0
+				if rs.Name == "rs0" {
+					pods = tt.rs0Pods
+				}
+				objs = append(objs, groupSTS(defaulted, rs, group, int32(pods), int32(pods)))
+				for i := range pods {
+					objs = append(objs, notReady(groupPod(defaulted, rs, group, i)))
+				}
+				for i := range size {
+					name := fmt.Sprintf("%s-%s-%d", config.MongodDataVolClaimName, group.STSName, i)
+					storage := resource.MustParse("3Gi")
+					objs = append(objs, newPVC(ns, name, group.Labels, storage, storage))
+					want = append(want, name)
+				}
+			}
+
+			r := buildFakeClient(objs...)
+			r.serverVersion = &version.ServerVersion{Platform: version.PlatformKubernetes}
+			r.crons = NewCronRegistry()
+
+			for range 2 {
+				_, err := r.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(cr)})
+				require.NoError(t, err)
+			}
+
+			sts := new(appsv1.StatefulSet)
+			require.NoError(t, r.client.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: crName + "-rs0"}, sts))
+			require.Equal(t, int32(0), *sts.Spec.Replicas, "the pause must have scaled rs0 down")
+
+			pvcs := new(corev1.PersistentVolumeClaimList)
+			require.NoError(t, r.client.List(t.Context(), pvcs, client.InNamespace(ns)))
+			got := make([]string, 0, len(pvcs.Items))
+			for _, pvc := range pvcs.Items {
+				got = append(got, pvc.Name)
+			}
+			assert.ElementsMatch(t, want, got)
 		})
 	}
 }

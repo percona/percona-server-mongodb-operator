@@ -227,7 +227,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcilePhysicalRestore(
 	isRetriable := func(err error) bool {
 		return isTransientNetworkError(err) ||
 			isContainerUnavailableError(err) ||
-			errors.Is(err, errNoReadyDataBearingPod) ||
+			errors.Is(err, errNoRunningDataBearingPod) ||
 			strings.Contains(err.Error(), "unmarshal PBM describe-restore output")
 	}
 

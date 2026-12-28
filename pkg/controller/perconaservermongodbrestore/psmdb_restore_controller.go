@@ -664,9 +664,11 @@ func (r *ReconcilePerconaServerMongoDBRestore) restoreGroups(
 	return set.GetDataBearing(), nil
 }
 
-var errNoReadyDataBearingPod = errors.New("no ready data-bearing pod")
+var errNoRunningDataBearingPod = errors.New("no running data-bearing pod")
 
 // restorePod returns a pod to exec PBM commands in, along with the group it belongs to.
+// It prefers a ready pod, but a running container is enough: PBM stops mongod
+// during a restore, so custom readiness probes and sidecars can fail meanwhile.
 func (r *ReconcilePerconaServerMongoDBRestore) restorePod(
 	ctx context.Context,
 	cluster *psmdbv1.PerconaServerMongoDB,
@@ -677,6 +679,11 @@ func (r *ReconcilePerconaServerMongoDBRestore) restorePod(
 		return nil, nil, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 	}
 
+	var (
+		runningPod   *corev1.Pod
+		runningGroup *membergroup.Group
+	)
+
 	groups := set.GetDataBearing()
 	for groupIdx := range groups {
 		group := groups[groupIdx]
@@ -686,13 +693,21 @@ func (r *ReconcilePerconaServerMongoDBRestore) restorePod(
 		}
 
 		for podIdx := range pods.Items {
-			// k8s.IsPodReady, not the unexported isPodReady in mgo.go:1414 --
-			// that one lives in the psmdb controller package.
-			if k8s.IsPodReady(pods.Items[podIdx]) {
-				return &pods.Items[podIdx], &groups[groupIdx], nil
+			pod := &pods.Items[podIdx]
+			if k8s.IsPodReady(*pod) {
+				return pod, &groups[groupIdx], nil
+			}
+			container, _ := getPBMBinaryAndContainerForExec(pod, group.ContainerName)
+			if runningPod == nil && pod.DeletionTimestamp == nil &&
+				k8s.IsContainerAndPodRunning(*pod, container) {
+				runningPod, runningGroup = pod, &groups[groupIdx]
 			}
 		}
 	}
 
-	return nil, nil, errors.Wrapf(errNoReadyDataBearingPod, "replset %s", rs.Name)
+	if runningPod != nil {
+		return runningPod, runningGroup, nil
+	}
+
+	return nil, nil, errors.Wrapf(errNoRunningDataBearingPod, "replset %s", rs.Name)
 }

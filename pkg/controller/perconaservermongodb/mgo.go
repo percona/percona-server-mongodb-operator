@@ -25,6 +25,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
@@ -959,7 +960,7 @@ func (r *ReconcilePerconaServerMongoDB) handleRsAddToShard(
 	set *membergroup.Set,
 	mongosPod corev1.Pod,
 ) error {
-	if !isContainerAndPodRunning(mongosPod, "mongos") || !isPodReady(mongosPod) {
+	if !k8s.IsContainerAndPodRunning(mongosPod, "mongos") || !isPodReady(mongosPod) {
 		return errors.New("mongos pod is not ready")
 	}
 
@@ -1595,20 +1596,6 @@ func (r *ReconcilePerconaServerMongoDB) physicalRestoreInProgress(ctx context.Co
 	return false, nil
 }
 
-// isContainerAndPodRunning returns a boolean reflecting if
-// a container and pod are in a running state
-func isContainerAndPodRunning(pod corev1.Pod, containerName string) bool {
-	if pod.Status.Phase != corev1.PodRunning {
-		return false
-	}
-	for _, container := range pod.Status.ContainerStatuses {
-		if container.Name == containerName && container.State.Running != nil {
-			return true
-		}
-	}
-	return false
-}
-
 // isPodReady returns a boolean reflecting if a pod is in a "ready" state
 func isPodReady(pod corev1.Pod) bool {
 	for _, condition := range pod.Status.Conditions {
@@ -1654,7 +1641,7 @@ func (r *ReconcilePerconaServerMongoDB) bootstrapPod(
 			if ordinal, ok := naming.PodOrdinal(pod.Name); !ok || ordinal >= int(group.Replicas) {
 				continue
 			}
-			if isContainerAndPodRunning(*pod, group.ContainerName) && isPodReady(*pod) {
+			if k8s.IsContainerAndPodRunning(*pod, group.ContainerName) && isPodReady(*pod) {
 				return pod, &group, nil
 			}
 		}
