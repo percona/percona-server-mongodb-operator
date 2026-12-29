@@ -55,7 +55,7 @@ func TestSetCounters(t *testing.T) {
 			why: "every group's replicas, arbiters included",
 		},
 		"voters": {
-			got: voterCount(set), want: 5,
+			got: set.VoterCount(), want: 5,
 			why: "data 3 + arb 1 + reporting 1; analytics votes 0",
 		},
 		"data-bearing voters": {
@@ -99,7 +99,7 @@ func TestSetNonVotingCountExcludesArbiters(t *testing.T) {
 	assert.Equal(t, int32(0), set.nonVotingMemberCount(),
 		"an arbiter is excluded by ArbiterOnly, not by its vote count")
 	assert.Equal(t, int32(1), set.ArbiterMemberCount())
-	assert.Equal(t, int32(3), voterCount(set))
+	assert.Equal(t, int32(3), set.VoterCount())
 	assert.Equal(t, int32(3), set.DataBearingVoterCount())
 }
 
@@ -243,7 +243,7 @@ func TestSetAccessorsOnEmptySet(t *testing.T) {
 	assert.Empty(t, s.DataBearing())
 	assert.Empty(t, s.PrimaryEligible())
 	assert.Equal(t, int32(0), s.MemberCount())
-	assert.Equal(t, int32(0), voterCount(&s))
+	assert.Equal(t, int32(0), s.VoterCount())
 	assert.Equal(t, int32(0), s.DataBearingVoterCount())
 	assert.Equal(t, int32(0), s.ArbiterMemberCount())
 	assert.Equal(t, int32(0), s.nonVotingMemberCount())
@@ -254,8 +254,4 @@ func TestSetAccessorsOnEmptySet(t *testing.T) {
 	assert.False(t, ok)
 	_, ok = s.ByLabels(map[string]string{naming.LabelKubernetesComponent: "anything"})
 	assert.False(t, ok)
-}
-
-func voterCount(s *Set) int32 {
-	return s.count(func(g *Group) bool { return g.Member.Votes > 0 })
 }

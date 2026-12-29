@@ -739,7 +739,7 @@ func TestResolveEmptyReplsetIsNotAnError(t *testing.T) {
 
 		assert.Equal(t, 2, set.Len())
 		assert.Equal(t, int32(0), set.MemberCount())
-		assert.Equal(t, int32(0), voterCount(set))
+		assert.Equal(t, int32(0), set.VoterCount())
 		assert.Empty(t, set.PrimaryEligible())
 	})
 }
@@ -765,7 +765,7 @@ func TestResolveVoterCountUnderMixedInstanceConfig(t *testing.T) {
 
 	assert.False(t, set.ImplicitVotes())
 	assert.Equal(t, int32(4), set.MemberCount())
-	assert.Equal(t, int32(3), voterCount(set),
+	assert.Equal(t, int32(3), set.VoterCount(),
 		"nonVoting declares no rsConfig, so it keeps the legacy zero-vote meaning")
 	assert.Equal(t, int32(3), set.DataBearingVoterCount())
 	assert.Equal(t, int32(1), set.nonVotingMemberCount())
