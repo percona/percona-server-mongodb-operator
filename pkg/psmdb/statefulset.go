@@ -136,8 +136,6 @@ func (p *StatefulConfigParams) HashHex(cr *api.PerconaServerMongoDB) string {
 	return b.String()
 }
 
-// StatefulSpec returns spec for stateful set
-// TODO: Unify Arbiter and Node. Shoudn't be 100500 parameters
 func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec,
 	group membergroup.Group, initImage string, configs StatefulConfigParams, secrets StatefulSpecSecretParams,
 ) (appsv1.StatefulSetSpec, error) {

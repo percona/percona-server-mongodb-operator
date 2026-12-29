@@ -93,7 +93,7 @@ func resolveInstances(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) ([]Grou
 			g.JournalStorage = nil
 		}
 
-		finishIdentity(cr, rs, &g)
+		setNamesAndLabels(cr, rs, &g)
 		groups = append(groups, g)
 	}
 
@@ -254,13 +254,20 @@ func resolveLegacy(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) ([]Group, 
 	}
 
 	for i := range groups {
-		finishIdentity(cr, rs, &groups[i])
+		setNamesAndLabels(cr, rs, &groups[i])
 	}
 
 	return groups, PolicyImplicit, nil
 }
 
-func finishIdentity(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, g *Group) {
+// setNamesAndLabels fills in what the group's Kubernetes objects are called and
+// selected by: the component label, the StatefulSet, container and ConfigMap
+// names, and the selector labels. Everything is derived from the cluster, the
+// replica set and the group's name, so g.Name and g.Member must already be set.
+//
+// Existing clusters run with these values: changing what a reserved name
+// produces orphans its StatefulSet.
+func setNamesAndLabels(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, g *Group) {
 	g.ClusterRole = rs.ClusterRole
 	g.Component = naming.GroupComponent(g.Name)
 	if rs.ClusterRole == api.ClusterRoleConfigSvr && g.Name == naming.GroupMongod {
