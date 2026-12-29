@@ -1,6 +1,7 @@
 package versionservice
 
 import (
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -332,6 +333,48 @@ func TestCanUpgradeVersion(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.fcv+"->"+tc.target, func(t *testing.T) {
 			assert.Equal(t, tc.want, CanUpgradeVersion(tc.fcv, tc.target))
+		})
+	}
+}
+
+func TestTelemetryEnabled(t *testing.T) {
+	tests := map[string]struct {
+		value      *string
+		want       bool
+		wantErrMsg string
+	}{
+		"unset":           {value: nil, want: true},
+		"empty":           {value: new(""), want: true},
+		"blank":           {value: new("  "), want: true},
+		"true":            {value: new("true"), want: false},
+		"True":            {value: new("True"), want: false},
+		"TRUE":            {value: new("TRUE"), want: false},
+		"1":               {value: new("1"), want: false},
+		"padded true":     {value: new(" true "), want: false},
+		"false":           {value: new("false"), want: true},
+		"False":           {value: new("False"), want: true},
+		"0":               {value: new("0"), want: true},
+		"invalid enables": {value: new("yes"), want: true, wantErrMsg: `invalid DISABLE_TELEMETRY value "yes", telemetry is enabled`},
+		"2pacisnotdead":   {value: new("2pacisnotdead"), want: true, wantErrMsg: `invalid DISABLE_TELEMETRY value "2pacisnotdead", telemetry is enabled`},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("DISABLE_TELEMETRY", "")
+			if tt.value == nil {
+				require.NoError(t, os.Unsetenv("DISABLE_TELEMETRY"))
+			} else {
+				t.Setenv("DISABLE_TELEMETRY", *tt.value)
+			}
+
+			assert.Equal(t, tt.want, TelemetryEnabled())
+
+			err := ValidateTelemetryEnv()
+			if tt.wantErrMsg != "" {
+				assert.EqualError(t, err, tt.wantErrMsg)
+				return
+			}
+			assert.NoError(t, err)
 		})
 	}
 }

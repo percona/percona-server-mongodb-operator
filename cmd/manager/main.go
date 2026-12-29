@@ -33,6 +33,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/controller"
 	"github.com/percona/percona-server-mongodb-operator/pkg/k8s"
 	"github.com/percona/percona-server-mongodb-operator/pkg/mcs"
+	"github.com/percona/percona-server-mongodb-operator/pkg/versionservice"
 )
 
 var (
@@ -80,6 +81,10 @@ func main() {
 
 	setupLog.Info("Manager starting up", "gitCommit", GitCommit, "gitBranch", GitBranch,
 		"buildTime", BuildTime, "goVersion", runtime.Version(), "os", runtime.GOOS, "arch", runtime.GOARCH)
+
+	if versionservice.ValidateTelemetryEnv() != nil {
+		setupLog.Info("Invalid DISABLE_TELEMETRY value, telemetry is enabled", "value", os.Getenv("DISABLE_TELEMETRY"))
+	}
 
 	namespace, err := k8s.GetWatchNamespace()
 	if err != nil {
