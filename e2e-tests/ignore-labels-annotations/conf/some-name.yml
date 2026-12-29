@@ -12,7 +12,14 @@ spec:
     users: some-users
   replsets:
   - name: rs0
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     affinity:
       antiAffinityTopologyKey: "kubernetes.io/hostname"
     podDisruptionBudget:
@@ -27,11 +34,6 @@ spec:
       requests:
         cpu: "100m"
         memory: "0.1G"
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
   sharding:
     enabled: true
 

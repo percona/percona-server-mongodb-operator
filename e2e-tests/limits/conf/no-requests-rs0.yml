@@ -17,12 +17,14 @@ spec:
       limits:
         cpu: 300m
         memory: 0.5G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     configuration: |
       operationProfiling:
         mode: slowOp

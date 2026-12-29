@@ -20,12 +20,25 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 4
+    instances:
+    - name: mongod
+      replicas: 4
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: arbiter
+      replicas: 1
+      resources:
+        limits:
+          cpu: 300m
+          memory: 0.3G
+        requests:
+          cpu: 100m
+          memory: 0.1G
+      affinity:
+        antiAffinityTopologyKey: none
     configuration: |
       operationProfiling:
         mode: slowOp
@@ -47,17 +60,5 @@ spec:
             journalCompressor: snappy
           indexConfig:
             prefixCompression: true
-    arbiter:
-      enabled: true
-      size: 1
-      resources:
-        limits:
-          cpu: 300m
-          memory: 0.3G
-        requests:
-          cpu: 100m
-          memory: 0.1G
-      affinity:
-        antiAffinityTopologyKey: none
   secrets:
     users: some-users

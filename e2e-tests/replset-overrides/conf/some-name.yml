@@ -21,7 +21,14 @@ spec:
           insecureSkipTLSVerify: false
   replsets:
   - name: rs0
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
     expose:
       enabled: false
       type: ClusterIP
@@ -32,11 +39,6 @@ spec:
       requests:
         cpu: 300m
         memory: 0.5G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 3Gi
   secrets:
     users: some-users
   sharding:
