@@ -474,6 +474,53 @@ func TestRevertJournalVolumeTemplate(t *testing.T) {
 	}
 }
 
+// The instances[] twin of TestRevertVolumeTemplate, TestRevertJournalVolumeTemplate
+// and TestRevertLogVolumeTemplatePerComponent. The reverted instance is not the
+// first one, so that a write to the wrong list entry is seen.
+func TestRevertVolumeTemplateInstanceGroup(t *testing.T) {
+	t.Parallel()
+
+	sizes := func(rs *api.ReplsetSpec) map[string]string {
+		got := map[string]string{}
+		for _, inst := range rs.Instances {
+			for claim, pvc := range map[string]*api.PVCSpec{
+				config.MongodDataVolClaimName:    &inst.VolumeSpec.PersistentVolumeClaim,
+				config.MongodJournalVolClaimName: inst.JournalStorage.PersistentVolumeClaim,
+				config.MongodLogVolClaimName:     inst.LogStorage.PersistentVolumeClaim,
+			} {
+				size := pvc.Resources.Requests[corev1.ResourceStorage]
+				got[inst.Name+" "+claim] = size.String()
+			}
+		}
+		return got
+	}
+
+	for _, claim := range []string{config.MongodDataVolClaimName, config.MongodJournalVolClaimName, config.MongodLogVolClaimName} {
+		t.Run(claim, func(t *testing.T) {
+			t.Parallel()
+
+			instances := []api.InstanceSpec{voting("hot", 1), voting("cold", 1), voting("backup", 1)}
+			for i := range instances {
+				instances[i].VolumeSpec = sizedVol("5Gi")
+				instances[i].JournalStorage = journalSpec("5Gi")
+				instances[i].LogStorage = logStorageSpec("5Gi")
+			}
+			cr := instanceCR(t, "some-cluster", "instance-revert", instances)
+			rs := cr.Spec.Replsets[0]
+			want := sizes(rs)
+			want["cold "+claim] = "3Gi"
+
+			sts := groupSTS(cr, rs, resolveGroup(t, cr, rs, "cold"), 1, 1)
+			r := buildFakeClient(cr)
+			require.NoError(t, r.revertVolumeTemplate(t.Context(), cr, sts, claim, resource.MustParse("3Gi")))
+
+			updated := new(api.PerconaServerMongoDB)
+			require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), updated))
+			assert.Equal(t, want, sizes(updated.Spec.Replsets[0]))
+		})
+	}
+}
+
 func TestRecreateStsForStorageNeedsSmartUpdate(t *testing.T) {
 	t.Parallel()
 
