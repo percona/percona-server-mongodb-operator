@@ -38,9 +38,9 @@ func IsReservedGroupName(name string) bool {
 }
 
 // InstanceSpec describes one named group of members inside a replica set.
-// +kubebuilder:validation:XValidation:rule="self.?rsConfig.?arbiterOnly.orValue(false) || has(self.volumeSpec)",message="volumeSpec is required for a data-bearing instance"
-// +kubebuilder:validation:XValidation:rule="!self.?rsConfig.?arbiterOnly.orValue(false) || !has(self.volumeSpec)",message="arbiterOnly instance must not declare volumeSpec: arbiters use an emptyDir for the mongod data path"
-// +kubebuilder:validation:XValidation:rule="!self.?rsConfig.?arbiterOnly.orValue(false) || !has(self.vpa)",message="arbiterOnly instance must not declare vpa: arbiters are not sized from VPA recommendations"
+// +kubebuilder:validation:XValidation:rule="self.?rsConfig.?arbiterOnly.orValue(self.name == 'arbiter' && !has(self.rsConfig)) || has(self.volumeSpec)",message="volumeSpec is required for a data-bearing instance"
+// +kubebuilder:validation:XValidation:rule="!self.?rsConfig.?arbiterOnly.orValue(self.name == 'arbiter' && !has(self.rsConfig)) || !has(self.volumeSpec)",message="arbiterOnly instance must not declare volumeSpec: arbiters use an emptyDir for the mongod data path"
+// +kubebuilder:validation:XValidation:rule="!self.?rsConfig.?arbiterOnly.orValue(self.name == 'arbiter' && !has(self.rsConfig)) || !has(self.vpa)",message="arbiterOnly instance must not declare vpa: arbiters are not sized from VPA recommendations"
 // +kubebuilder:validation:XValidation:rule="!(self.name in ['nv','nonvoting','cfg','mongos','search'])",message="instance name is reserved by the operator: nv, nonvoting, cfg, mongos and search collide with generated object names or component labels (did you mean nonVoting?)"
 type InstanceSpec struct {
 	MultiAZ `json:",inline"`
@@ -146,6 +146,13 @@ func (i InstanceSpec) HasMemberConfig() bool {
 	return i.RSConfig != nil
 }
 
+// UsesReservedDefaults reports whether the group keeps the member settings of
+// the legacy role it is named after: a reserved name with no rsConfig. This is
+// decided per group, whatever the other groups of the replica set declare.
+func (i InstanceSpec) UsesReservedDefaults() bool {
+	return IsReservedGroupName(i.Name) && !i.HasMemberConfig()
+}
+
 func (i InstanceSpec) GetPriority() int32 {
 	if i.RSConfig == nil || i.RSConfig.Priority == nil {
 		return defaultInstancePriority
@@ -233,32 +240,36 @@ func (i *InstanceSpec) SetDefaults(cr *PerconaServerMongoDB, rs *ReplsetSpec) er
 		i.ContainerSecurityContext = rs.ContainerSecurityContext.DeepCopy()
 	}
 
-	if i.ServiceAccountName == "" {
-		i.ServiceAccountName = rs.ServiceAccountName
-	}
-
-	// objectName is never inherited: CEL rejects it on a replica set with
-	// instances[], since one VPA object targets one StatefulSet.
 	isArbiter := i.resolvesToArbiter()
-	if i.VPA == nil && rs.VPA != nil && !isArbiter {
-		i.VPA = rs.VPA.DeepCopy()
-	}
+	if i.namesLegacySideRole() {
+		// The legacy nonvoting and hidden sections default it themselves, the
+		// legacy arbiter leaves it empty.
+		if i.ServiceAccountName == "" && i.Name != ReservedGroupArbiter {
+			i.ServiceAccountName = WorkloadSA
+		}
+	} else {
+		i.inheritMultiAZ(rs)
 
-	// Log and journal storage are inherited like the pod-level fields. A
-	// declared value wins whole. Arbiters hold no data, so they inherit
-	// nothing, and validateStorage rejects a declared value on them.
-	if !isArbiter {
-		if i.JournalStorage == nil && rs.JournalStorage != nil {
+		// objectName is never inherited: CEL rejects it on a replica set with
+		// instances[], since one VPA object targets one StatefulSet.
+		if i.VPA == nil && rs.VPA != nil && !isArbiter {
+			i.VPA = rs.VPA.DeepCopy()
+		}
+
+		// Log and journal storage are inherited like the pod-level fields. A
+		// declared value wins whole. Arbiters hold no data, so they inherit
+		// nothing, and validateStorage rejects a declared value on them.
+		if i.JournalStorage == nil && rs.JournalStorage != nil && !isArbiter {
 			i.JournalStorage = rs.JournalStorage.DeepCopy()
 		}
-		if i.LogStorage == nil && rs.LogStorage != nil {
+		if i.LogStorage == nil && rs.LogStorage != nil && !isArbiter {
 			i.LogStorage = rs.LogStorage.DeepCopy()
 		}
+	}
+	if !isArbiter {
 		setDefaultAccessModes(JournalPVC(cr, i.JournalStorage))
 		setDefaultAccessModes(LogPVC(cr, i.LogStorage))
 	}
-
-	i.inheritMultiAZ(rs)
 
 	//nolint:staticcheck
 	if err := i.MultiAZ.reconcileOpts(cr); err != nil {
@@ -295,6 +306,15 @@ func (i InstanceSpec) resolveConfiguration(rs *ReplsetSpec) MongoConfiguration {
 	}
 
 	return rs.Configuration
+}
+
+// namesLegacySideRole reports whether the group is named after a legacy role
+// with a section of its own. Those sections never took the replica set's
+// scheduling, resources, sidecars, VPA or log and journal storage, so neither
+// do these names: rewriting a legacy replica set as instances[] must not
+// restart their pods. Like resolveConfiguration, this goes by name alone.
+func (i InstanceSpec) namesLegacySideRole() bool {
+	return IsReservedGroupName(i.Name) && i.Name != ReservedGroupMongod
 }
 
 func (i *InstanceSpec) inheritMultiAZ(rs *ReplsetSpec) {
@@ -369,7 +389,7 @@ func (i InstanceSpec) IsDataBearing() bool { return !i.IsArbiterOnly() }
 // in rsConfig, or it is the reserved arbiter name with no rsConfig at all,
 // which keeps the legacy arbiter role.
 func (i InstanceSpec) resolvesToArbiter() bool {
-	return i.IsArbiterOnly() || (i.Name == ReservedGroupArbiter && !i.HasMemberConfig())
+	return i.IsArbiterOnly() || (i.Name == ReservedGroupArbiter && i.UsesReservedDefaults())
 }
 
 // UseImplicitVotePolicy reports whether this replica set keeps the historical vote
@@ -383,7 +403,7 @@ func (r *ReplsetSpec) UseImplicitVotePolicy() bool {
 		return true
 	}
 	for i := range r.Instances {
-		if !IsReservedGroupName(r.Instances[i].Name) || r.Instances[i].HasMemberConfig() {
+		if !r.Instances[i].UsesReservedDefaults() {
 			return false
 		}
 	}
@@ -391,8 +411,8 @@ func (r *ReplsetSpec) UseImplicitVotePolicy() bool {
 }
 
 // resolvedMember returns the (votes, priority, dataBearing) for the instance.
-func (i InstanceSpec) resolvedMember(legacy bool) (votes, priority int32, dataBearing bool) {
-	if legacy {
+func (i InstanceSpec) resolvedMember() (votes, priority int32, dataBearing bool) {
+	if i.UsesReservedDefaults() {
 		switch i.Name {
 		case ReservedGroupArbiter:
 			return 1, 0, false
@@ -408,11 +428,9 @@ func (i InstanceSpec) resolvedMember(legacy bool) (votes, priority int32, dataBe
 }
 
 func (r *ReplsetSpec) instanceCounts() (members, voters, dataBearingVoters, primaryEligible int32) {
-	legacyPolicy := r.UseImplicitVotePolicy()
-
 	for j := range r.Instances {
 		i := &r.Instances[j]
-		votes, priority, dataBearing := i.resolvedMember(legacyPolicy)
+		votes, priority, dataBearing := i.resolvedMember()
 
 		members += i.Replicas
 		if votes > 0 {
@@ -459,9 +477,19 @@ func (r *ReplsetSpec) countVotingPods() int32 {
 	return r.GetMongodSize() + r.Arbiter.GetSize() + r.Hidden.GetSize()
 }
 
+// countArbiterPods counts the pods that vote but hold no data.
+func (r *ReplsetSpec) countArbiterPods() int32 {
+	if r.InstanceMode() {
+		_, voters, dataBearingVoters, _ := r.instanceCounts()
+		_, extVoters, extDataBearingVoters := r.externalInstanceCounts()
+		return (voters - extVoters) - (dataBearingVoters - extDataBearingVoters)
+	}
+	return r.Arbiter.GetSize()
+}
+
 // defaultPodDisruptionBudget is the replset's PDB when the user sets none: as
-// many members as can go without losing the majority or the last member that
-// can become primary.
+// many members as can go without losing the write majority or the last member
+// that can become primary.
 //
 // That is 0 for a replset that cannot lose any member, such as a single
 // mongod, and a budget of 0 blocks every node drain. Those topologies need
@@ -477,9 +505,12 @@ func (r *ReplsetSpec) defaultPodDisruptionBudget(unsafe UnsafeFlags) *PodDisrupt
 
 func (r *ReplsetSpec) maxUnavailablePods() int32 {
 	voters := min(r.countVotingPods(), maxVotingMembers)
-	byQuorum := voters - (voters/2 + 1)
+	// An arbiter raises the majority but can't acknowledge a w:majority write,
+	// and a budget can't tell which pods go: assume they all hold data. The
+	// votes above the ceiling are taken from data-bearing members only.
+	byWriteMajority := voters - r.countArbiterPods() - (voters/2 + 1)
 	byElectability := r.countElectablePods() - 1 // leave one electable pod at least
-	return max(min(byQuorum, byElectability), 0)
+	return max(min(byWriteMajority, byElectability), 0)
 }
 
 func (r *ReplsetSpec) countElectablePods() int32 {

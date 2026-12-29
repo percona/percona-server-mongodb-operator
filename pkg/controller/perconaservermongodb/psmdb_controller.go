@@ -578,9 +578,16 @@ func (r *ReconcilePerconaServerMongoDB) reconcileReplset(ctx context.Context, cr
 		return errors.Wrapf(err, "cleanup stale PDBs")
 	}
 
-	// Search (mongot) pods carry the replset labels but are not members: they
-	// must not use up the members' disruption budget.
-	if err := r.reconcilePDB(ctx, cr, replset.PodDisruptionBudget, naming.RSLabels(cr, replset), naming.ReplsetPDBName(cr, replset.Name), cr.GetNamespace(), naming.ComponentSearch); err != nil {
+	// The budget protects the voters. Search (mongot) pods carry the replset
+	// labels but are not members, and non-voting members don't count towards a
+	// majority: neither may use up the budget or satisfy minAvailable.
+	excluded := []string{naming.ComponentSearch}
+	for _, group := range set.GetAll() {
+		if group.Member.Votes == 0 {
+			excluded = append(excluded, group.Component)
+		}
+	}
+	if err := r.reconcilePDB(ctx, cr, replset.PodDisruptionBudget, naming.RSLabels(cr, replset), naming.ReplsetPDBName(cr, replset.Name), cr.GetNamespace(), excluded...); err != nil {
 		return errors.Wrapf(err, "reconcile PDB for replset %s", replset.Name)
 	}
 

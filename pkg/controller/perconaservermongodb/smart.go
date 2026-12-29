@@ -339,7 +339,8 @@ func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(
 ) error {
 	log := logf.FromContext(ctx)
 
-	forceStepDown := set.GetDataBearingVoterCount() == 1
+	// With no other member to take over, an unforced step-down can only fail.
+	forceStepDown := set.GetPrimaryEligibleMemberCount() == 1
 	log.Info("doing step down...", "force", forceStepDown)
 
 	client, err := r.mongoClientWithRole(ctx, cr, replset, api.RoleClusterAdmin)

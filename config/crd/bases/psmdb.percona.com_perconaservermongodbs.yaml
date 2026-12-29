@@ -11383,13 +11383,16 @@ spec:
                         type: object
                         x-kubernetes-validations:
                         - message: volumeSpec is required for a data-bearing instance
-                          rule: self.?rsConfig.?arbiterOnly.orValue(false) || has(self.volumeSpec)
+                          rule: self.?rsConfig.?arbiterOnly.orValue(self.name == 'arbiter'
+                            && !has(self.rsConfig)) || has(self.volumeSpec)
                         - message: 'arbiterOnly instance must not declare volumeSpec:
                             arbiters use an emptyDir for the mongod data path'
-                          rule: '!self.?rsConfig.?arbiterOnly.orValue(false) || !has(self.volumeSpec)'
+                          rule: '!self.?rsConfig.?arbiterOnly.orValue(self.name ==
+                            ''arbiter'' && !has(self.rsConfig)) || !has(self.volumeSpec)'
                         - message: 'arbiterOnly instance must not declare vpa: arbiters
                             are not sized from VPA recommendations'
-                          rule: '!self.?rsConfig.?arbiterOnly.orValue(false) || !has(self.vpa)'
+                          rule: '!self.?rsConfig.?arbiterOnly.orValue(self.name ==
+                            ''arbiter'' && !has(self.rsConfig)) || !has(self.vpa)'
                         - message: 'instance name is reserved by the operator: nv,
                             nonvoting, cfg, mongos and search collide with generated
                             object names or component labels (did you mean nonVoting?)'
@@ -28645,15 +28648,16 @@ spec:
                           type: object
                           x-kubernetes-validations:
                           - message: volumeSpec is required for a data-bearing instance
-                            rule: self.?rsConfig.?arbiterOnly.orValue(false) || has(self.volumeSpec)
+                            rule: self.?rsConfig.?arbiterOnly.orValue(self.name ==
+                              'arbiter' && !has(self.rsConfig)) || has(self.volumeSpec)
                           - message: 'arbiterOnly instance must not declare volumeSpec:
                               arbiters use an emptyDir for the mongod data path'
-                            rule: '!self.?rsConfig.?arbiterOnly.orValue(false) ||
-                              !has(self.volumeSpec)'
+                            rule: '!self.?rsConfig.?arbiterOnly.orValue(self.name
+                              == ''arbiter'' && !has(self.rsConfig)) || !has(self.volumeSpec)'
                           - message: 'arbiterOnly instance must not declare vpa: arbiters
                               are not sized from VPA recommendations'
-                            rule: '!self.?rsConfig.?arbiterOnly.orValue(false) ||
-                              !has(self.vpa)'
+                            rule: '!self.?rsConfig.?arbiterOnly.orValue(self.name
+                              == ''arbiter'' && !has(self.rsConfig)) || !has(self.vpa)'
                           - message: 'instance name is reserved by the operator: nv,
                               nonvoting, cfg, mongos and search collide with generated
                               object names or component labels (did you mean nonVoting?)'

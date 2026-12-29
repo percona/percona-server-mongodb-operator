@@ -95,6 +95,16 @@ func (s *Set) GetPrimaryEligible() []Group {
 	return out
 }
 
+// GetPrimaryEligibleMemberCount counts the members whose configuration permits
+// an election.
+func (s *Set) GetPrimaryEligibleMemberCount() int32 {
+	var n int32
+	for _, g := range s.GetPrimaryEligible() {
+		n += g.Replicas
+	}
+	return n
+}
+
 func (s *Set) GetTotalMemberCount() int32 {
 	var n int32
 	for i := range s.groups {

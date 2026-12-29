@@ -60,7 +60,7 @@ func resolveInstances(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) ([]Grou
 	for i := range rs.Instances {
 		inst := &rs.Instances[i]
 
-		member := resolveMemberConfig(inst, policy)
+		member := resolveMemberConfig(inst)
 		g := Group{
 			Name:                     inst.Name,
 			Replicas:                 inst.Replicas,
@@ -107,8 +107,8 @@ const (
 	legacyDefaultPriority = 2
 )
 
-func resolveMemberConfig(inst *api.InstanceSpec, policy Policy) MemberConfig {
-	if policy == PolicyImplicit || (!inst.HasMemberConfig() && api.IsReservedGroupName(inst.Name)) {
+func resolveMemberConfig(inst *api.InstanceSpec) MemberConfig {
+	if inst.UsesReservedDefaults() {
 		switch inst.Name {
 		case api.ReservedGroupArbiter:
 			return MemberConfig{ArbiterOnly: true, Votes: legacyDefaultVotes, Priority: 0}

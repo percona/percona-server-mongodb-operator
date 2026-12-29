@@ -62,6 +62,10 @@ func TestSetCounters(t *testing.T) {
 			got: set.GetDataBearingVoterCount(), want: 4,
 			why: "the arbiter votes but holds no data, so quorum-with-data is one lower",
 		},
+		"primary-eligible members": {
+			got: set.GetPrimaryEligibleMemberCount(), want: 3,
+			why: "data only: reporting votes with priority 0",
+		},
 		"arbiter members": {
 			got: set.GetArbiterMemberCount(), want: 1,
 			why: "any arbiter at all changes the implicit default write concern",

@@ -700,6 +700,77 @@ func (c *primaryMongoClient) StepDown(context.Context, int, bool) error {
 	return nil
 }
 
+type stepDownForceProvider struct {
+	primaryMongoProvider
+	force []bool
+}
+
+func (p *stepDownForceProvider) Mongo(context.Context, *api.PerconaServerMongoDB, *api.ReplsetSpec, api.SystemUserRole, ...mongo.ConfigOption) (mongo.Client, error) {
+	return &stepDownForceClient{Client: mongoFake.NewClient(), p: p}, nil
+}
+
+type stepDownForceClient struct {
+	mongo.Client
+	p *stepDownForceProvider
+}
+
+func (c *stepDownForceClient) StepDown(_ context.Context, _ int, force bool) error {
+	c.p.force = append(c.p.force, force)
+	return nil
+}
+
+// TestStepDownPrimaryForce covers when the step-down is forced: only if no
+// other member can take the primary over, so there is nothing to wait for.
+func TestStepDownPrimaryForce(t *testing.T) {
+	tests := map[string]struct {
+		rs   *api.ReplsetSpec
+		want bool
+	}{
+		"a single mongod": {
+			rs:   &api.ReplsetSpec{Name: "rs0", Size: new(int32(1))},
+			want: true,
+		},
+		"three mongods": {
+			rs:   &api.ReplsetSpec{Name: "rs0", Size: new(int32(3))},
+			want: false,
+		},
+		"a single mongod and a hidden member, which votes but can't be elected": {
+			rs: &api.ReplsetSpec{Name: "rs0", Size: new(int32(1)),
+				Hidden: api.HiddenSpec{Enabled: true, Size: 1}},
+			want: true,
+		},
+		"one primary-eligible instance among priority 0 voters": {
+			rs: &api.ReplsetSpec{Name: "rs0", Instances: []api.InstanceSpec{
+				{Name: "hot", Replicas: 1},
+				{Name: "cold", Replicas: 2, RSConfig: &api.MemberConfigSpec{Priority: new(int32(0))}},
+			}},
+			want: true,
+		},
+		"primary-eligible instances in different groups": {
+			rs: &api.ReplsetSpec{Name: "rs0", Instances: []api.InstanceSpec{
+				{Name: "a", Replicas: 1},
+				{Name: "b", Replicas: 1},
+			}},
+			want: false,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := &api.PerconaServerMongoDB{Name: "some-name", Namespace: "some-namespace"}
+			set, err := membergroup.Resolve(cr, tt.rs)
+			require.NoError(t, err)
+
+			provider := new(stepDownForceProvider)
+			r := buildFakeClient(cr)
+			r.mongoClientProvider = provider
+
+			require.NoError(t, r.stepDownPrimary(t.Context(), cr, tt.rs, set))
+			assert.Equal(t, []bool{tt.want}, provider.force)
+		})
+	}
+}
+
 func TestSmartUpdateMissingClaims(t *testing.T) {
 	data, journal := config.MongodDataVolClaimName, config.MongodJournalVolClaimName
 

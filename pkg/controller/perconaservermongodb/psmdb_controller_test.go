@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -878,6 +879,17 @@ var _ = Describe("instances[] CRD validation", func() {
 				instanceMode(cr, dataInstance("hot", 3), arb)
 			},
 			"arbiterOnly instance must not declare volumeSpec"),
+		Entry("a reserved arbiter without rsConfig and with a volumeSpec",
+			func(cr *psmdbv1.PerconaServerMongoDB) {
+				instanceMode(cr, dataInstance(psmdbv1.ReservedGroupMongod, 3), dataInstance(psmdbv1.ReservedGroupArbiter, 1))
+			},
+			"arbiterOnly instance must not declare volumeSpec"),
+		Entry("a reserved arbiter whose rsConfig makes it data-bearing, without volumeSpec",
+			func(cr *psmdbv1.PerconaServerMongoDB) {
+				instanceMode(cr, dataInstance(psmdbv1.ReservedGroupMongod, 3),
+					psmdbv1.InstanceSpec{Name: psmdbv1.ReservedGroupArbiter, Replicas: 1, RSConfig: &psmdbv1.MemberConfigSpec{}})
+			},
+			"volumeSpec is required for a data-bearing instance"),
 		Entry("an arbiter instance with vpa",
 			func(cr *psmdbv1.PerconaServerMongoDB) {
 				arb := arbiterInstance("arb")
@@ -1055,6 +1067,14 @@ var _ = Describe("instances[] CRD validation", func() {
 		Entry("the reserved nonVoting name, which is not the reserved-collision one",
 			func(cr *psmdbv1.PerconaServerMongoDB) {
 				instanceMode(cr, dataInstance("hot", 3), dataInstance(psmdbv1.ReservedGroupNonVoting, 1))
+			}),
+		Entry("every reserved name without rsConfig, as a converted legacy replset",
+			func(cr *psmdbv1.PerconaServerMongoDB) {
+				instanceMode(cr,
+					dataInstance(psmdbv1.ReservedGroupMongod, 2),
+					psmdbv1.InstanceSpec{Name: psmdbv1.ReservedGroupArbiter, Replicas: 1},
+					dataInstance(psmdbv1.ReservedGroupNonVoting, 1),
+					dataInstance(psmdbv1.ReservedGroupHidden, 1))
 			}),
 		Entry("a replica-set vpa without objectName, inherited by every instance",
 			func(cr *psmdbv1.PerconaServerMongoDB) {
@@ -1245,6 +1265,57 @@ func TestReconcilePDBExcludesSearchOnExistingPDB(t *testing.T) {
 		Values:   []string{naming.ComponentSearch},
 	}, got.Spec.Selector.MatchExpressions[0])
 	assert.Equal(t, ls, got.Spec.Selector.MatchLabels)
+}
+
+// TestReplsetPDBSelectsOnlyVoters covers the pods the replset's budget counts:
+// a non-voting pod must neither satisfy minAvailable for a voter nor use up
+// the voters' budget.
+func TestReplsetPDBSelectsOnlyVoters(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]func(*psmdbv1.ReplsetSpec){
+		"legacy": func(rs *psmdbv1.ReplsetSpec) {
+			rs.NonVoting.Enabled = true
+			rs.Hidden.Enabled = true
+		},
+		"instances": func(rs *psmdbv1.ReplsetSpec) {
+			vol := rs.VolumeSpec
+			rs.Size, rs.VolumeSpec = nil, nil
+			rs.Instances = []psmdbv1.InstanceSpec{
+				{Name: "hot", Replicas: 3, VolumeSpec: vol},
+				{Name: "analytics", Replicas: 2, VolumeSpec: vol.DeepCopy(),
+					RSConfig: &psmdbv1.MemberConfigSpec{Votes: new(int32(0)), Priority: new(int32(0))}},
+				{Name: psmdbv1.ReservedGroupNonVoting, Replicas: 1, VolumeSpec: vol.DeepCopy()},
+			}
+		},
+	}
+
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			cr := legacyCR(t, "pdb-cr", "pdb", func(cr *psmdbv1.PerconaServerMongoDB) { mutate(cr.Spec.Replsets[0]) })
+			cr.Status.Replsets = map[string]psmdbv1.ReplsetStatus{}
+			rs := cr.Spec.Replsets[0]
+			r := buildFakeClient(append(tlsSecrets(cr, nil), cr)...)
+
+			require.NoError(t, r.reconcileReplset(t.Context(), cr, rs))
+
+			pdb := new(policyv1.PodDisruptionBudget)
+			require.NoError(t, r.client.Get(t.Context(), client.ObjectKey{Namespace: cr.Namespace, Name: naming.ReplsetPDBName(cr, rs.Name)}, pdb))
+			selector, err := metav1.LabelSelectorAsSelector(pdb.Spec.Selector)
+			require.NoError(t, err)
+
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+			require.Positive(t, set.GetNonVotingMemberCount())
+			for _, group := range set.GetAll() {
+				assert.Equal(t, group.Member.Votes > 0, selector.Matches(labels.Set(group.Labels)), "group %s", group.Name)
+			}
+
+			search := naming.RSLabels(cr, rs)
+			search[naming.LabelKubernetesComponent] = naming.ComponentSearch
+			assert.False(t, selector.Matches(labels.Set(search)), "search pods are not members")
+		})
+	}
 }
 
 // TestRemovedWorkloadsTakeTheirPDB covers the PodDisruptionBudgets owned by the

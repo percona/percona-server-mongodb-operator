@@ -214,6 +214,17 @@ func TestInstanceCounts(t *testing.T) {
 			wantMembers: 7, wantVoters: 7, wantDataVoters: 7, wantElectable: 7,
 			wantImplicitPol: false,
 		},
+		"reserved names without rsConfig keep their role next to a declared one": {
+			// The resolver decides this per group, so the counts must too.
+			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
+				declared(ReservedGroupMongod, 3, nil),
+				bare(ReservedGroupArbiter, 1),
+				bare(ReservedGroupNonVoting, 2),
+				bare(ReservedGroupHidden, 1),
+			}},
+			wantMembers: 7, wantVoters: 5, wantDataVoters: 4, wantElectable: 3,
+			wantImplicitPol: false,
+		},
 		"a mixed explicit topology": {
 			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
 				declared("hot", 2, &MemberConfigSpec{Priority: new(int32(10))}),
@@ -319,11 +330,20 @@ func TestMaxUnavailablePods(t *testing.T) {
 			want: 3,
 		},
 
-		"an implicit arbiter votes": {
-			// mongod 3 + arbiter 1 is four voters.
+		"an implicit arbiter raises the majority but cannot acknowledge writes": {
+			// Four voters need a write majority of three: all three mongods.
 			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
 				bare(ReservedGroupMongod, 3),
 				bare(ReservedGroupArbiter, 1),
+			}},
+			want: 0,
+		},
+		"three data-bearing voters, an arbiter and a hidden voter": {
+			// Five voters, write majority three, four members hold data.
+			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
+				declared("hot", 3, nil),
+				declared("arb", 1, &MemberConfigSpec{ArbiterOnly: new(true)}),
+				declared("backup", 1, &MemberConfigSpec{Hidden: new(true)}),
 			}},
 			want: 1,
 		},
@@ -450,10 +470,17 @@ func TestMaxUnavailablePodsLegacyReplset(t *testing.T) {
 			want: 3,
 		},
 
-		"an arbiter votes": {
-			// Four mongods and an arbiter is five voters, so two may go. The
-			// arbiter holds no data and cannot be elected, but it does vote.
+		"an arbiter votes but cannot acknowledge writes": {
+			// Five voters need a write majority of three, and only the four
+			// mongods count towards it, so one may go.
 			rs: &ReplsetSpec{Name: "rs0", Size: new(int32(4)),
+				Arbiter: Arbiter{Enabled: true, Size: 1}},
+			want: 1,
+		},
+		"an arbiter keeps its vote past the voting ceiling": {
+			// Seven of the nine vote: the arbiter and six mongods. The write
+			// majority is four, so two mongods may go.
+			rs: &ReplsetSpec{Name: "rs0", Size: new(int32(8)),
 				Arbiter: Arbiter{Enabled: true, Size: 1}},
 			want: 2,
 		},
@@ -472,11 +499,11 @@ func TestMaxUnavailablePodsLegacyReplset(t *testing.T) {
 		},
 		"every legacy role at once": {
 			// Three mongods and an arbiter vote, the two nonVoting pods do not:
-			// four voters, majority three.
+			// four voters, and the write majority takes all three mongods.
 			rs: &ReplsetSpec{Name: "rs0", Size: new(int32(3)),
 				Arbiter:   Arbiter{Enabled: true, Size: 1},
 				NonVoting: NonVotingSpec{Enabled: true, Size: 2}},
-			want: 1,
+			want: 0,
 		},
 		"a disabled section contributes nothing": {
 			// Size survives a round trip through the API even when enabled is
@@ -561,6 +588,23 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 		},
 		"an even voter count": {
 			rs:      &ReplsetSpec{Instances: []InstanceSpec{declared("hot", 4, nil)}},
+			wantErr: "the number of voting members must be odd, got 4",
+		},
+		"bare nonVoting and hidden groups count as what they resolve to": {
+			// Three mongods and two hidden members vote, nonVoting does not.
+			rs: &ReplsetSpec{Instances: []InstanceSpec{
+				declared(ReservedGroupMongod, 3, nil),
+				bare(ReservedGroupNonVoting, 1),
+				bare(ReservedGroupHidden, 2),
+			}},
+		},
+		"a bare nonVoting group does not hide an even voter count": {
+			rs: &ReplsetSpec{Instances: []InstanceSpec{
+				bare(ReservedGroupMongod, 2),
+				declared(ReservedGroupArbiter, 1, &MemberConfigSpec{ArbiterOnly: new(true)}),
+				bare(ReservedGroupNonVoting, 1),
+				bare(ReservedGroupHidden, 1),
+			}},
 			wantErr: "the number of voting members must be odd, got 4",
 		},
 		"an even voter count is allowed when unsafe": {
@@ -754,6 +798,12 @@ func TestDefaultPodDisruptionBudget(t *testing.T) {
 		},
 		"two mongods without an arbiter under the unsafe flag": {
 			rs:     &ReplsetSpec{Name: "rs0", Size: new(int32(2))},
+			unsafe: true,
+			want:   1,
+		},
+		"two mongods and an arbiter under the unsafe flag can be drained, as before": {
+			rs: &ReplsetSpec{Name: "rs0", Size: new(int32(2)),
+				Arbiter: Arbiter{Enabled: true, Size: 1}},
 			unsafe: true,
 			want:   1,
 		},

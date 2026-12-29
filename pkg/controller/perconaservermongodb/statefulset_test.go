@@ -506,6 +506,95 @@ func TestInstanceModeEquivalence(t *testing.T) {
 		t.Fatalf("a legacy replica set and its instances[] rewrite must build the same workload:\n%s", diff)
 	}
 }
+
+// TestInstanceModeEquivalenceForEveryRole rewrites a legacy replica set that
+// uses every role as reserved names. The replica set carries settings only its
+// mongod group ever used, so inheriting one of them would restart the others.
+func TestInstanceModeEquivalenceForEveryRole(t *testing.T) {
+	t.Parallel()
+
+	legacySpec := func(cr *api.PerconaServerMongoDB) {
+		cr.Spec.Unsafe.ReplsetSize = true
+		rs := cr.Spec.Replsets[0]
+		rs.Size = new(int32(2))
+		rs.Arbiter.Enabled = true
+		rs.NonVoting.Enabled = true
+		rs.Hidden.Enabled = true
+
+		rs.Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("7G")}}
+		rs.Arbiter.Resources = corev1.ResourceRequirements{}
+		rs.NonVoting.Resources = corev1.ResourceRequirements{}
+		rs.Hidden.Resources = corev1.ResourceRequirements{}
+		rs.ServiceAccountName = "rs-sa"
+		rs.PriorityClassName = "rs-priority"
+		rs.NodeSelector = map[string]string{"rs": "yes"}
+		rs.Tolerations = []corev1.Toleration{{Key: "rs", Operator: corev1.TolerationOpExists}}
+		rs.Annotations = map[string]string{"rs": "yes"}
+		rs.Labels = map[string]string{"rs": "yes"}
+		rs.TerminationGracePeriodSeconds = new(int64(120))
+		rs.Sidecars = []corev1.Container{{Name: "rs-sidecar", Image: "busybox"}}
+		rs.VPA = &api.ComponentVPASpec{MaxAllowed: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}}
+		rs.LogStorage = &api.StorageSpec{PersistentVolumeClaim: &instanceVolumeSpec("standard", "2Gi").PersistentVolumeClaim}
+		rs.JournalStorage = &api.StorageSpec{PersistentVolumeClaim: &instanceVolumeSpec("standard", "1Gi").PersistentVolumeClaim}
+	}
+
+	rewrite := func(cr *api.PerconaServerMongoDB) {
+		legacySpec(cr)
+		rs := cr.Spec.Replsets[0]
+		nv, hidden, arbiter := rs.NonVoting, rs.Hidden, rs.Arbiter
+		rs.Instances = []api.InstanceSpec{
+			{Name: api.ReservedGroupMongod, Replicas: *rs.Size, VolumeSpec: rs.VolumeSpec},
+			{Name: api.ReservedGroupArbiter, Replicas: arbiter.Size, MultiAZ: arbiter.MultiAZ},
+			{Name: api.ReservedGroupNonVoting, Replicas: nv.Size, MultiAZ: nv.MultiAZ, VolumeSpec: nv.VolumeSpec,
+				Configuration: nv.Configuration, PodSecurityContext: nv.PodSecurityContext, ContainerSecurityContext: nv.ContainerSecurityContext},
+			{Name: api.ReservedGroupHidden, Replicas: hidden.Size, MultiAZ: hidden.MultiAZ, VolumeSpec: hidden.VolumeSpec,
+				Configuration: hidden.Configuration, PodSecurityContext: hidden.PodSecurityContext, ContainerSecurityContext: hidden.ContainerSecurityContext},
+		}
+		rs.Size, rs.VolumeSpec = nil, nil
+		rs.Arbiter, rs.NonVoting, rs.Hidden = api.Arbiter{}, api.NonVotingSpec{}, api.HiddenSpec{}
+	}
+
+	resolve := func(t *testing.T, mutate func(*api.PerconaServerMongoDB)) (*api.PerconaServerMongoDB, *membergroup.Set) {
+		t.Helper()
+		cr := legacyCR(t, "every-role", "every-role", mutate)
+		set, err := membergroup.Resolve(cr, cr.Spec.Replsets[0])
+		require.NoError(t, err)
+		return cr, set
+	}
+	legacyCr, legacySet := resolve(t, legacySpec)
+	rewrittenCr, rewrittenSet := resolve(t, rewrite)
+
+	require.Equal(t, 4, legacySet.Len())
+	require.Equal(t, 4, rewrittenSet.Len())
+	assert.Equal(t, legacySet.GetPolicy(), rewrittenSet.GetPolicy(), "votes must keep being assigned the same way")
+
+	for _, group := range legacySet.GetAll() {
+		t.Run(group.Name, func(t *testing.T) {
+			rewritten, ok := rewrittenSet.GetByName(group.Name)
+			require.True(t, ok)
+			assert.Equal(t, group.Member, rewritten.Member)
+			assert.Equal(t, group.VPA, rewritten.VPA)
+
+			want, err := buildFakeClient(append(tlsSecrets(legacyCr, nil), legacyCr)...).
+				reconcileStatefulSet(t.Context(), legacyCr, legacyCr.Spec.Replsets[0], group)
+			require.NoError(t, err)
+			got, err := buildFakeClient(append(tlsSecrets(rewrittenCr, nil), rewrittenCr)...).
+				reconcileStatefulSet(t.Context(), rewrittenCr, rewrittenCr.Spec.Replsets[0], rewritten)
+			require.NoError(t, err)
+
+			assert.Equal(t, want.Name, got.Name)
+			assert.Equal(t, want.Labels, got.Labels)
+			// Only one of the two ways to default a probe sets this. The API
+			// server turns 0 into 1, so it can't restart a pod.
+			for _, sts := range []*appsv1.StatefulSet{want, got} {
+				probe := sts.Spec.Template.Spec.Containers[0].ReadinessProbe
+				probe.SuccessThreshold = max(probe.SuccessThreshold, 1)
+			}
+			assert.Empty(t, cmp.Diff(want.Spec, got.Spec))
+		})
+	}
+}
+
 func TestStatefulSetRejectsADataBearingGroupWithoutStorage(t *testing.T) {
 	t.Parallel()
 
