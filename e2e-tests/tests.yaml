@@ -410,6 +410,28 @@ tests:
     operatorModes: [cluster-wide, namespaced]
     groups: [core]
 
+  heterogeneous-instance-disruption:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [core]
+    ownCluster: true
+
+  heterogeneous-instance-lifecycle:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [core]
+
+  heterogeneous-instance-quorum:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [core]
+
+  heterogeneous-instance-storage:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [storage]
+    locks: [storageclass]
+
   ignore-labels-annotations:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]

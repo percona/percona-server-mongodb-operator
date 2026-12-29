@@ -136,6 +136,12 @@ PLACEMENT_RULES = [
         "changes labels, taints or scheduling of shared nodes",
     ),
     _rule(
+        "cordon-all-nodes",
+        r"\bcordoned_nodes\b",
+        OWN_CLUSTER,
+        "cordons every node, so no other test can start a pod in the meantime",
+    ),
+    _rule(
         "storageclass",
         rf"{_kind('StorageClass')}",
         "storageclass",

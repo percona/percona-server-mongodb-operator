@@ -1,0 +1,30 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: default-pdb
+spec:
+  image:
+  imagePullPolicy: Always
+  replsets:
+  - name: rs0
+    affinity:
+      antiAffinityTopologyKey: none
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: arbiter
+      replicas: 1
+    - name: hidden
+      replicas: 1
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+  secrets:
+    users: some-users

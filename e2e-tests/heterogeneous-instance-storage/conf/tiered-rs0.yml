@@ -1,0 +1,37 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: tiered
+spec:
+  image:
+  imagePullPolicy: Always
+  storageScaling:
+    enableVolumeScaling: true
+  replsets:
+  - name: rs0
+    affinity:
+      antiAffinityTopologyKey: none
+    # The test adds a storageClassName to each group: the classes depend on the platform.
+    instances:
+    - name: hot
+      replicas: 3
+      rsConfig:
+        votes: 1
+        priority: 2
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: cold
+      replicas: 2
+      rsConfig:
+        votes: 0
+        priority: 0
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 2Gi
+  secrets:
+    users: some-users
