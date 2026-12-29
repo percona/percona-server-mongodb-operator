@@ -1,0 +1,58 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: instances
+spec:
+  image:
+  imagePullPolicy: Always
+  backup:
+    enabled: true
+    image: perconalab/percona-server-mongodb-operator:main-backup
+    storages:
+      local-s3:
+        type: s3
+        s3:
+          credentialsSecret: s3-secret
+          region: us-east-1
+          bucket: operator-testing
+          prefix: instances
+          endpointUrl: http://s3-storage-all-in-one:8333/
+          insecureSkipTLSVerify: false
+    pitr:
+      enabled: true
+      oplogSpanMin: 1
+  replsets:
+  - name: rs0
+    affinity:
+      antiAffinityTopologyKey: none
+    resources:
+      limits:
+        cpu: 500m
+        memory: 1G
+      requests:
+        cpu: 100m
+        memory: 0.1G
+    # No group is named mongod, so there is no instances-rs0-0 pod.
+    instances:
+    - name: hot
+      replicas: 3
+      rsConfig:
+        votes: 1
+        priority: 2
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: cold
+      replicas: 1
+      rsConfig:
+        votes: 0
+        priority: 0
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+  secrets:
+    users: some-users
