@@ -1151,6 +1151,14 @@ func (rs *ReplsetSpec) checkSafeInstanceDefaults(unsafe UnsafeFlags) error {
 				"Set spec.unsafeFlags.replsetSize to true to disable this check",
 				minSafeDataBearingVoters, dataBearingVoters)
 		}
+
+		// Every arbiter votes and nothing else votes without holding data.
+		// MongoDB 5.3+ refuses a second arbiter unless every node runs with
+		// allowMultipleArbiters.
+		if arbiters := voters - dataBearingVoters; arbiters > 1 {
+			return errors.Errorf("a replica set must have at most one arbiter, got %d. "+
+				"Set spec.unsafeFlags.replsetSize to true to disable this check", arbiters)
+		}
 	}
 
 	mode, err := rs.Configuration.GetTLSMode()

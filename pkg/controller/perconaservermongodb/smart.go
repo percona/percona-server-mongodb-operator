@@ -22,6 +22,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util"
 )
 
@@ -117,11 +118,17 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 	if err != nil {
 		return errors.Wrapf(err, "resolve member groups for %s", replset.Name)
 	}
-	unavailable, err := r.replsetHasUnavailableVoters(ctx, cr, set)
+	unavailable, err := r.unavailableVoters(ctx, cr, set)
 	if err != nil {
 		return errors.Wrap(err, "check replset voter availability")
 	}
-	if unavailable {
+	if !canRestartMember(set, group, unavailable) {
+		pods, err := r.unavailableVoterPods(ctx, cr, replset, set, unavailable)
+		if err != nil {
+			return errors.Wrap(err, "list unavailable voters")
+		}
+		log := log.WithValues("unavailable", pods)
+
 		// A missing pod of this StatefulSet can also be the cause: once a volume
 		// claim is added, the StatefulSet controller can't recreate a missing pod
 		// until the lowest pod without the claim is recreated. Restarting another
@@ -135,7 +142,7 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 			return nil
 		}
 
-		log.Info("can't start/continue 'SmartUpdate': a voting member of this replica set is unavailable")
+		log.Info("can't start/continue 'SmartUpdate': waiting for unavailable voting members of this replica set")
 		return nil
 	}
 
@@ -292,17 +299,14 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 	return nil
 }
 
-// replsetHasUnavailableVoters reports whether any voting member of the replica
-// set is not ready, across every group.
-//
-// SmartUpdate must not disrupt a member while quorum is already at risk
-// somewhere else in the replica set. PodDisruptionBudgets alone cannot express
-// this: they are per-workload, and MongoDB quorum is per-replica-set.
-func (r *ReconcilePerconaServerMongoDB) replsetHasUnavailableVoters(
+// unavailableVoters counts the voting members that are not ready, by group
+// name. Groups with every voter ready are left out.
+func (r *ReconcilePerconaServerMongoDB) unavailableVoters(
 	ctx context.Context,
 	cr *api.PerconaServerMongoDB,
 	set *membergroup.Set,
-) (bool, error) {
+) (map[string]int32, error) {
+	unavailable := make(map[string]int32)
 	for _, group := range set.GetAll() {
 		// TODO: read the voter count from live replicaset.
 		// During a votes 1→0 transition, an unavailable member is skipped here even though
@@ -312,23 +316,79 @@ func (r *ReconcilePerconaServerMongoDB) replsetHasUnavailableVoters(
 			continue
 		}
 
+		// A declared voting group with no workload yet has no ready member.
 		sts := new(appsv1.StatefulSet)
 		err := r.client.Get(ctx,
 			types.NamespacedName{Name: group.STSName, Namespace: cr.Namespace}, sts)
-		if k8sErrors.IsNotFound(err) {
-			// A declared voting group with no workload yet: not available.
-			return true, nil
-		}
-		if err != nil {
-			return false, errors.Wrapf(err, "get statefulset %s", group.STSName)
+		if client.IgnoreNotFound(err) != nil {
+			return nil, errors.Wrapf(err, "get statefulset %s", group.STSName)
 		}
 
 		if sts.Status.ReadyReplicas < group.Replicas {
-			return true, nil
+			unavailable[group.Name] = group.Replicas - sts.Status.ReadyReplicas
 		}
 	}
 
-	return false, nil
+	return unavailable, nil
+}
+
+// canRestartMember reports whether SmartUpdate may take down one member of the
+// group while the given voters are unavailable.
+//
+// A voting group waits for its own members. For the other groups' members it
+// waits only if the restart would leave too few data-bearing voters for a
+// majority write: 4 mongods can be updated with the arbiter down (3 of 5 stay),
+// 2 mongods can't (1 of 3). PodDisruptionBudgets don't cover this, since the
+// operator deletes the pods itself.
+func canRestartMember(set *membergroup.Set, group membergroup.Group, unavailable map[string]int32) bool {
+	if len(unavailable) == 0 || group.Member.Votes == 0 {
+		return true
+	}
+	if unavailable[group.Name] > 0 {
+		return false
+	}
+
+	voters := min(set.GetVoterCount(), mongo.MaxVotingMembers)
+
+	left := voters - set.GetArbiterMemberCount()
+	for _, g := range set.GetDataBearing() {
+		left -= unavailable[g.Name]
+	}
+	if group.DataBearing {
+		left--
+	}
+
+	majority := voters/2 + 1
+	return left >= majority
+}
+
+// unavailableVoterPods names the pods behind unavailableVoters: the declared
+// pods of those groups that are missing or not ready.
+func (r *ReconcilePerconaServerMongoDB) unavailableVoterPods(
+	ctx context.Context,
+	cr *api.PerconaServerMongoDB,
+	replset *api.ReplsetSpec,
+	set *membergroup.Set,
+	unavailable map[string]int32,
+) ([]string, error) {
+	var names []string
+	for _, group := range set.GetAll() {
+		if unavailable[group.Name] == 0 {
+			continue
+		}
+
+		pods := new(corev1.PodList)
+		if err := r.client.List(ctx, pods, client.InNamespace(cr.Namespace), client.MatchingLabels(group.Labels)); err != nil {
+			return nil, errors.Wrapf(err, "list pods of group %s", group.Name)
+		}
+
+		for _, name := range group.DesiredPodNames(cr, replset) {
+			if !slices.ContainsFunc(pods.Items, func(pod corev1.Pod) bool { return pod.Name == name && k8s.IsPodReady(pod) }) {
+				names = append(names, name)
+			}
+		}
+	}
+	return names, nil
 }
 
 func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(

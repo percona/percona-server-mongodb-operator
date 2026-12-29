@@ -649,6 +649,44 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 				ExternalNodes: []*ExternalNode{{Host: "e1", Votes: 1}, {Host: "e2", Votes: 1}},
 			},
 		},
+		"more than one arbiter in a group": {
+			rs: &ReplsetSpec{Instances: []InstanceSpec{
+				declared("hot", 3, nil),
+				declared("arb", 2, &MemberConfigSpec{ArbiterOnly: new(true)}),
+			}},
+			wantErr: "a replica set must have at most one arbiter, got 2",
+		},
+		"more than one arbiter across groups": {
+			rs: &ReplsetSpec{Instances: []InstanceSpec{
+				declared("hot", 3, nil),
+				bare(ReservedGroupArbiter, 1),
+				declared("arb", 1, &MemberConfigSpec{ArbiterOnly: new(true)}),
+			}},
+			wantErr: "a replica set must have at most one arbiter, got 2",
+		},
+		"an external arbiter counts too": {
+			rs: &ReplsetSpec{
+				Instances: []InstanceSpec{
+					declared("hot", 3, nil),
+					declared("arb", 1, &MemberConfigSpec{ArbiterOnly: new(true)}),
+				},
+				ExternalNodes: []*ExternalNode{{Host: "e1", Votes: 1, ArbiterOnly: true}},
+			},
+			wantErr: "a replica set must have at most one arbiter, got 2",
+		},
+		"one arbiter": {
+			rs: &ReplsetSpec{Instances: []InstanceSpec{
+				declared("hot", 4, nil),
+				declared("arb", 1, &MemberConfigSpec{ArbiterOnly: new(true)}),
+			}},
+		},
+		"more than one arbiter is allowed when unsafe": {
+			rs: &ReplsetSpec{Instances: []InstanceSpec{
+				declared("hot", 3, nil),
+				declared("arb", 2, &MemberConfigSpec{ArbiterOnly: new(true)}),
+			}},
+			unsafe: UnsafeFlags{ReplsetSize: true},
+		},
 		"tlsMode in the mongod configuration": {
 			rs: &ReplsetSpec{
 				Configuration: tlsModeConf,

@@ -1,6 +1,7 @@
 package perconaservermongodb
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -26,7 +27,10 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
-func TestReplsetHasUnavailableVoters(t *testing.T) {
+// TestCanRestartMember covers what an unavailable voter holds back. Its own
+// group always waits. Another group waits only if one more restart would leave
+// too few data-bearing voters to acknowledge a majority write.
+func TestCanRestartMember(t *testing.T) {
 	t.Parallel()
 
 	arbiterInstance := func(name string, replicas int32) api.InstanceSpec {
@@ -37,6 +41,9 @@ func TestReplsetHasUnavailableVoters(t *testing.T) {
 		return api.InstanceSpec{Name: name, Replicas: replicas, VolumeSpec: memberVol(),
 			RSConfig: &api.MemberConfigSpec{Hidden: new(true), Votes: new(int32(1)), Priority: new(int32(0))}}
 	}
+	reserved := func(name string, replicas int32) api.InstanceSpec {
+		return api.InstanceSpec{Name: name, Replicas: replicas, VolumeSpec: memberVol()}
+	}
 
 	for _, tt := range []struct {
 		name      string
@@ -44,50 +51,101 @@ func TestReplsetHasUnavailableVoters(t *testing.T) {
 		// ready maps a group name to its StatefulSet's ReadyReplicas. A group
 		// absent from the map gets no StatefulSet at all.
 		ready map[string]int32
-		want  bool
+		// update is the group to restart a member of, mongod if empty.
+		update string
+		want   bool
 	}{
+		{
+			// Every restart costs a two-member set its write majority, but
+			// with nothing else down there is nothing to wait for.
+			name:      "every member ready",
+			instances: []api.InstanceSpec{voting("mongod", 2), arbiterInstance("arb", 1)},
+			ready:     map[string]int32{"mongod": 2, "arb": 1},
+			want:      true,
+		},
 		{
 			// Non-voting members cannot cost quorum, so their readiness is not
 			// consulted at all.
 			name:      "every voter ready, a non-voting group down",
 			instances: []api.InstanceSpec{voting("mongod", 3), nonVotingInst("nv", 2)},
 			ready:     map[string]int32{"mongod": 3, "nv": 0},
+			want:      true,
+		},
+		{
+			name:      "a voter down does not hold back a non-voting group",
+			instances: []api.InstanceSpec{voting("mongod", 3), nonVotingInst("nv", 2)},
+			ready:     map[string]int32{"mongod": 2, "nv": 2},
+			update:    "nv",
+			want:      true,
+		},
+		{
+			// Quorum could spare it, but a group waits for its own members.
+			name:      "a voter of the group being updated is down",
+			instances: []api.InstanceSpec{voting("mongod", 5)},
+			ready:     map[string]int32{"mongod": 4},
 			want:      false,
 		},
 		{
-			name:      "a voter in the group being updated is not ready",
-			instances: []api.InstanceSpec{voting("mongod", 3)},
-			ready:     map[string]int32{"mongod": 2},
+			// Majority is 3 of 5, and 3 of the 4 data members stay up.
+			name:      "four data members, the arbiter down",
+			instances: []api.InstanceSpec{voting("mongod", 4), arbiterInstance("arb", 1)},
+			ready:     map[string]int32{"mongod": 4, "arb": 0},
 			want:      true,
 		},
 		{
-			name:      "a voter in a sibling group is not ready",
-			instances: []api.InstanceSpec{voting("mongod", 3), hiddenInstance("hid", 1)},
+			name:      "four data members, one of them down, updating the arbiter",
+			instances: []api.InstanceSpec{voting("mongod", 4), arbiterInstance("arb", 1)},
+			ready:     map[string]int32{"mongod": 3, "arb": 1},
+			update:    "arb",
+			want:      true,
+		},
+		{
+			name:      "two data members, the arbiter down",
+			instances: []api.InstanceSpec{voting("mongod", 2), arbiterInstance("arb", 1)},
+			ready:     map[string]int32{"mongod": 2, "arb": 0},
+			want:      false,
+		},
+		{
+			name:      "one of two hidden voters down",
+			instances: []api.InstanceSpec{voting("mongod", 3), hiddenInstance("hid", 2)},
+			ready:     map[string]int32{"mongod": 3, "hid": 1},
+			want:      true,
+		},
+		{
+			name:      "both hidden voters down",
+			instances: []api.InstanceSpec{voting("mongod", 3), hiddenInstance("hid", 2)},
 			ready:     map[string]int32{"mongod": 3, "hid": 0},
-			want:      true,
+			want:      false,
 		},
 		{
-			name:      "an arbiter is not ready",
-			instances: []api.InstanceSpec{voting("mongod", 3), arbiterInstance("arb", 1)},
-			ready:     map[string]int32{"mongod": 3, "arb": 0},
-			want:      true,
+			// 3 of 5 votes would stay up, but only 2 of them can acknowledge.
+			name:      "a hidden voter down next to an arbiter",
+			instances: []api.InstanceSpec{voting("mongod", 3), hiddenInstance("hid", 1), arbiterInstance("arb", 1)},
+			ready:     map[string]int32{"mongod": 3, "hid": 0, "arb": 1},
+			want:      false,
+		},
+		{
+			// 7 of the 9 vote, so the majority is 4. Counting 9 votes would
+			// leave room for a restart that the real 7 don't have.
+			name:      "more members than votes",
+			instances: []api.InstanceSpec{reserved(api.ReservedGroupMongod, 5), reserved(api.ReservedGroupHidden, 4)},
+			ready:     map[string]int32{"mongod": 5, "hidden": 1},
+			want:      false,
 		},
 		{
 			name:      "a declared voting group has no workload yet",
 			instances: []api.InstanceSpec{voting("mongod", 3), voting("hot", 3)},
 			ready:     map[string]int32{"mongod": 3},
-			want:      true,
+			want:      false,
 		},
 		{
 			name:      "a voting group scaled to zero is skipped",
 			instances: []api.InstanceSpec{voting("mongod", 3), voting("hot", 0)},
 			ready:     map[string]int32{"mongod": 3},
-			want:      false,
+			want:      true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := t.Context()
-
 			cr := instanceCR(t, "sm-cr", "sm", tt.instances, unsafeSize)
 			rs := cr.Spec.Replsets[0]
 
@@ -101,11 +159,41 @@ func TestReplsetHasUnavailableVoters(t *testing.T) {
 			}
 			r := buildFakeClient(objs...)
 
-			got, err := r.replsetHasUnavailableVoters(ctx, cr, set)
+			unavailable, err := r.unavailableVoters(t.Context(), cr, set)
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, got)
+
+			group := resolveGroup(t, cr, rs, cmp.Or(tt.update, naming.GroupMongod))
+			assert.Equal(t, tt.want, canRestartMember(set, group, unavailable))
 		})
 	}
+}
+
+// TestUnavailableVoterPods covers the names logged when an update waits.
+func TestUnavailableVoterPods(t *testing.T) {
+	t.Parallel()
+
+	cr := instanceCR(t, "sm-cr", "sm", []api.InstanceSpec{voting("mongod", 3), voting("hot", 1)}, unsafeSize)
+	rs := cr.Spec.Replsets[0]
+	set, err := membergroup.Resolve(cr, rs)
+	require.NoError(t, err)
+
+	mongod := resolveGroup(t, cr, rs, naming.GroupMongod)
+	pod := func(name string, ready bool) *corev1.Pod {
+		return &corev1.Pod{
+			Name: name, Namespace: cr.Namespace, Labels: mongod.Labels,
+			Status: corev1.PodStatus{
+				Phase:             corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{Name: mongod.ContainerName, Ready: ready}},
+				Conditions:        []corev1.PodCondition{{Type: corev1.ContainersReady, Status: map[bool]corev1.ConditionStatus{true: corev1.ConditionTrue, false: corev1.ConditionFalse}[ready]}},
+			},
+		}
+	}
+	// rs0-2 and the only pod of hot don't exist.
+	r := buildFakeClient(cr, pod("sm-cr-rs0-0", true), pod("sm-cr-rs0-1", false))
+
+	got, err := r.unavailableVoterPods(t.Context(), cr, rs, set, map[string]int32{"mongod": 2, "hot": 1})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sm-cr-rs0-hot-0", "sm-cr-rs0-1", "sm-cr-rs0-2"}, got)
 }
 
 // TestIsArbiterPod covers the check that keeps arbiters out of freeze and
@@ -775,11 +863,22 @@ func TestSmartUpdateMissingClaims(t *testing.T) {
 	data, journal := config.MongodDataVolClaimName, config.MongodJournalVolClaimName
 
 	tests := map[string]struct {
-		component  string
-		primary    string
-		next       string
-		wantEvents []string
+		component string
+		primary   string
+		next      string
+		// hiddenReady adds two hidden voters, this many of them ready.
+		hiddenReady *int32
+		wantEvents  []string
 	}{
+		"updates with a hidden voter down that quorum can spare": {
+			component:   naming.ComponentMongod,
+			hiddenReady: new(int32(1)),
+			wantEvents:  []string{"delete some-name-rs0-0", "delete some-name-rs0-1", "delete some-name-rs0-2"},
+		},
+		"waits with more hidden voters down than quorum can spare": {
+			component:   naming.ComponentMongod,
+			hiddenReady: new(int32(0)),
+		},
 		"steps down a low ordinal primary before updating it": {
 			component: naming.ComponentMongod,
 			primary:   "some-name-rs0-0",
@@ -848,6 +947,12 @@ func TestSmartUpdateMissingClaims(t *testing.T) {
 			objs := []client.Object{cr, sts}
 			for i := range pods {
 				objs = append(objs, &pods[i])
+			}
+			if tt.hiddenReady != nil {
+				rs.Hidden = api.HiddenSpec{Enabled: true, Size: 2}
+				hidden := mockReadyReplsetSts("some-name-rs0-hidden", "some-namespace", "some-name", "rs0", naming.ComponentHidden, *tt.hiddenReady)
+				hidden.Spec.Selector = &metav1.LabelSelector{MatchLabels: maps.Clone(hidden.Labels)}
+				objs = append(objs, hidden)
 			}
 
 			provider := &primaryMongoProvider{primary: tt.primary, next: tt.next}
