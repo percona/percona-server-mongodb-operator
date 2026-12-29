@@ -1,0 +1,75 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: some-name
+spec:
+  image:
+  imagePullPolicy: Always
+  sharding:
+    enabled: true
+    configsvrReplSet:
+      size: 3
+      affinity:
+        antiAffinityTopologyKey: none
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
+    mongos:
+      size: 1
+      affinity:
+        antiAffinityTopologyKey: none
+  replsets:
+  # rs0 uses the old format, rs1 uses instances[]. No group of rs1 is named
+  # mongod, so there is no some-name-rs1 StatefulSet.
+  - name: rs0
+    size: 3
+    affinity:
+      antiAffinityTopologyKey: none
+    resources:
+      limits:
+        cpu: 500m
+        memory: 1G
+      requests:
+        cpu: 100m
+        memory: 0.1G
+    volumeSpec:
+      persistentVolumeClaim:
+        resources:
+          requests:
+            storage: 1Gi
+  - name: rs1
+    affinity:
+      antiAffinityTopologyKey: none
+    resources:
+      limits:
+        cpu: 500m
+        memory: 1G
+      requests:
+        cpu: 100m
+        memory: 0.1G
+    instances:
+    - name: hot
+      replicas: 3
+      rsConfig:
+        votes: 1
+        priority: 2
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    # Without votes, so the test can scale it by one member.
+    - name: cold
+      replicas: 1
+      rsConfig:
+        votes: 0
+        priority: 0
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+  secrets:
+    users: some-users

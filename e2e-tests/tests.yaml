@@ -410,6 +410,11 @@ tests:
     operatorModes: [cluster-wide, namespaced]
     groups: [core]
 
+  heterogeneous-instance-sharded:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [core, sharding]
+
   ignore-labels-annotations:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
