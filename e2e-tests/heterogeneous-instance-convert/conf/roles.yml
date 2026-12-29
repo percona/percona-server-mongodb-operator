@@ -1,0 +1,86 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: roles
+spec:
+  image:
+  imagePullPolicy: Always
+  replsets:
+  - name: rs0
+    size: 4
+    affinity:
+      antiAffinityTopologyKey: none
+    annotations:
+      percona.com/e2e: replset
+    tolerations:
+    - key: percona.com/e2e
+      operator: Exists
+      effect: NoSchedule
+    configuration: |
+      operationProfiling:
+        mode: slowOp
+        slowOpThresholdMs: 100
+    resources:
+      limits:
+        cpu: 500m
+        memory: 1G
+      requests:
+        cpu: 100m
+        memory: 0.1G
+    volumeSpec:
+      persistentVolumeClaim:
+        resources:
+          requests:
+            storage: 1Gi
+    arbiter:
+      enabled: true
+      size: 1
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        limits:
+          cpu: 500m
+          memory: 0.5G
+        requests:
+          cpu: 50m
+          memory: 0.1G
+    nonvoting:
+      enabled: true
+      size: 1
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        limits:
+          cpu: 500m
+          memory: 0.9G
+        requests:
+          cpu: 60m
+          memory: 0.1G
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 2Gi
+    hidden:
+      enabled: true
+      size: 1
+      affinity:
+        antiAffinityTopologyKey: none
+      configuration: |
+        operationProfiling:
+          mode: slowOp
+          slowOpThresholdMs: 200
+      resources:
+        limits:
+          cpu: 500m
+          memory: 0.9G
+        requests:
+          cpu: 70m
+          memory: 0.1G
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 2Gi
+  secrets:
+    users: some-users
