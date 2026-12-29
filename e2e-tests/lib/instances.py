@@ -348,3 +348,46 @@ def member_config(mongosh_output: str) -> dict[str, dict[str, Any]]:
     """
     members = json.loads(mongosh_output)
     return {str(member["host"]).split(".")[0]: member for member in members}
+
+
+def add_instance(cluster: str, spec: dict[str, Any], rs: str = "rs0") -> None:
+    """Append a group to instances[]."""
+    logger.info(f"Adding instance {spec['name']} to {cluster}")
+    names = [replset["name"] for replset in read_cr(cluster)["spec"]["replsets"]]
+    patch = [{"op": "add", "path": f"/spec/replsets/{names.index(rs)}/instances/-", "value": spec}]
+    kubectl_bin("patch", "psmdb", cluster, "--type=json", "-p", json.dumps(patch))
+
+
+def set_instance_field(
+    cluster: str, instance: str, sub_path: str, value: Any, rs: str = "rs0"
+) -> None:
+    """Set one field of a group, for example sub_path="/nodeSelector"."""
+    logger.info(f"Setting {sub_path} of instance {instance} of {cluster} to {value}")
+    _patch_instance(cluster, instance, rs, "add", sub_path, value=value)
+
+
+def set_replset_annotations(cluster: str, annotations: dict[str, str], rs: str = "rs0") -> None:
+    """Replace replsets[].annotations, which changes the pod template of every group that
+    inherits them: all groups except the reserved nonVoting, arbiter and hidden."""
+    logger.info(f"Setting annotations of replset {rs} of {cluster} to {annotations}")
+    names = [replset["name"] for replset in read_cr(cluster)["spec"]["replsets"]]
+    path = f"/spec/replsets/{names.index(rs)}/annotations"
+    patch = [{"op": "add", "path": path, "value": annotations}]
+    kubectl_bin("patch", "psmdb", cluster, "--type=json", "-p", json.dumps(patch))
+
+
+def wait_spec_observed(cluster: str, timeout: int = 300) -> None:
+    """Wait until the operator has reconciled the current spec, whatever the cluster state.
+
+    kubectl.wait_cluster_observed also needs the cluster to be ready, which a cluster with a
+    member down never is.
+    """
+
+    def observed() -> bool:
+        cr = read_cr(cluster)
+        generation = cr["metadata"]["generation"]
+        seen = cr.get("status", {}).get("observedGeneration")
+        logger.info(f"{cluster}: generation={generation} observedGeneration={seen}")
+        return bool(generation == seen)
+
+    wait_until(f"the operator to observe the spec of {cluster}", observed, timeout=timeout)
