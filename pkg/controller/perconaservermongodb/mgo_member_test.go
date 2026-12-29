@@ -2,6 +2,7 @@ package perconaservermongodb
 
 import (
 	"maps"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,8 +13,10 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
+	mongoFake "github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo/fake"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
@@ -505,4 +508,122 @@ func TestGetConfigMemberForPodUndeclaredGroup(t *testing.T) {
 
 	_, err = r.getConfigMemberForPod(ctx, cr, rs, set, 0, pod)
 	require.EqualError(t, err, `pod inst-cr-rs0-data-0 belongs to no declared member group (component "gone") in replset rs0`)
+}
+
+// Test the member settings that end up in rs.conf() once the replset has
+// converged, for the same topology in both formats.
+func TestUpdateConfigMembersEveryGroup(t *testing.T) {
+	type settings struct {
+		Votes, Priority     int
+		Hidden, ArbiterOnly bool
+	}
+
+	want := map[string]map[string]settings{
+		"legacy": {
+			"conf-rs0-0":         {Votes: 1, Priority: 2},
+			"conf-rs0-1":         {Votes: 1, Priority: 2},
+			"conf-rs0-2":         {Votes: 1, Priority: 2},
+			"conf-rs0-nv-0":      {Votes: 0, Priority: 0},
+			"conf-rs0-hidden-0":  {Votes: 1, Priority: 0, Hidden: true},
+			"conf-rs0-arbiter-0": {Votes: 1, Priority: 0, ArbiterOnly: true},
+		},
+		"instances": {
+			"conf-rs0-hot-0":       {Votes: 1, Priority: 5},
+			"conf-rs0-hot-1":       {Votes: 1, Priority: 5},
+			"conf-rs0-hot-2":       {Votes: 1, Priority: 5},
+			"conf-rs0-analytics-0": {Votes: 0, Priority: 0},
+			"conf-rs0-backup-0":    {Votes: 1, Priority: 0, Hidden: true},
+			"conf-rs0-arb-0":       {Votes: 1, Priority: 0, ArbiterOnly: true},
+		},
+	}
+
+	for name, cr := range everyGroupCRs(t, "conf", "conf") {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			rs := cr.Spec.Replsets[0]
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+
+			r := buildFakeClient(append(groupObjects(t, cr, rs), cr)...)
+			pods, err := psmdb.GetRSPods(ctx, r.client, cr, rs.Name)
+			require.NoError(t, err)
+			require.Len(t, pods.Items, len(want[name]))
+
+			first, err := r.getConfigMemberForPod(ctx, cr, rs, set, 0, &pods.Items[0])
+			require.NoError(t, err)
+			cli := mongoFake.NewClientWithConfig(mongo.RSConfig{Version: 1, Members: mongo.ConfigMembers{first}})
+
+			reconcile := func() mongo.RSConfig {
+				_, _, _, err := r.updateConfigMembers(ctx, cli, cr, rs, set, pods.Items)
+				require.NoError(t, err)
+				config, err := cli.ReadConfig(ctx)
+				require.NoError(t, err)
+				return config
+			}
+
+			// one pass adds one member or changes one vote
+			for range 2 * len(want[name]) {
+				reconcile()
+			}
+			config := reconcile()
+			assert.Equal(t, config.Version, reconcile().Version, "a converged config must not be written again")
+
+			got := make(map[string]settings, len(config.Members))
+			for _, m := range config.Members {
+				podName, _, _ := strings.Cut(m.Host, ".")
+				got[podName] = settings{m.Votes, m.Priority, m.Hidden, m.ArbiterOnly}
+			}
+			assert.Equal(t, want[name], got)
+		})
+	}
+}
+
+// The implicit policy takes a vote away to keep the number of voters odd. An
+// explicit config is used as declared.
+func TestUpdateConfigMembersEvenVoters(t *testing.T) {
+	for name, tt := range map[string]struct {
+		cr   *api.PerconaServerMongoDB
+		want []int
+	}{
+		"legacy": {
+			cr: legacyCR(t, "even", "even", unsafeSize, func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].Size = new(int32(4))
+			}),
+			want: []int{1, 1, 1, 0},
+		},
+		"instances": {
+			cr:   instanceCR(t, "even", "even", []api.InstanceSpec{dataGroup("hot", 4, 5)}, unsafeSize),
+			want: []int{1, 1, 1, 1},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			rs := tt.cr.Spec.Replsets[0]
+			set, err := membergroup.Resolve(tt.cr, rs)
+			require.NoError(t, err)
+
+			r := buildFakeClient(append(groupObjects(t, tt.cr, rs), tt.cr)...)
+			pods, err := psmdb.GetRSPods(ctx, r.client, tt.cr, rs.Name)
+			require.NoError(t, err)
+
+			var members mongo.ConfigMembers
+			for i := range pods.Items {
+				member, err := r.getConfigMemberForPod(ctx, tt.cr, rs, set, i, &pods.Items[i])
+				require.NoError(t, err)
+				members = append(members, member)
+			}
+			cli := mongoFake.NewClientWithConfig(mongo.RSConfig{Version: 1, Members: members})
+
+			_, _, _, err = r.updateConfigMembers(ctx, cli, tt.cr, rs, set, pods.Items)
+			require.NoError(t, err)
+			config, err := cli.ReadConfig(ctx)
+			require.NoError(t, err)
+
+			var votes []int
+			for _, m := range config.Members {
+				votes = append(votes, m.Votes)
+			}
+			assert.Equal(t, tt.want, votes)
+		})
+	}
 }
