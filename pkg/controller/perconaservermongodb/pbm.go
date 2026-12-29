@@ -799,7 +799,7 @@ func (r *ReconcilePerconaServerMongoDB) pbmDiscoveryPod(ctx context.Context, cr 
 		}
 
 		revisions := make(map[string]string, set.Len())
-		for _, group := range set.GetDataBearing() {
+		for _, group := range set.DataBearing() {
 			sts, err := r.getGroupStatefulset(ctx, cr, group)
 			if k8serrors.IsNotFound(err) {
 				continue
@@ -810,11 +810,11 @@ func (r *ReconcilePerconaServerMongoDB) pbmDiscoveryPod(ctx context.Context, cr 
 			revisions[group.STSName] = sts.Status.UpdateRevision
 		}
 
-		pod, _, err := r.getEligibleMemberPod(ctx, cr, rs, set,
+		pod, _, err := r.getEligibleMemberPod(ctx, cr, rs, set.All(),
 			func(group membergroup.Group, pod *corev1.Pod) bool {
 				revision, ok := revisions[group.STSName]
 				return ok &&
-					group.DataBearing &&
+					group.DataBearing() &&
 					backup.EligibleForBackup(group, cr) == nil &&
 					k8s.IsPodReady(*pod) &&
 					k8s.IsContainerAndPodRunning(*pod, group.ContainerName) &&

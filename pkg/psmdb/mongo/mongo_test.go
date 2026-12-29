@@ -1793,8 +1793,9 @@ func TestApplyMemberConfig(t *testing.T) {
 				d[7] = dbm(7, "h7", 1, 2)
 				return d
 			}(),
-			want:    members8(7),
-			wantErr: "voting members",
+			want: members8(7),
+			wantErr: "replset config has 7 voting members and the requested votes changes cannot be applied " +
+				"one at a time without leaving between 1 and 7. Adjust the declared votes so the total stays in range",
 		},
 		{
 			// h0 is the primary and the only member losing a vote, at the
@@ -1826,7 +1827,8 @@ func TestApplyMemberConfig(t *testing.T) {
 			}(),
 			primary: "h0",
 			want:    members8(7),
-			wantErr: "voting members",
+			wantErr: "replset config has 7 voting members and the requested votes changes cannot be applied " +
+				"one at a time without leaving between 1 and 7. Adjust the declared votes so the total stays in range",
 		},
 		{
 			name:        "second pass converges the remaining vote",
@@ -1857,8 +1859,9 @@ func TestApplyMemberConfig(t *testing.T) {
 					return m
 				}(),
 			},
-			want:    mongo.ConfigMembers{dbm(0, "h0", 1, 2), dbm(1, "h1", 1, 2), dbm(2, "h2", 1, 2)},
-			wantErr: "arbiterOnly cannot be changed",
+			want: mongo.ConfigMembers{dbm(0, "h0", 1, 2), dbm(1, "h1", 1, 2), dbm(2, "h2", 1, 2)},
+			wantErr: "member h2: arbiterOnly cannot be changed on an existing member (live false, desired true). " +
+				"Remove the instance and declare a new one",
 		},
 		{
 			name: "arbiterOnly change is rejected",
@@ -1869,8 +1872,9 @@ func TestApplyMemberConfig(t *testing.T) {
 				m.Tags = nil
 				return m
 			}()},
-			want:    mongo.ConfigMembers{dbm(0, "h0", 1, 2)},
-			wantErr: "arbiterOnly cannot be changed",
+			want: mongo.ConfigMembers{dbm(0, "h0", 1, 2)},
+			wantErr: "member h0: arbiterOnly cannot be changed on an existing member (live false, desired true). " +
+				"Remove the instance and declare a new one",
 		},
 		{
 			name: "external member is skipped",
@@ -1963,8 +1967,7 @@ func TestApplyMemberConfig(t *testing.T) {
 			}
 
 			if c.wantErr != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), c.wantErr)
+				require.EqualError(t, err, c.wantErr)
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, c.wantChanged, changed, "changed")

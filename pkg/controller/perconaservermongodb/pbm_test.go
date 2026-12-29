@@ -816,6 +816,8 @@ func TestReconcileBackupVersion(t *testing.T) {
 	upToDate := func(ordinal int) podState { return podState{ordinal: ordinal, revision: "new", image: newImage} }
 	stale := func(ordinal int) podState { return podState{ordinal: ordinal, revision: "old", image: oldImage} }
 
+	errListPods := errors.New("etcd unavailable")
+
 	tests := map[string]struct {
 		instances []psmdbv1.InstanceSpec
 		pods      map[string][]podState // group name -> pods
@@ -823,21 +825,21 @@ func TestReconcileBackupVersion(t *testing.T) {
 		// wantPod is the pod the version must be read from; empty means
 		// none qualifies and nothing is read.
 		wantPod string
-		wantErr string
+		wantErr error
 	}{
 		"no pods": {},
 		"a pod that is not ready": {
-			pods: map[string][]podState{naming.GroupMongod: {{ordinal: 0, revision: "new", image: newImage, notReady: true}}},
+			pods: map[string][]podState{psmdbv1.ReservedGroupMongod: {{ordinal: 0, revision: "new", image: newImage, notReady: true}}},
 		},
 		"a rollout reads the first updated pod, not the first pod": {
-			pods:    map[string][]podState{naming.GroupMongod: {stale(0), stale(1), upToDate(2)}},
+			pods:    map[string][]podState{psmdbv1.ReservedGroupMongod: {stale(0), stale(1), upToDate(2)}},
 			wantPod: "some-name-rs0-2",
 		},
 		"no pod updated yet": {
-			pods: map[string][]podState{naming.GroupMongod: {stale(0), stale(1), stale(2)}},
+			pods: map[string][]podState{psmdbv1.ReservedGroupMongod: {stale(0), stale(1), stale(2)}},
 		},
 		"a terminating pod is skipped": {
-			pods: map[string][]podState{naming.GroupMongod: {
+			pods: map[string][]podState{psmdbv1.ReservedGroupMongod: {
 				{ordinal: 0, revision: "new", image: newImage, terminating: true}, upToDate(1),
 			}},
 			wantPod: "some-name-rs0-1",
@@ -851,9 +853,9 @@ func TestReconcileBackupVersion(t *testing.T) {
 			wantPod: "some-name-rs0-hot-0",
 		},
 		"an error listing pods is returned": {
-			pods:    map[string][]podState{naming.GroupMongod: {upToDate(0)}},
+			pods:    map[string][]podState{psmdbv1.ReservedGroupMongod: {upToDate(0)}},
 			listErr: true,
-			wantErr: "find a pod to read the pbm-agent version",
+			wantErr: errListPods,
 		},
 	}
 
@@ -878,7 +880,7 @@ func TestReconcileBackupVersion(t *testing.T) {
 			require.NoError(t, err)
 
 			objs := []client.Object{cr}
-			for _, g := range set.GetDataBearing() {
+			for _, g := range set.DataBearing() {
 				sts := groupSTS(cr, rs, g, g.Replicas, g.Replicas)
 				sts.Status.UpdateRevision = "new"
 				objs = append(objs, sts)
@@ -921,7 +923,7 @@ func TestReconcileBackupVersion(t *testing.T) {
 				r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
 					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 						if _, ok := list.(*corev1.PodList); ok {
-							return errors.New("etcd unavailable")
+							return errListPods
 						}
 						return c.List(ctx, list, opts...)
 					},
@@ -939,9 +941,9 @@ func TestReconcileBackupVersion(t *testing.T) {
 			ctx := logf.IntoContext(t.Context(), logr.New(sink))
 
 			err = r.reconcileBackupVersion(ctx, cr)
-			if tt.wantErr != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.wantErr)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.ErrorContains(t, err, "find a pod to read the pbm-agent version")
 				return
 			}
 			require.NoError(t, err)

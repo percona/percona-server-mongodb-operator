@@ -65,26 +65,7 @@ func defaultRWConcern(cr *api.PerconaServerMongoDB) (string, string, int) {
 // replset is a PSA when it has exactly two data-bearing voters, one arbiter and
 // no non-voting member.
 func isUnsafePSA(cr *api.PerconaServerMongoDB, set *membergroup.Set) bool {
-	if !cr.Spec.Unsafe.ReplsetSize {
-		return false
-	}
-
-	if set.GetPolicy() == membergroup.PolicyImplicit {
-		mongod, ok := set.GetByName(naming.GroupMongod)
-		if !ok || mongod.Replicas != 2 {
-			return false
-		}
-		arbiter, ok := set.GetByName(naming.GroupArbiter)
-		if !ok || arbiter.Replicas != 1 {
-			return false
-		}
-		_, hasNonVoting := set.GetByName(naming.GroupNonVoting)
-		return !hasNonVoting
-	}
-
-	return set.GetDataBearingVoterCount() == 2 &&
-		set.GetArbiterMemberCount() == 1 &&
-		set.GetNonVotingMemberCount() == 0
+	return cr.Spec.Unsafe.ReplsetSize && set.IsPSA()
 }
 
 // PSA replsets need the explicit push since MongoDB's implicit default is w:1; user-set
@@ -102,7 +83,7 @@ func shouldSetDefaultRWConcern(cr *api.PerconaServerMongoDB, set *membergroup.Se
 
 	// Any arbiter in any group changes the implicit default write concern, so
 	// the explicit default has to be set before the topology change lands.
-	return set.GetArbiterMemberCount() > 0 || cr.Spec.DefaultRWConcern != nil
+	return set.ArbiterMemberCount() > 0 || cr.Spec.DefaultRWConcern != nil
 }
 
 // dnsResolver resolves hostnames to IP addresses. It is satisfied by
@@ -429,7 +410,7 @@ func (r *ReconcilePerconaServerMongoDB) getConfigMemberForPod(
 		return mongo.ConfigMember{}, errors.Wrapf(err, "get host for pod %s", pod.Name)
 	}
 
-	group, ok := set.GetByLabels(pod.Labels)
+	group, ok := set.ByLabels(pod.Labels)
 	if !ok {
 		return mongo.ConfigMember{}, errors.Errorf(
 			"pod %s belongs to no declared member group (component %q) in replset %s",
@@ -442,8 +423,8 @@ func (r *ReconcilePerconaServerMongoDB) getConfigMemberForPod(
 		// Always true. buildIndexes is not exposed (D4) and the operator has
 		// always written true for every member.
 		BuildIndexes: true,
-		Priority:     group.Member.Priority,
-		Votes:        group.Member.Votes,
+		Priority:     int(group.Member.Priority),
+		Votes:        int(group.Member.Votes),
 		Hidden:       group.Member.Hidden,
 		ArbiterOnly:  group.Member.ArbiterOnly,
 	}
@@ -465,8 +446,8 @@ func (r *ReconcilePerconaServerMongoDB) getConfigMemberForPod(
 		identityTags["zone"] = nodeLabels[corev1.LabelTopologyZone]
 	}
 
-	if set.GetPolicy() == membergroup.PolicyImplicit {
-		return r.setImplicitMemberConfig(member, group, rs, overrides, identityTags), nil
+	if set.ImplicitVotes() {
+		return setImplicitMemberConfig(member, group, rs, overrides, identityTags), nil
 	}
 
 	if !member.ArbiterOnly {
@@ -495,7 +476,7 @@ func (r *ReconcilePerconaServerMongoDB) getConfigMemberForPod(
 
 // setImplicitMemberConfig is used when member config is inferred implicitly,
 // i.e, when using the base replset and hidden, non-voting, or arbiter blocks (and not using []instances)
-func (r *ReconcilePerconaServerMongoDB) setImplicitMemberConfig(
+func setImplicitMemberConfig(
 	member mongo.ConfigMember,
 	group membergroup.Group,
 	rs *api.ReplsetSpec,
@@ -529,14 +510,14 @@ func (r *ReconcilePerconaServerMongoDB) setImplicitMemberConfig(
 	}
 
 	switch group.Name {
-	case naming.GroupArbiter:
+	case api.ReservedGroupArbiter:
 		member.ArbiterOnly = true
 		member.Priority = 0
-	case naming.GroupNonVoting:
+	case api.ReservedGroupNonVoting:
 		member.Tags = util.MapMerge(mongo.ReplsetTags{naming.ComponentNonVoting: "true"}, tags)
 		member.Priority = 0
 		member.Votes = 0
-	case naming.GroupHidden:
+	case api.ReservedGroupHidden:
 		member.Hidden = true
 		member.Tags = util.MapMerge(mongo.ReplsetTags{naming.ComponentHidden: "true"}, tags)
 		member.Priority = 0
@@ -736,10 +717,10 @@ const stepDownSeconds = 60
 // on the desired members and writes the config back if anything changed.
 //
 // The two topology policies converge differently:
-//   - PolicyImplicit derives votes and priorities from the members themselves
-//     via UpdateVotes, which also changes at most one member's votes per call.
-//   - PolicyExplicit applies what the user declared per member group through
-//     ApplyMemberConfig, which changes at most one member's votes per call.
+//   - Implicit votes: UpdateVotes derives votes and priorities from the members
+//     themselves, and changes at most one member's votes per call.
+//   - Explicit votes: ApplyMemberConfig applies what the user declared per member group,
+//     and changes at most one member's votes per call.
 //
 // It reports pending when another voting change is still outstanding: the
 // caller must stop and let the next reconciliation re-read the live config and
@@ -754,9 +735,9 @@ func applyMemberConfig(
 	primaryHost string,
 ) (bool, error) {
 	log := logf.FromContext(ctx)
-	rsName := set.GetReplsetName()
+	rsName := set.ReplsetName()
 
-	if set.GetPolicy() == membergroup.PolicyImplicit {
+	if set.ImplicitVotes() {
 		changed, pending := cnf.Members.UpdateVotes(ctx, members, unsafePSA, primaryHost)
 		if !changed {
 			return pending, nil
@@ -1207,7 +1188,7 @@ func (r *ReconcilePerconaServerMongoDB) handleReplicaSetNoPrimary(
 	set *membergroup.Set,
 	pods []corev1.Pod,
 ) error {
-	pod, _, err := r.getEligibleMemberPod(ctx, cr, replset, set, IsReadyDataBearingPod)
+	pod, _, err := r.getEligibleMemberPod(ctx, cr, replset, set.All(), isReadyDataBearingPod)
 	if err != nil {
 		return errors.Wrap(err, "get a member to recover from")
 	}
@@ -1578,7 +1559,7 @@ func (r *ReconcilePerconaServerMongoDB) createOrUpdateSystemUsers(ctx context.Co
 }
 
 func (r *ReconcilePerconaServerMongoDB) physicalRestoreInProgress(ctx context.Context, cr *api.PerconaServerMongoDB, set *membergroup.Set) (bool, error) {
-	for _, stsName := range set.GetStatefulSetNames() {
+	for _, stsName := range set.StatefulSetNames() {
 		sts := appsv1.StatefulSet{}
 		nn := types.NamespacedName{Name: stsName, Namespace: cr.Namespace}
 		if err := r.client.Get(ctx, nn, &sts); err != nil {
@@ -1617,36 +1598,24 @@ func (r *ReconcilePerconaServerMongoDB) bootstrapPod(
 	rs *api.ReplsetSpec,
 	set *membergroup.Set,
 ) (*corev1.Pod, *membergroup.Group, error) {
-	eligible := set.GetPrimaryEligible()
+	eligible := set.PrimaryEligible()
 	if len(eligible) == 0 {
 		return nil, nil, errors.Errorf(
 			"replset %s has no primary-eligible member group", rs.Name)
 	}
 
 	// Highest configured priority first, then by name for a stable choice.
-	sort.SliceStable(eligible, func(i, j int) bool {
-		if eligible[i].Member.Priority != eligible[j].Member.Priority {
-			return eligible[i].Member.Priority > eligible[j].Member.Priority
-		}
-		return eligible[i].Name < eligible[j].Name
+	slices.SortFunc(eligible, func(a, b membergroup.Group) int {
+		return cmp.Or(cmp.Compare(b.Member.Priority, a.Member.Priority), strings.Compare(a.Name, b.Name))
 	})
 
-	for _, group := range eligible {
-		pods, err := psmdb.GetGroupPods(ctx, r.client, cr, rs, group)
-		if err != nil {
-			return nil, nil, err
-		}
-		for i := range pods.Items {
-			pod := &pods.Items[i]
-			if ordinal, ok := naming.PodOrdinal(pod.Name); !ok || ordinal >= int(group.Replicas) {
-				continue
-			}
-			if k8s.IsContainerAndPodRunning(*pod, group.ContainerName) && isPodReady(*pod) {
-				return pod, &group, nil
-			}
-		}
+	pod, group, err := r.getEligibleMemberPod(ctx, cr, rs, eligible,
+		func(group membergroup.Group, pod *corev1.Pod) bool {
+			return k8s.IsContainerAndPodRunning(*pod, group.ContainerName) && isPodReady(*pod)
+		})
+	if errors.Is(err, errNoEligibleMemberPod) {
+		return nil, nil, errors.Wrapf(errNoRunningMongodContainers,
+			"replset %s has no ready primary-eligible member pod", rs.Name)
 	}
-
-	return nil, nil, errors.Wrapf(errNoRunningMongodContainers,
-		"replset %s has no ready primary-eligible member pod", rs.Name)
+	return pod, group, err
 }

@@ -66,7 +66,7 @@ func TestGetMemberStatefulsets(t *testing.T) {
 	require.NoError(t, err)
 
 	objs := []client.Object{cr}
-	for _, g := range set.GetAll() {
+	for _, g := range set.All() {
 		sts := groupSTS(cr, rs, g, g.Replicas, g.Replicas)
 		objs = append(objs, sts)
 	}
@@ -113,7 +113,7 @@ func TestGetShardsWithWorkloads(t *testing.T) {
 			require.Greater(t, set.Len(), 1, "a shard needs several groups for the dedup to mean anything")
 		}
 
-		for _, g := range set.GetAll() {
+		for _, g := range set.All() {
 			objs = append(objs, groupSTS(cr, rs, g, g.Replicas, g.Replicas))
 		}
 	}
@@ -145,7 +145,7 @@ func TestGetEligibleMemberPod(t *testing.T) {
 	require.NoError(t, err)
 
 	objs := []client.Object{cr}
-	for _, g := range set.GetAll() {
+	for _, g := range set.All() {
 		for i := range 3 { // one pod above each group's declared count
 			objs = append(objs, groupPod(cr, rs, g, i))
 		}
@@ -155,14 +155,14 @@ func TestGetEligibleMemberPod(t *testing.T) {
 	always := func(membergroup.Group, *corev1.Pod) bool { return true }
 
 	t.Run("groups are walked in set order", func(t *testing.T) {
-		pod, group, err := r.getEligibleMemberPod(ctx, cr, rs, set, always)
+		pod, group, err := r.getEligibleMemberPod(ctx, cr, rs, set.All(), always)
 		require.NoError(t, err)
 		assert.Equal(t, "analytics", group.Name)
 		assert.Equal(t, "gt-cr-rs0-analytics-0", pod.Name)
 	})
 
 	t.Run("the predicate decides", func(t *testing.T) {
-		pod, group, err := r.getEligibleMemberPod(ctx, cr, rs, set,
+		pod, group, err := r.getEligibleMemberPod(ctx, cr, rs, set.All(),
 			func(g membergroup.Group, _ *corev1.Pod) bool { return g.Name == "mongod" })
 		require.NoError(t, err)
 		assert.Equal(t, "mongod", group.Name)
@@ -170,26 +170,23 @@ func TestGetEligibleMemberPod(t *testing.T) {
 	})
 
 	t.Run("a group scaled to zero yields nothing", func(t *testing.T) {
-		_, _, err := r.getEligibleMemberPod(ctx, cr, rs, set,
+		_, _, err := r.getEligibleMemberPod(ctx, cr, rs, set.All(),
 			func(g membergroup.Group, _ *corev1.Pod) bool { return g.Name == "empty" })
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no eligible member pod")
+		require.ErrorIs(t, err, errNoEligibleMemberPod)
 	})
 
 	t.Run("pods above the declared count are skipped", func(t *testing.T) {
-		_, _, err := r.getEligibleMemberPod(ctx, cr, rs, set,
+		_, _, err := r.getEligibleMemberPod(ctx, cr, rs, set.All(),
 			func(_ membergroup.Group, p *corev1.Pod) bool {
 				return p.Name == "gt-cr-rs0-2" || p.Name == "gt-cr-rs0-analytics-2"
 			})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no eligible member pod")
+		require.ErrorIs(t, err, errNoEligibleMemberPod)
 	})
 
 	t.Run("nothing matches", func(t *testing.T) {
-		_, _, err := r.getEligibleMemberPod(ctx, cr, rs, set,
+		_, _, err := r.getEligibleMemberPod(ctx, cr, rs, set.All(),
 			func(membergroup.Group, *corev1.Pod) bool { return false })
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no eligible member pod")
+		require.ErrorIs(t, err, errNoEligibleMemberPod)
 	})
 }
 
@@ -206,21 +203,21 @@ func TestIsReadyDataBearingPod(t *testing.T) {
 	arb := resolveGroup(t, cr, rs, "arb")
 
 	t.Run("a ready data-bearing pod", func(t *testing.T) {
-		assert.True(t, IsReadyDataBearingPod(mongod, groupPod(cr, rs, mongod, 0)))
+		assert.True(t, isReadyDataBearingPod(mongod, groupPod(cr, rs, mongod, 0)))
 	})
 
 	t.Run("an arbiter is never eligible, ready or not", func(t *testing.T) {
-		assert.False(t, IsReadyDataBearingPod(arb, groupPod(cr, rs, arb, 0)))
+		assert.False(t, isReadyDataBearingPod(arb, groupPod(cr, rs, arb, 0)))
 	})
 
 	t.Run("a pod that is not ready", func(t *testing.T) {
-		assert.False(t, IsReadyDataBearingPod(mongod, notReady(groupPod(cr, rs, mongod, 0))))
+		assert.False(t, isReadyDataBearingPod(mongod, notReady(groupPod(cr, rs, mongod, 0))))
 	})
 
 	t.Run("the group's container is not the one running", func(t *testing.T) {
 		pod := groupPod(cr, rs, mongod, 0)
 		pod.Status.ContainerStatuses[0].Name = "something-else"
-		assert.False(t, IsReadyDataBearingPod(mongod, pod))
+		assert.False(t, isReadyDataBearingPod(mongod, pod))
 	})
 }
 

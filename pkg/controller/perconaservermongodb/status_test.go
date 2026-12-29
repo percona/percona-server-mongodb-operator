@@ -823,7 +823,7 @@ func TestIsAwaitingSmartUpdate(t *testing.T) {
 	// group is enumerated before the present one.
 	instSet, err := membergroup.Resolve(instCR, instRS)
 	require.NoError(t, err)
-	require.Equal(t, []string{instHot.STSName, instMongod.STSName}, instSet.GetStatefulSetNames())
+	require.Equal(t, []string{instHot.STSName, instMongod.STSName}, instSet.StatefulSetNames())
 
 	unsharded, err := readDefaultCR("psmdb-unsharded", "psmdb")
 	require.NoError(t, err)
@@ -831,7 +831,7 @@ func TestIsAwaitingSmartUpdate(t *testing.T) {
 	require.NoError(t, unsharded.CheckNSetDefaults(ctx, version.PlatformKubernetes))
 	unsharded.Spec.Sharding.Enabled = false
 	unshardedCfg := unsharded.Spec.Sharding.ConfigsvrReplSet
-	unshardedCfgGroup := resolveGroup(t, unsharded, unshardedCfg, naming.GroupMongod)
+	unshardedCfgGroup := resolveGroup(t, unsharded, unshardedCfg, api.ReservedGroupMongod)
 
 	testCases := []struct {
 		desc     string

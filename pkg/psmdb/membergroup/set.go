@@ -7,28 +7,22 @@ import (
 
 // Set is the ordered, validated set of groups for one replica set.
 type Set struct {
-	policy      Policy
+	implicit    bool
 	rsName      string
 	groups      []Group
 	byName      map[string]int
 	byComponent map[string]int
 }
 
-func (s *Set) GetPolicy() Policy      { return s.policy }
-func (s *Set) GetReplsetName() string { return s.rsName }
-func (s *Set) Len() int               { return len(s.groups) }
+func (s *Set) ImplicitVotes() bool { return s.implicit }
 
-func (s *Set) GetAll() []Group { return s.groups }
+func (s *Set) ReplsetName() string { return s.rsName }
 
-func (s *Set) GetNames() []string {
-	names := make([]string, 0, len(s.groups))
-	for i := range s.groups {
-		names = append(names, s.groups[i].Name)
-	}
-	return names
-}
+func (s *Set) Len() int { return len(s.groups) }
 
-func (s *Set) GetStatefulSetNames() []string {
+func (s *Set) All() []Group { return s.groups }
+
+func (s *Set) StatefulSetNames() []string {
 	names := make([]string, 0, len(s.groups))
 	for i := range s.groups {
 		names = append(names, s.groups[i].STSName)
@@ -36,19 +30,17 @@ func (s *Set) GetStatefulSetNames() []string {
 	return names
 }
 
-// GetDataBearingStatefulSetNames returns the StatefulSet names of the groups
+// DataBearingStatefulSetNames returns the StatefulSet names of the groups
 // that hold data, which are the only ones with PVCs.
-func (s *Set) GetDataBearingStatefulSetNames() []string {
-	out := make([]string, 0, len(s.groups))
-	for i := range s.groups {
-		if s.groups[i].DataBearing {
-			out = append(out, s.groups[i].STSName)
-		}
+func (s *Set) DataBearingStatefulSetNames() []string {
+	var names []string
+	for _, g := range s.DataBearing() {
+		names = append(names, g.STSName)
 	}
-	return out
+	return names
 }
 
-func (s *Set) GetByName(name string) (Group, bool) {
+func (s *Set) ByName(name string) (Group, bool) {
 	i, ok := s.byName[name]
 	if !ok {
 		return Group{}, false
@@ -56,7 +48,7 @@ func (s *Set) GetByName(name string) (Group, bool) {
 	return s.groups[i], true
 }
 
-func (s *Set) GetByComponent(component string) (Group, bool) {
+func (s *Set) ByComponent(component string) (Group, bool) {
 	i, ok := s.byComponent[component]
 	if !ok {
 		return Group{}, false
@@ -64,107 +56,87 @@ func (s *Set) GetByComponent(component string) (Group, bool) {
 	return s.groups[i], true
 }
 
-func (s *Set) GetByLabels(ls map[string]string) (Group, bool) {
-	component, ok := ls[naming.LabelKubernetesComponent]
-	if !ok || component == "" {
-		return Group{}, false
-	}
-	return s.GetByComponent(component)
+func (s *Set) ByLabels(ls map[string]string) (Group, bool) {
+	return s.ByComponent(ls[naming.LabelKubernetesComponent])
 }
 
-func (s *Set) GetDataBearing() []Group {
-	out := make([]Group, 0, len(s.groups))
-	for i := range s.groups {
-		if s.groups[i].DataBearing {
-			out = append(out, s.groups[i])
-		}
-	}
-	return out
+func (s *Set) DataBearing() []Group {
+	return s.filter((*Group).DataBearing)
 }
 
 // PrimaryEligible returns the groups whose configuration permits an election
 // and that have at least one member.
 // To be used only as a filter.
-func (s *Set) GetPrimaryEligible() []Group {
-	out := make([]Group, 0, len(s.groups))
+func (s *Set) PrimaryEligible() []Group {
+	return s.filter(func(g *Group) bool { return g.Replicas > 0 && g.PrimaryEligible() })
+}
+
+func (s *Set) MemberCount() int32 {
+	return s.count(func(*Group) bool { return true })
+}
+
+// DataBearingMemberCount counts the members that hold data, voting or not.
+func (s *Set) DataBearingMemberCount() int32 {
+	return s.count((*Group).DataBearing)
+}
+
+func (s *Set) VoterCount() int32 {
+	return s.count(func(g *Group) bool { return g.Member.Votes > 0 })
+}
+
+// PrimaryEligibleMemberCount counts the members whose configuration permits
+// an election.
+func (s *Set) PrimaryEligibleMemberCount() int32 {
+	return s.count((*Group).PrimaryEligible)
+}
+
+func (s *Set) DataBearingVoterCount() int32 {
+	return s.count(func(g *Group) bool { return g.DataBearing() && g.Member.Votes > 0 })
+}
+
+func (s *Set) ArbiterMemberCount() int32 {
+	return s.count(func(g *Group) bool { return g.Member.ArbiterOnly })
+}
+
+func (s *Set) nonVotingMemberCount() int32 {
+	return s.count(func(g *Group) bool { return g.DataBearing() && g.Member.Votes == 0 })
+}
+
+func (s *Set) filter(keep func(*Group) bool) []Group {
+	var out []Group
 	for i := range s.groups {
-		if s.groups[i].PrimaryEligible && s.groups[i].Replicas > 0 {
+		if keep(&s.groups[i]) {
 			out = append(out, s.groups[i])
 		}
 	}
 	return out
 }
 
-// GetPrimaryEligibleMemberCount counts the members whose configuration permits
-// an election.
-func (s *Set) GetPrimaryEligibleMemberCount() int32 {
-	var n int32
-	for _, g := range s.GetPrimaryEligible() {
-		n += g.Replicas
-	}
-	return n
-}
-
-func (s *Set) GetTotalMemberCount() int32 {
+func (s *Set) count(match func(*Group) bool) int32 {
 	var n int32
 	for i := range s.groups {
-		n += s.groups[i].Replicas
-	}
-	return n
-}
-
-func (s *Set) GetVoterCount() int32 {
-	var n int32
-	for i := range s.groups {
-		if s.groups[i].Member.Votes > 0 {
+		if match(&s.groups[i]) {
 			n += s.groups[i].Replicas
 		}
 	}
 	return n
 }
 
-func (s *Set) GetDataBearingVoterCount() int32 {
-	var n int32
-	for i := range s.groups {
-		g := &s.groups[i]
-		if g.DataBearing && g.Member.Votes > 0 {
-			n += g.Replicas
+func (s *Set) IsPSA() bool {
+	if s.implicit {
+		mongod, ok := s.ByName(api.ReservedGroupMongod)
+		if !ok || mongod.Replicas != 2 {
+			return false
 		}
-	}
-	return n
-}
-
-// GetDataBearingMemberCount counts the members that hold data, voting or not.
-func (s *Set) GetDataBearingMemberCount() int32 {
-	var n int32
-	for i := range s.groups {
-		if s.groups[i].DataBearing {
-			n += s.groups[i].Replicas
+		arbiter, ok := s.ByName(api.ReservedGroupArbiter)
+		if !ok || arbiter.Replicas != 1 {
+			return false
 		}
+		_, hasNonVoting := s.ByName(api.ReservedGroupNonVoting)
+		return !hasNonVoting
 	}
-	return n
-}
 
-func (s *Set) GetArbiterMemberCount() int32 {
-	var n int32
-	for i := range s.groups {
-		if s.groups[i].Member.ArbiterOnly {
-			n += s.groups[i].Replicas
-		}
-	}
-	return n
-}
-
-func (s *Set) GetNonVotingMemberCount() int32 {
-	var n int32
-	for i := range s.groups {
-		if s.groups[i].Member.Votes == 0 && !s.groups[i].Member.ArbiterOnly {
-			n += s.groups[i].Replicas
-		}
-	}
-	return n
-}
-
-func (s *Set) GetTotalMemberCountWithExternal(rs *api.ReplsetSpec) int32 {
-	return s.GetTotalMemberCount() + int32(len(rs.ExternalNodes))
+	return s.DataBearingVoterCount() == 2 &&
+		s.ArbiterMemberCount() == 1 &&
+		s.nonVotingMemberCount() == 0
 }

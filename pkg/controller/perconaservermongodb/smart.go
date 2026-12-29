@@ -176,7 +176,7 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 			return err
 		}
 
-		if group.DataBearing {
+		if group.DataBearing() {
 			isPrimary, err := r.isPodPrimary(ctx, cr, pod, replset)
 			if err != nil {
 				return errors.Wrap(err, "is pod primary")
@@ -239,7 +239,7 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 		// Only ask a group that can hold data. An arbiter is never the primary,
 		// and replicates no admin database for the probe to authenticate
 		// against, so asking fails rather than answers.
-		if group.DataBearing {
+		if group.DataBearing() {
 			isPrimary, err := r.isPodPrimary(ctx, cr, pod, replset)
 			if err != nil {
 				return errors.Wrap(err, "is pod primary")
@@ -307,7 +307,7 @@ func (r *ReconcilePerconaServerMongoDB) unavailableVoters(
 	set *membergroup.Set,
 ) (map[string]int32, error) {
 	unavailable := make(map[string]int32)
-	for _, group := range set.GetAll() {
+	for _, group := range set.All() {
 		// TODO: read the voter count from live replicaset.
 		// During a votes 1→0 transition, an unavailable member is skipped here even though
 		// it still votes in the live replica set, allowing SmartUpdate to delete another voter and
@@ -348,13 +348,13 @@ func canRestartMember(set *membergroup.Set, group membergroup.Group, unavailable
 		return false
 	}
 
-	voters := min(set.GetVoterCount(), mongo.MaxVotingMembers)
+	voters := min(set.VoterCount(), mongo.MaxVotingMembers)
 
-	left := voters - set.GetArbiterMemberCount()
-	for _, g := range set.GetDataBearing() {
+	left := voters - set.ArbiterMemberCount()
+	for _, g := range set.DataBearing() {
 		left -= unavailable[g.Name]
 	}
-	if group.DataBearing {
+	if group.DataBearing() {
 		left--
 	}
 
@@ -372,7 +372,7 @@ func (r *ReconcilePerconaServerMongoDB) unavailableVoterPods(
 	unavailable map[string]int32,
 ) ([]string, error) {
 	var names []string
-	for _, group := range set.GetAll() {
+	for _, group := range set.All() {
 		if unavailable[group.Name] == 0 {
 			continue
 		}
@@ -400,7 +400,7 @@ func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(
 	log := logf.FromContext(ctx)
 
 	// With no other member to take over, an unforced step-down can only fail.
-	forceStepDown := set.GetPrimaryEligibleMemberCount() == 1
+	forceStepDown := set.PrimaryEligibleMemberCount() == 1
 	log.Info("doing step down...", "force", forceStepDown)
 
 	client, err := r.mongoClientWithRole(ctx, cr, replset, api.RoleClusterAdmin)
@@ -889,8 +889,8 @@ func (r *ReconcilePerconaServerMongoDB) waitPodRestart(ctx context.Context, cr *
 
 // isArbiterPod returns true if the pod contains an arbiter container
 func isArbiterPod(pod *corev1.Pod, set *membergroup.Set) bool {
-	if group, ok := set.GetByLabels(pod.Labels); ok {
-		return !group.DataBearing
+	if group, ok := set.ByLabels(pod.Labels); ok {
+		return !group.DataBearing()
 	}
 
 	for i := range pod.Spec.Containers {

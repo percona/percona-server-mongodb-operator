@@ -157,9 +157,11 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 	configName := group.ConfigName
 	logCollectionConfigName := logcollector.ConfigMapName(cr.Name)
 
-	// vpaKey is the status.vpaStatus key for this group, empty when VPA does
-	// not manage it (arbiters have no VPA configuration).
-	vpaKey := naming.GroupVPAStatusKey(cr, group.STSName, group.DataBearing)
+	// Arbiters have no VPA configuration, so they get no status key.
+	vpaKey := ""
+	if group.DataBearing() {
+		vpaKey = naming.GroupVPAStatusKey(cr, group.STSName)
+	}
 
 	logPVC := group.LogStorage
 	logVol := config.MongodLogVolume()
@@ -380,7 +382,7 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 		)
 	}
 
-	if !group.DataBearing {
+	if !group.DataBearing() {
 		volumes = append(
 			volumes,
 			[]corev1.Volume{
@@ -477,7 +479,7 @@ func StatefulSpec(ctx context.Context, cr *api.PerconaServerMongoDB, replset *ap
 	if cr.CompareVersion("1.22.0") >= 0 && multiAZ.HookScript.Specified() {
 		name := multiAZ.HookScript.ConfigMapRef.Name
 		if name == "" {
-			name = naming.GroupHookScriptConfigMapName(cr, replset, group.Component)
+			name = naming.HookScriptConfigMapName(cr, replset, group.Component)
 		}
 		volumes = append(volumes, corev1.Volume{
 			Name: config.HookscriptVolClaimName,

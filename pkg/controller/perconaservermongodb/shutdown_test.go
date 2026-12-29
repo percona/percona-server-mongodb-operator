@@ -249,7 +249,7 @@ func TestShutdownTarget(t *testing.T) {
 			// setPrimary reaches the replica set's pods through
 			// GetOutdatedRSPods, which enumerates StatefulSets first. Without
 			// them a step-down silently finds no candidates.
-			for _, g := range set.GetAll() {
+			for _, g := range set.All() {
 				objs = append(objs, groupSTS(cr, rs, g, g.Replicas, g.Replicas))
 			}
 			for _, p := range tt.pods {
@@ -289,77 +289,6 @@ func TestShutdownTarget(t *testing.T) {
 	}
 }
 
-func TestApplyShutdownTarget(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		rs     *api.ReplsetSpec
-		target map[string]int32
-		assert func(t *testing.T, rs *api.ReplsetSpec)
-	}{
-		{
-			name: "legacy, every role zeroed",
-			rs: &api.ReplsetSpec{Name: "rs0", Size: new(int32(3)),
-				Arbiter:   api.Arbiter{Enabled: true, Size: 1},
-				NonVoting: api.NonVotingSpec{Enabled: true, Size: 2},
-				Hidden:    api.HiddenSpec{Enabled: true, Size: 1}},
-			target: map[string]int32{"mongod": 0, "arbiter": 0, "nonVoting": 0, "hidden": 0},
-			assert: func(t *testing.T, rs *api.ReplsetSpec) {
-				assert.Equal(t, int32(0), rs.GetMongodSize())
-				assert.Equal(t, int32(0), rs.Arbiter.Size)
-				assert.Equal(t, int32(0), rs.NonVoting.Size)
-				assert.Equal(t, int32(0), rs.Hidden.Size)
-			},
-		},
-		{
-			name: "legacy, a partial target leaves the rest alone",
-			rs: &api.ReplsetSpec{Name: "rs0", Size: new(int32(3)),
-				Arbiter:   api.Arbiter{Enabled: true, Size: 1},
-				NonVoting: api.NonVotingSpec{Enabled: true, Size: 2},
-				Hidden:    api.HiddenSpec{Enabled: true, Size: 1}},
-			target: map[string]int32{"mongod": 2},
-			assert: func(t *testing.T, rs *api.ReplsetSpec) {
-				assert.Equal(t, int32(2), rs.GetMongodSize())
-				assert.Equal(t, int32(1), rs.Arbiter.Size)
-				assert.Equal(t, int32(2), rs.NonVoting.Size)
-				assert.Equal(t, int32(1), rs.Hidden.Size)
-			},
-		},
-		{
-			name: "instances",
-			rs: &api.ReplsetSpec{Name: "rs0", Instances: []api.InstanceSpec{
-				{Name: "hot", Replicas: 3}, {Name: "cold", Replicas: 1}}},
-			target: map[string]int32{"hot": 1},
-			assert: func(t *testing.T, rs *api.ReplsetSpec) {
-				assert.Equal(t, int32(1), rs.Instance("hot").Replicas)
-				assert.Equal(t, int32(1), rs.Instance("cold").Replicas)
-			},
-		},
-		{
-			name: "instances, an unknown group name is ignored",
-			rs: &api.ReplsetSpec{Name: "rs0", Instances: []api.InstanceSpec{
-				{Name: "hot", Replicas: 3}}},
-			target: map[string]int32{"gone": 0},
-			assert: func(t *testing.T, rs *api.ReplsetSpec) {
-				assert.Equal(t, int32(3), rs.Instance("hot").Replicas)
-			},
-		},
-		{
-			name:   "legacy, an unknown group name is ignored",
-			rs:     &api.ReplsetSpec{Name: "rs0", Size: new(int32(3))},
-			target: map[string]int32{"hot": 0},
-			assert: func(t *testing.T, rs *api.ReplsetSpec) {
-				assert.Equal(t, int32(3), rs.GetMongodSize())
-			},
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			r := &ReconcilePerconaServerMongoDB{}
-			r.applyShutdownTarget(tt.rs, tt.target)
-			tt.assert(t, tt.rs)
-		})
-	}
-}
-
 func TestDeleteReplset(t *testing.T) {
 	instances := []api.InstanceSpec{
 		{Name: "mongod", Replicas: 3, VolumeSpec: memberVol(),
@@ -377,7 +306,7 @@ func TestDeleteReplset(t *testing.T) {
 		require.NoError(t, err)
 
 		objs := []client.Object{cr}
-		for _, g := range set.GetAll() {
+		for _, g := range set.All() {
 			objs = append(objs, groupSTS(cr, rs, g, g.Replicas, g.Replicas))
 			for i := range int(g.Replicas) {
 				objs = append(objs, groupPod(cr, rs, g, i))

@@ -1,119 +1,81 @@
 package util
 
 import (
-	"strconv"
 	"testing"
 
-	appsv1 "k8s.io/api/apps/v1"
+	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
 )
 
-func TestSortPodsByOrdinalAsc(t *testing.T) {
-	ordinalPod := func(i int) corev1.Pod {
-		return corev1.Pod{
-			Name:   "pod-" + strconv.Itoa(i),
-			Labels: map[string]string{appsv1.PodIndexLabel: strconv.Itoa(i)},
-		}
-	}
-
-	testCases := []struct {
-		desc        string
-		pods        []corev1.Pod
-		expectedOrd []string
+func TestPodOrdinal(t *testing.T) {
+	tests := map[string]struct {
+		podName string
+		want    int
+		wantOK  bool
 	}{
-		{
-			desc: "ascending",
-			pods: []corev1.Pod{
-				ordinalPod(0),
-				ordinalPod(1),
-				ordinalPod(2),
-				ordinalPod(3),
-				ordinalPod(4),
-				ordinalPod(5),
-				ordinalPod(6),
-				ordinalPod(7),
-				ordinalPod(8),
-				ordinalPod(9),
-				ordinalPod(10),
-			},
-			expectedOrd: []string{
-				"pod-0",
-				"pod-1",
-				"pod-2",
-				"pod-3",
-				"pod-4",
-				"pod-5",
-				"pod-6",
-				"pod-7",
-				"pod-8",
-				"pod-9",
-				"pod-10",
-			},
-		},
+		"base":          {podName: "cluster1-rs0-0", want: 0, wantOK: true},
+		"double digit":  {podName: "cluster1-rs0-10", want: 10, wantOK: true},
+		"custom group":  {podName: "cluster1-rs0-hot-7", want: 7, wantOK: true},
+		"no ordinal":    {podName: "cluster1-rs0", want: -1},
+		"trailing dash": {podName: "cluster1-rs0-", want: -1},
+		"no dash":       {podName: "pod", want: -1},
+		"empty":         {podName: "", want: -1},
 	}
 
-	for _, tc := range testCases {
-		in := tc.pods
-		SortPodsByOrdinalAsc(in)
-		for i := range in {
-			if in[i].Name != tc.expectedOrd[i] {
-				t.Errorf("%s: expected pod at index %d to be %s, got %s", tc.desc, i, tc.expectedOrd[i], in[i].Name)
-			}
-		}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, ok := PodOrdinal(tt.podName)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.want, got)
+		})
 	}
 }
 
-func TestSortPodsByOrdinalDesc(t *testing.T) {
-	ordinalPod := func(i int) corev1.Pod {
-		return corev1.Pod{
-			Name:   "pod-" + strconv.Itoa(i),
-			Labels: map[string]string{appsv1.PodIndexLabel: strconv.Itoa(i)},
-		}
-	}
-
-	testCases := []struct {
-		desc        string
-		pods        []corev1.Pod
-		expectedOrd []string
+func TestSortPodsByOrdinal(t *testing.T) {
+	tests := map[string]struct {
+		in       []string
+		sort     func([]corev1.Pod)
+		wantPods []string
 	}{
-		{
-			desc: "descending",
-			pods: []corev1.Pod{
-				ordinalPod(0),
-				ordinalPod(1),
-				ordinalPod(2),
-				ordinalPod(3),
-				ordinalPod(4),
-				ordinalPod(5),
-				ordinalPod(6),
-				ordinalPod(7),
-				ordinalPod(8),
-				ordinalPod(9),
-				ordinalPod(10),
-			},
-			expectedOrd: []string{
-				"pod-10",
-				"pod-9",
-				"pod-8",
-				"pod-7",
-				"pod-6",
-				"pod-5",
-				"pod-4",
-				"pod-3",
-				"pod-2",
-				"pod-1",
-				"pod-0",
-			},
+		"ascending is numeric, not lexical": {
+			in:       []string{"rs0-10", "rs0-2", "rs0-0", "rs0-1"},
+			sort:     SortPodsByOrdinalAsc,
+			wantPods: []string{"rs0-0", "rs0-1", "rs0-2", "rs0-10"},
+		},
+		"descending is numeric, not lexical": {
+			in:       []string{"rs0-1", "rs0-10", "rs0-0", "rs0-2"},
+			sort:     SortPodsByOrdinalDesc,
+			wantPods: []string{"rs0-10", "rs0-2", "rs0-1", "rs0-0"},
+		},
+		"pods without an ordinal sort first ascending": {
+			in:       []string{"rs0-1", "rs0-x", "rs0-0"},
+			sort:     SortPodsByOrdinalAsc,
+			wantPods: []string{"rs0-x", "rs0-0", "rs0-1"},
+		},
+		"equal ordinals fall back to the name": {
+			in:       []string{"rs0-hot-0", "rs0-cold-0", "rs0-1"},
+			sort:     SortPodsByOrdinalAsc,
+			wantPods: []string{"rs0-cold-0", "rs0-hot-0", "rs0-1"},
+		},
+		"empty": {
+			sort: SortPodsByOrdinalAsc,
 		},
 	}
 
-	for _, tc := range testCases {
-		in := tc.pods
-		SortPodsByOrdinalDesc(in)
-		for i := range in {
-			if in[i].Name != tc.expectedOrd[i] {
-				t.Errorf("%s: expected pod at index %d to be %s, got %s", tc.desc, i, tc.expectedOrd[i], in[i].Name)
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			var pods []corev1.Pod
+			for _, n := range tt.in {
+				pods = append(pods, corev1.Pod{Name: n})
 			}
-		}
+
+			tt.sort(pods)
+
+			var got []string
+			for i := range pods {
+				got = append(got, pods[i].Name)
+			}
+			assert.Equal(t, tt.wantPods, got)
+		})
 	}
 }

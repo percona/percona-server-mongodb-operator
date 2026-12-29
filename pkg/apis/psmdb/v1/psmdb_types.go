@@ -561,7 +561,7 @@ type MultiAZ struct {
 	SidecarPVCs    []corev1.PersistentVolumeClaim `json:"sidecarPVCs,omitempty"`
 }
 
-func (hs HookScriptSpec) IsEmpty() bool {
+func (hs HookScriptSpec) isEmpty() bool {
 	return hs.Script == "" && hs.ConfigMapRef.Name == ""
 }
 
@@ -1120,8 +1120,8 @@ func (r ReplsetSpec) GetMongodSize() int32 {
 	return *r.Size
 }
 
-// SetMongodSize sets the base mongod group's member count.
-func (r *ReplsetSpec) SetMongodSize(size int32) {
+// setMongodSize sets the base mongod group's member count.
+func (r *ReplsetSpec) setMongodSize(size int32) {
 	r.Size = &size
 }
 

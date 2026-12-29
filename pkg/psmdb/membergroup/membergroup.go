@@ -5,41 +5,14 @@ import (
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
+	"github.com/percona/percona-server-mongodb-operator/pkg/util"
 )
-
-// Policy is the replicaset-level vote-management policy.
-type Policy string
-
-const (
-	// PolicyImplicit is used when a replica-set is configured without instances[].
-	PolicyImplicit Policy = "implicit"
-	// PolicyExplicit is used when a replica-set is configured with instances[].
-	PolicyExplicit Policy = "explicit"
-)
-
-// MemberConfig is the rs.conf() member document a group contributes, with every value resolved.
-type MemberConfig struct {
-	Priority    int
-	Votes       int
-	Hidden      bool
-	ArbiterOnly bool
-	Tags        map[string]string
-}
-
-type SourceRef struct {
-	ReplsetName string
-	// InstanceName is the instances[] entry that owns the group; empty in legacy mode.
-	InstanceName string
-	// LegacyRole names the legacy block that owns the group in legacy mode:
-	// "" for the base replica set, or "arbiter" / "nonvoting" / "hidden".
-	LegacyRole string
-}
 
 // Group is a resolved, self-contained description of one group of members.
 type Group struct {
 	Name          string
+	Replset       string
 	Component     string
-	ClusterRole   api.ClusterRole
 	STSName       string
 	ContainerName string
 	ConfigName    string
@@ -76,22 +49,7 @@ type Group struct {
 	JournalStorage *api.PVCSpec
 
 	// MongoDB configuration
-	Member MemberConfig
-
-	// Capabilities
-
-	// DataBearing is false only for arbiters: they use an emptyDir for the
-	// mongod data path and get no operator-managed PBM, PMM or log-collector
-	// containers.
-	DataBearing bool
-	// PrimaryEligible is a configuration filter, not the final word. A per-pod
-	// priority override or a primaryPreferTagSelector match can change a
-	// particular member's eligibility, and an observed primary can stay primary
-	// while its desired settings change. Use the final per-pod member settings
-	// for eligibility and live replica set status for transition decisions.
-	PrimaryEligible bool
-
-	Source SourceRef
+	Member api.MemberSettings
 }
 
 // DesiredPodNames returns the pod names for ordinals [0, Replicas).
@@ -103,7 +61,30 @@ func (g *Group) DesiredPodNames(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpe
 	return names
 }
 
-// OwnsPod reports whether the pod belongs to this group.
-func (g *Group) OwnsPod(pod *corev1.Pod) bool {
-	return pod.Labels[naming.LabelKubernetesComponent] == g.Component
+// DataBearing reports whether the group's members hold data. Arbiters use an
+// emptyDir for the mongod data path and get no PBM, PMM or log-collector containers.
+func (g *Group) DataBearing() bool {
+	return !g.Member.ArbiterOnly
+}
+
+// PrimaryEligible reports whether the group's configuration permits its
+// members to become primary. Per-pod overrides can still change a member's
+// eligibility, so use it only as a filter.
+func (g *Group) PrimaryEligible() bool {
+	return g.Member.Electable()
+}
+
+// DesiredPods keeps the pods whose ordinal is inside [0, Replicas).
+//
+// We can't use sts.Spec.Replicas because it can differ from the desired count
+// during a resize. Including a pod that is about to be deleted would insert it
+// into the replSetReconfig call in updateConfigMembers.
+func (g *Group) DesiredPods(pods []corev1.Pod) []corev1.Pod {
+	kept := make([]corev1.Pod, 0, len(pods))
+	for i := range pods {
+		if ordinal, ok := util.PodOrdinal(pods[i].Name); ok && ordinal < int(g.Replicas) {
+			kept = append(kept, pods[i])
+		}
+	}
+	return kept
 }

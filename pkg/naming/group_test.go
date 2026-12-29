@@ -9,110 +9,133 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 )
 
-func testCR() (*api.PerconaServerMongoDB, *api.ReplsetSpec) {
-	cr := &api.PerconaServerMongoDB{
-		Name: "cluster1", Namespace: "psmdb",
-	}
-	return cr, &api.ReplsetSpec{Name: "rs0"}
-}
+func TestGroupIdentity(t *testing.T) {
+	cr := &api.PerconaServerMongoDB{Name: "cluster1", Namespace: "psmdb"}
+	legacy := &api.ReplsetSpec{Name: "rs0"}
 
-// Every reserved group must derive exactly what the legacy helpers derive.
-// This is the migration identity contract; if it breaks, a format-only
-// conversion renames workloads.
-func TestReservedGroupIdentityMatchesLegacyHelpers(t *testing.T) {
-	cr, rs := testCR()
-
-	tests := []struct {
-		group     string
-		sts       string
-		component string
-		container string
-		configMap string
-	}{
-		{naming.GroupMongod, naming.MongodStatefulSetName(cr, rs), naming.ComponentMongod,
-			naming.ContainerMongod, naming.MongodCustomConfigName(cr, rs)},
-		{naming.GroupNonVoting, naming.NonVotingStatefulSetName(cr, rs), naming.ComponentNonVoting,
-			naming.ContainerNonVoting, naming.NonVotingConfigMapName(cr, rs)},
-		{naming.GroupHidden, naming.HiddenStatefulSetName(cr, rs), naming.ComponentHidden,
-			naming.ContainerHidden, naming.HiddenConfigMapName(cr, rs)},
-		{naming.GroupArbiter, naming.ArbiterStatefulSetName(cr, rs), naming.ComponentArbiter,
-			naming.ContainerArbiter, naming.MongodCustomConfigName(cr, rs)},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.group, func(t *testing.T) {
-			assert.Equal(t, tt.sts, naming.GroupStatefulSetName(cr, rs, tt.group))
-			assert.Equal(t, tt.component, naming.GroupComponent(tt.group))
-			assert.Equal(t, tt.container,
-				naming.GroupContainerName(tt.group, tt.group == naming.GroupArbiter))
-			assert.Equal(t, tt.configMap, naming.GroupConfigMapName(cr, rs, tt.group))
-		})
-	}
-}
-
-func TestReservedGroupLiteralNames(t *testing.T) {
-	cr, rs := testCR()
-
-	assert.Equal(t, "cluster1-rs0", naming.GroupStatefulSetName(cr, rs, naming.GroupMongod))
-	assert.Equal(t, "cluster1-rs0-nv", naming.GroupStatefulSetName(cr, rs, naming.GroupNonVoting))
-	assert.Equal(t, "cluster1-rs0-hidden", naming.GroupStatefulSetName(cr, rs, naming.GroupHidden))
-	assert.Equal(t, "cluster1-rs0-arbiter", naming.GroupStatefulSetName(cr, rs, naming.GroupArbiter))
-	assert.Equal(t, "cluster1-rs0-mongod", naming.GroupConfigMapName(cr, rs, naming.GroupArbiter),
-		"the reserved arbiter group shares the base mongod config map")
-}
-
-func TestCustomGroupIdentity(t *testing.T) {
-	cr, rs := testCR()
-
-	assert.Equal(t, "cluster1-rs0-hot", naming.GroupStatefulSetName(cr, rs, "hot"))
-	assert.Equal(t, "hot", naming.GroupComponent("hot"))
-	assert.Equal(t, "mongod", naming.GroupContainerName("hot", false))
-	assert.Equal(t, "mongod-arbiter", naming.GroupContainerName("hot", true),
-		"a custom arbiter-only group stays out of mongod exec paths")
-	assert.Equal(t, "cluster1-rs0-hot", naming.GroupConfigMapName(cr, rs, "hot"))
-	assert.Equal(t, "cluster1-rs0-hot-2", naming.GroupPodName(cr, rs, "hot", 2))
-	assert.Equal(t, "cluster1-rs0-2", naming.GroupPodName(cr, rs, naming.GroupMongod, 2))
-	assert.Equal(t, "cluster1-rs0-hot-hookscript",
-		naming.GroupHookScriptConfigMapName(cr, rs, "hot"))
-}
-
-func TestGroupLabelsCarryTheComponent(t *testing.T) {
-	cr, rs := testCR()
-
-	ls := naming.GroupLabels(cr, rs, "hot")
-	assert.Equal(t, "hot", ls[naming.LabelKubernetesComponent])
-	assert.Equal(t, "rs0", ls[naming.LabelKubernetesReplset])
-	assert.Equal(t, "cluster1", ls[naming.LabelKubernetesInstance])
-
-	// Legacy label helpers must be byte-identical to their group equivalents.
-	assert.Equal(t, naming.MongodLabels(cr, rs), naming.GroupLabels(cr, rs, naming.GroupMongod))
-	assert.Equal(t, naming.NonVotingLabels(cr, rs), naming.GroupLabels(cr, rs, naming.GroupNonVoting))
-	assert.Equal(t, naming.HiddenLabels(cr, rs), naming.GroupLabels(cr, rs, naming.GroupHidden))
-	assert.Equal(t, naming.ArbiterLabels(cr, rs), naming.GroupLabels(cr, rs, naming.GroupArbiter))
-}
-
-// Pod ordinals must be parsed numerically. Lexical ordering puts "10" before
-// "2", which silently truncates the wrong pods out of the desired membership.
-func TestPodOrdinal(t *testing.T) {
 	tests := map[string]struct {
-		podName string
-		want    int
-		ok      bool
+		rs          *api.ReplsetSpec
+		group       string
+		arbiterOnly bool
+
+		wantSTS       string
+		wantComponent string
+		wantContainer string
+		wantConfigMap string
+		wantPod       string
 	}{
-		"base":          {"cluster1-rs0-0", 0, true},
-		"double digit":  {"cluster1-rs0-10", 10, true},
-		"custom group":  {"cluster1-rs0-hot-7", 7, true},
-		"no ordinal":    {"cluster1-rs0", -1, false},
-		"trailing dash": {"cluster1-rs0-", -1, false},
-		"not a number":  {"cluster1-rs0-abc", -1, false},
-		"empty":         {"", -1, false},
+		"mongod keeps the bare replset name": {
+			rs: legacy, group: api.ReservedGroupMongod,
+			wantSTS: "cluster1-rs0", wantComponent: "mongod", wantContainer: "mongod",
+			wantConfigMap: "cluster1-rs0-mongod", wantPod: "cluster1-rs0-1",
+		},
+		"nonVoting uses the short alias": {
+			rs: legacy, group: api.ReservedGroupNonVoting,
+			wantSTS: "cluster1-rs0-nv", wantComponent: "nonVoting", wantContainer: "mongod-nv",
+			wantConfigMap: "cluster1-rs0-nv", wantPod: "cluster1-rs0-nv-1",
+		},
+		"hidden": {
+			rs: legacy, group: api.ReservedGroupHidden,
+			wantSTS: "cluster1-rs0-hidden", wantComponent: "hidden", wantContainer: "mongod-hidden",
+			wantConfigMap: "cluster1-rs0-hidden", wantPod: "cluster1-rs0-hidden-1",
+		},
+		"legacy arbiter shares the mongod config map": {
+			rs: legacy, group: api.ReservedGroupArbiter,
+			wantSTS: "cluster1-rs0-arbiter", wantComponent: "arbiter", wantContainer: "mongod-arbiter",
+			wantConfigMap: "cluster1-rs0-mongod", wantPod: "cluster1-rs0-arbiter-1",
+		},
+		"instances arbiter beside mongod shares the mongod config map": {
+			rs: &api.ReplsetSpec{Name: "rs0", Instances: []api.InstanceSpec{
+				{Name: api.ReservedGroupMongod}, {Name: api.ReservedGroupArbiter},
+			}},
+			group:   api.ReservedGroupArbiter,
+			wantSTS: "cluster1-rs0-arbiter", wantComponent: "arbiter", wantContainer: "mongod-arbiter",
+			wantConfigMap: "cluster1-rs0-mongod", wantPod: "cluster1-rs0-arbiter-1",
+		},
+		"instances arbiter without mongod gets its own config map": {
+			rs: &api.ReplsetSpec{Name: "rs0", Instances: []api.InstanceSpec{
+				{Name: "hot"}, {Name: api.ReservedGroupArbiter},
+			}},
+			group:   api.ReservedGroupArbiter,
+			wantSTS: "cluster1-rs0-arbiter", wantComponent: "arbiter", wantContainer: "mongod-arbiter",
+			wantConfigMap: "cluster1-rs0-arbiter", wantPod: "cluster1-rs0-arbiter-1",
+		},
+		"custom group": {
+			rs: legacy, group: "hot",
+			wantSTS: "cluster1-rs0-hot", wantComponent: "hot", wantContainer: "mongod",
+			wantConfigMap: "cluster1-rs0-hot", wantPod: "cluster1-rs0-hot-1",
+		},
+		"custom arbiter-only group stays out of the mongod container": {
+			rs: legacy, group: "arb", arbiterOnly: true,
+			wantSTS: "cluster1-rs0-arb", wantComponent: "arb", wantContainer: "mongod-arbiter",
+			wantConfigMap: "cluster1-rs0-arb", wantPod: "cluster1-rs0-arb-1",
+		},
+		"custom group nv collides with nonVoting": {
+			rs: legacy, group: "nv",
+			wantSTS: "cluster1-rs0-nv", wantComponent: "nv", wantContainer: "mongod",
+			wantConfigMap: "cluster1-rs0-nv", wantPod: "cluster1-rs0-nv-1",
+		},
+		"config server mongod": {
+			rs:      &api.ReplsetSpec{Name: api.ConfigReplSetName, ClusterRole: api.ClusterRoleConfigSvr},
+			group:   api.ReservedGroupMongod,
+			wantSTS: "cluster1-cfg", wantComponent: "cfg", wantContainer: "mongod",
+			wantConfigMap: "cluster1-cfg-mongod", wantPod: "cluster1-cfg-1",
+		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			got, ok := naming.PodOrdinal(tt.podName)
-			assert.Equal(t, tt.ok, ok)
-			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.wantSTS, naming.GroupStatefulSetName(cr, tt.rs, tt.group))
+			assert.Equal(t, tt.wantComponent, naming.GroupComponent(tt.rs, tt.group))
+			assert.Equal(t, tt.wantContainer, naming.GroupContainerName(tt.group, tt.arbiterOnly))
+			assert.Equal(t, tt.wantConfigMap, naming.GroupConfigMapName(cr, tt.rs, tt.group))
+			assert.Equal(t, tt.wantPod, naming.GroupPodName(cr, tt.rs, tt.group, 1))
+
+			ls := naming.GroupLabels(cr, tt.rs, tt.group)
+			assert.Equal(t, tt.wantComponent, ls[naming.LabelKubernetesComponent])
+			assert.Equal(t, tt.rs.Name, ls[naming.LabelKubernetesReplset])
+			assert.Equal(t, cr.Name, ls[naming.LabelKubernetesInstance])
+		})
+	}
+}
+
+func TestLegacyStatefulSetNames(t *testing.T) {
+	cr := &api.PerconaServerMongoDB{Name: "cluster1"}
+	rs := &api.ReplsetSpec{Name: "rs0"}
+
+	tests := map[string]struct {
+		got  string
+		want string
+	}{
+		"mongod":    {naming.MongodStatefulSetName(cr, rs), "cluster1-rs0"},
+		"nonVoting": {naming.NonVotingStatefulSetName(cr, rs), "cluster1-rs0-nv"},
+		"hidden":    {naming.HiddenStatefulSetName(cr, rs), "cluster1-rs0-hidden"},
+		"arbiter":   {naming.ArbiterStatefulSetName(cr, rs), "cluster1-rs0-arbiter"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.got)
+		})
+	}
+}
+
+func TestGroupVPAStatusKey(t *testing.T) {
+	cr := &api.PerconaServerMongoDB{Name: "cluster1"}
+
+	tests := map[string]struct {
+		sts  string
+		want string
+	}{
+		"mongod matches the legacy key":    {"cluster1-rs0", naming.VPAStatusKey("rs0", naming.ComponentMongod)},
+		"nonVoting matches the legacy key": {"cluster1-rs0-nv", naming.VPAStatusKey("rs0", naming.ComponentNonVoting)},
+		"hidden matches the legacy key":    {"cluster1-rs0-hidden", naming.VPAStatusKey("rs0", naming.ComponentHidden)},
+		"custom group":                     {"cluster1-rs0-hot", "rs0-hot"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tt.want, naming.GroupVPAStatusKey(cr, tt.sts))
 		})
 	}
 }

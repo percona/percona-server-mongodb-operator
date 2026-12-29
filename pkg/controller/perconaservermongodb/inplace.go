@@ -71,8 +71,8 @@ func vpaContainerForPod(cr *api.PerconaServerMongoDB, replset *api.ReplsetSpec, 
 	if err != nil {
 		return "", errors.Wrapf(err, "resolve member groups for %s", replset.Name)
 	}
-	group, ok := set.GetByLabels(pod.Labels)
-	if !ok || !group.DataBearing {
+	group, ok := set.ByLabels(pod.Labels)
+	if !ok || !group.DataBearing() {
 		return "", nil
 	}
 	return group.ContainerName, nil

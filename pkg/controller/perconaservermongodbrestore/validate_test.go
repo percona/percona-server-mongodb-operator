@@ -525,7 +525,7 @@ func TestValidateExternalBackupRejectsInstances(t *testing.T) {
 		}
 
 		err := r.validateExternalBackup(t.Context(), cluster, bcp)
-		assert.ErrorContains(t, err, "not supported for replset rs0: it uses instances")
+		assert.EqualError(t, err, "restoring from volume snapshots is not supported for replset rs0: it uses instances")
 	})
 
 	t.Run("legacy", func(t *testing.T) {

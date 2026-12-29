@@ -120,56 +120,56 @@ func TestReconcileStatefulSet(t *testing.T) {
 			name:        "rs0-mongod",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
-			group:       naming.GroupMongod,
+			group:       api.ReservedGroupMongod,
 			compareFile: "reconcile-statefulset/rs0-mongod.yaml",
 		},
 		{
 			name:        "rs0-arbiter",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
-			group:       naming.GroupArbiter,
+			group:       api.ReservedGroupArbiter,
 			compareFile: "reconcile-statefulset/rs0-arbiter.yaml",
 		},
 		{
 			name:        "rs0-non-voting",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
-			group:       naming.GroupNonVoting,
+			group:       api.ReservedGroupNonVoting,
 			compareFile: "reconcile-statefulset/rs0-nv.yaml",
 		},
 		{
 			name:        "rs0-hidden",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
-			group:       naming.GroupHidden,
+			group:       api.ReservedGroupHidden,
 			compareFile: "reconcile-statefulset/rs0-hidden.yaml",
 		},
 		{
 			name:        "cfg-mongod",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "cfg",
-			group:       naming.GroupMongod,
+			group:       api.ReservedGroupMongod,
 			compareFile: "reconcile-statefulset/cfg-mongod.yaml",
 		},
 		{
 			name:        "cfg-non-voting",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "cfg",
-			group:       naming.GroupNonVoting,
+			group:       api.ReservedGroupNonVoting,
 			compareFile: "reconcile-statefulset/cfg-nv.yaml",
 		},
 		{
 			name:        "cfg-hidden",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "cfg",
-			group:       naming.GroupHidden,
+			group:       api.ReservedGroupHidden,
 			compareFile: "reconcile-statefulset/cfg-hidden.yaml",
 		},
 		{
 			name:        "rs0-no-log-storage",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
-			group:       naming.GroupMongod,
+			group:       api.ReservedGroupMongod,
 			compareFile: "reconcile-statefulset/rs0-no-log-storage.yaml",
 			crUpdate: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.Replsets[0].LogStorage = nil
@@ -179,7 +179,7 @@ func TestReconcileStatefulSet(t *testing.T) {
 			name:        "rs0-journal",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
-			group:       naming.GroupMongod,
+			group:       api.ReservedGroupMongod,
 			compareFile: "reconcile-statefulset/rs0-journal.yaml",
 			crUpdate: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.Replsets[0].JournalStorage = &api.StorageSpec{
@@ -214,7 +214,7 @@ func TestReconcileStatefulSet(t *testing.T) {
 			name:        "rs0-logrotate",
 			cr:          defaultCR.DeepCopy(),
 			rsName:      "rs0",
-			group:       naming.GroupMongod,
+			group:       api.ReservedGroupMongod,
 			compareFile: "reconcile-statefulset/rs0-logrotate.yaml",
 			crUpdate: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.LogCollector.LogRotate = &api.LogRotateSpec{
@@ -271,20 +271,10 @@ func TestReconcileStatefulSet(t *testing.T) {
 
 			rs := tt.cr.Spec.Replset(tt.rsName)
 
-			set, err := membergroup.Resolve(tt.cr, rs)
-			if err != nil {
-				t.Fatalf("resolve member groups: %v", err)
-			}
-
-			group, ok := set.GetByName(tt.group)
-			if !ok {
-				t.Fatalf("no member group %q in replset %s (have %v)", tt.group, rs.Name, set.GetNames())
-			}
+			group := resolveGroup(t, tt.cr, rs, tt.group)
 
 			sts, err := r.reconcileStatefulSet(ctx, tt.cr, rs, group)
-			if err != nil {
-				t.Fatalf("reconcileStatefulSet() error = %v", err)
-			}
+			require.NoError(t, err)
 
 			// Since version v0.22.0 of the runtime controller, it does not return the GVK for a type.
 			// Github issue: https://github.com/kubernetes-sigs/controller-runtime/issues/3302
@@ -464,8 +454,8 @@ func TestInstanceModeEquivalence(t *testing.T) {
 		set, err := membergroup.Resolve(cr, rs)
 		require.NoError(t, err)
 
-		group, ok := set.GetByName(naming.GroupMongod)
-		require.Truef(t, ok, "no mongod group (have %v)", set.GetNames())
+		group, ok := set.ByName(api.ReservedGroupMongod)
+		require.Truef(t, ok, "no mongod group (have %v)", set.StatefulSetNames())
 
 		sts, err := r.reconcileStatefulSet(ctx, cr, rs, group)
 		require.NoError(t, err)
@@ -486,7 +476,7 @@ func TestInstanceModeEquivalence(t *testing.T) {
 		rs.Size = new(int32(0))
 		rs.VolumeSpec = nil
 		rs.Instances = []api.InstanceSpec{
-			{Name: naming.GroupMongod, Replicas: 3, VolumeSpec: vol},
+			{Name: api.ReservedGroupMongod, Replicas: 3, VolumeSpec: vol},
 		}
 	})
 
@@ -502,9 +492,8 @@ func TestInstanceModeEquivalence(t *testing.T) {
 		return spec
 	}
 
-	if diff := cmp.Diff(stripVolatile(legacy), stripVolatile(rewritten)); diff != "" {
-		t.Fatalf("a legacy replica set and its instances[] rewrite must build the same workload:\n%s", diff)
-	}
+	assert.Empty(t, cmp.Diff(stripVolatile(legacy), stripVolatile(rewritten)),
+		"a legacy replica set and its instances[] rewrite must build the same workload")
 }
 
 // TestInstanceModeEquivalenceForEveryRole rewrites a legacy replica set that
@@ -566,11 +555,11 @@ func TestInstanceModeEquivalenceForEveryRole(t *testing.T) {
 
 	require.Equal(t, 4, legacySet.Len())
 	require.Equal(t, 4, rewrittenSet.Len())
-	assert.Equal(t, legacySet.GetPolicy(), rewrittenSet.GetPolicy(), "votes must keep being assigned the same way")
+	assert.Equal(t, legacySet.ImplicitVotes(), rewrittenSet.ImplicitVotes(), "votes must keep being assigned the same way")
 
-	for _, group := range legacySet.GetAll() {
+	for _, group := range legacySet.All() {
 		t.Run(group.Name, func(t *testing.T) {
-			rewritten, ok := rewrittenSet.GetByName(group.Name)
+			rewritten, ok := rewrittenSet.ByName(group.Name)
 			require.True(t, ok)
 			assert.Equal(t, group.Member, rewritten.Member)
 			assert.Equal(t, group.VPA, rewritten.VPA)
@@ -614,16 +603,17 @@ func TestStatefulSetRejectsADataBearingGroupWithoutStorage(t *testing.T) {
 	set, err := membergroup.Resolve(cr, rs)
 	require.NoError(t, err)
 
-	group, ok := set.GetByName(naming.GroupMongod)
+	group, ok := set.ByName(api.ReservedGroupMongod)
 	require.True(t, ok)
-	require.True(t, group.DataBearing)
+	require.True(t, group.DataBearing())
 	group.VolumeSpec = nil
 
 	r := buildFakeClient(cr)
 
 	_, err = r.reconcileStatefulSet(ctx, cr, rs, group)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "has no resolved volumeSpec")
+	require.EqualError(t, err, "get StatefulSet reconcile-statefulset-cr-rs0 for replset rs0: "+
+		"create StatefulSet.Spec reconcile-statefulset-cr-rs0: "+
+		"data-bearing group mongod of replset rs0 has no resolved volumeSpec")
 }
 
 func tlsSecrets(cr *api.PerconaServerMongoDB, sslData map[string][]byte) []client.Object {
@@ -660,7 +650,7 @@ func TestGetStatefulsetFromReplsetConfigNotInCache(t *testing.T) {
 	rs := cr.Spec.Replset("rs0")
 	set, err := membergroup.Resolve(cr, rs)
 	require.NoError(t, err)
-	group, ok := set.GetByName(naming.GroupMongod)
+	group, ok := set.ByName(api.ReservedGroupMongod)
 	require.True(t, ok)
 	configMapName := group.ConfigName
 	objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
@@ -716,7 +706,7 @@ func TestReconcileStatefulSetFinishedResize(t *testing.T) {
 	require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
 
 	rs := cr.Spec.Replset("rs0")
-	group := resolveGroup(t, cr, rs, naming.GroupMongod)
+	group := resolveGroup(t, cr, rs, api.ReservedGroupMongod)
 	ls := group.Labels
 	objs := append([]client.Object{cr}, tlsSecrets(cr, nil)...)
 

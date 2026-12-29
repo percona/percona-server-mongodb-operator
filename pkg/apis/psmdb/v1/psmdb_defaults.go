@@ -680,7 +680,7 @@ func (rs *ReplsetSpec) SetDefaults(platform version.Platform, cr *PerconaServerM
 
 	if rs.VolumeSpec != nil {
 		if err := rs.VolumeSpec.reconcileOpts(); err != nil {
-			return fmt.Errorf("replset %s VolumeSpec: %v", rs.Name, err)
+			return errors.Wrapf(err, "replset %s VolumeSpec", rs.Name)
 		}
 
 	}
@@ -1099,7 +1099,7 @@ func (rs *ReplsetSpec) setSafeDefaults(log logr.Logger) {
 		if rs.GetMongodSize() < minSafeReplicasetSizeWithArbiter {
 			log.Info("Setting safe defaults, updating replset size",
 				"oldSize", rs.GetMongodSize(), "newSize", minSafeReplicasetSizeWithArbiter)
-			rs.SetMongodSize(minSafeReplicasetSizeWithArbiter)
+			rs.setMongodSize(minSafeReplicasetSizeWithArbiter)
 		}
 		if rs.GetMongodSize()%2 != 0 {
 			log.Info("Setting safe defaults, disabling arbiter due to odd replset size", "size", rs.GetMongodSize())
@@ -1110,12 +1110,12 @@ func (rs *ReplsetSpec) setSafeDefaults(log logr.Logger) {
 		if rs.GetMongodSize() < 2 {
 			log.Info("Setting safe defaults, updating replset size to meet the minimum number of replicas",
 				"oldSize", rs.GetMongodSize(), "newSize", defaultMongodSize)
-			rs.SetMongodSize(defaultMongodSize)
+			rs.setMongodSize(defaultMongodSize)
 		}
 		if rs.GetMongodSize()%2 == 0 {
 			log.Info("Setting safe defaults, increasing replset size to have a odd number of replicas",
 				"oldSize", rs.GetMongodSize(), "newSize", rs.GetMongodSize()+1)
-			rs.SetMongodSize(rs.GetMongodSize() + 1)
+			rs.setMongodSize(rs.GetMongodSize() + 1)
 		}
 	}
 }
@@ -1575,7 +1575,7 @@ func (cr *PerconaServerMongoDB) validateInstanceStorage(rs *ReplsetSpec) error {
 		inst := &rs.Instances[i]
 		prefix := fmt.Sprintf("instances[%s].", inst.Name)
 
-		if inst.resolvesToArbiter() {
+		if inst.ResolveMember().ArbiterOnly {
 			if inst.JournalStorage != nil || inst.LogStorage != nil {
 				return errors.Errorf("%sjournalStorage/logStorage: arbiter groups hold no data", prefix)
 			}

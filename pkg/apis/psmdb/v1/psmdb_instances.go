@@ -29,7 +29,7 @@ const (
 	defaultVotes            = 1
 )
 
-func IsReservedGroupName(name string) bool {
+func isReservedGroupName(name string) bool {
 	switch name {
 	case ReservedGroupMongod, ReservedGroupNonVoting, ReservedGroupArbiter, ReservedGroupHidden:
 		return true
@@ -139,53 +139,91 @@ func (r *ReplsetSpec) Instance(name string) *InstanceSpec {
 	return nil
 }
 
-// HasMemberConfig reports whether the group supplied an rsConfig object at all,
+func (r *ReplsetSpec) SetGroupReplicas(group string, replicas int32) {
+	if r.InstanceMode() {
+		if inst := r.Instance(group); inst != nil {
+			inst.Replicas = replicas
+		}
+		return
+	}
+
+	switch group {
+	case ReservedGroupMongod:
+		r.setMongodSize(replicas)
+	case ReservedGroupArbiter:
+		r.Arbiter.Size = replicas
+	case ReservedGroupNonVoting:
+		r.NonVoting.Size = replicas
+	case ReservedGroupHidden:
+		r.Hidden.Size = replicas
+	}
+}
+
+// hasMemberConfig reports whether the group supplied an rsConfig object at all,
 // including an empty one. This is what selects the replica-set compatibility
 // policy: a reserved group with no rsConfig keeps legacy vote behavior.
-func (i InstanceSpec) HasMemberConfig() bool {
+func (i InstanceSpec) hasMemberConfig() bool {
 	return i.RSConfig != nil
 }
 
-// UsesReservedDefaults reports whether the group keeps the member settings of
-// the legacy role it is named after: a reserved name with no rsConfig. This is
-// decided per group, whatever the other groups of the replica set declare.
-func (i InstanceSpec) UsesReservedDefaults() bool {
-	return IsReservedGroupName(i.Name) && !i.HasMemberConfig()
+// MemberSettings is the resolved rs.conf() member document of a group.
+// +kubebuilder:object:generate=false
+type MemberSettings struct {
+	Priority    int32
+	Votes       int32
+	Hidden      bool
+	ArbiterOnly bool
+	Tags        map[string]string
 }
 
-func (i InstanceSpec) GetPriority() int32 {
-	if i.RSConfig == nil || i.RSConfig.Priority == nil {
-		return defaultInstancePriority
+func (m MemberSettings) Electable() bool {
+	return m.Votes > 0 && m.Priority > 0
+}
+
+func (i InstanceSpec) ResolveMember() MemberSettings {
+	if !i.hasMemberConfig() && isReservedGroupName(i.Name) {
+		return legacyMember(i.Name)
 	}
-	return *i.RSConfig.Priority
-}
 
-func (i InstanceSpec) GetVotes() int32 {
-	if i.RSConfig == nil || i.RSConfig.Votes == nil {
-		return defaultVotes
+	m := MemberSettings{Priority: defaultInstancePriority, Votes: defaultVotes}
+	if c := i.RSConfig; c != nil {
+		if c.Priority != nil {
+			m.Priority = *c.Priority
+		}
+		if c.Votes != nil {
+			m.Votes = *c.Votes
+		}
+		m.Hidden = c.Hidden != nil && *c.Hidden
+		m.ArbiterOnly = c.ArbiterOnly != nil && *c.ArbiterOnly
+		if !m.ArbiterOnly {
+			m.Tags = maps.Clone(c.Tags)
+		}
 	}
-	return *i.RSConfig.Votes
-}
 
-func (i InstanceSpec) IsHidden() bool {
-	return i.RSConfig != nil && i.RSConfig.Hidden != nil && *i.RSConfig.Hidden
-}
-
-func (i InstanceSpec) IsArbiterOnly() bool {
-	return i.RSConfig != nil && i.RSConfig.ArbiterOnly != nil && *i.RSConfig.ArbiterOnly
-}
-
-func (i InstanceSpec) GetTags() map[string]string {
-	if i.RSConfig == nil {
-		return nil
+	if m.ArbiterOnly || m.Hidden || m.Votes == 0 {
+		m.Priority = 0
 	}
-	return i.RSConfig.Tags
+
+	return m
+}
+
+func legacyMember(name string) MemberSettings {
+	switch name {
+	case ReservedGroupArbiter:
+		return MemberSettings{Votes: defaultVotes, ArbiterOnly: true}
+	case ReservedGroupNonVoting:
+		return MemberSettings{Tags: map[string]string{ComponentNonVoting: "true"}}
+	case ReservedGroupHidden:
+		return MemberSettings{Votes: defaultVotes, Hidden: true, Tags: map[string]string{ComponentHidden: "true"}}
+	default:
+		return MemberSettings{Votes: defaultVotes, Priority: defaultInstancePriority}
+	}
 }
 
 func (i *InstanceSpec) SetDefaults(cr *PerconaServerMongoDB, rs *ReplsetSpec) error {
 	path := fmt.Sprintf("spec.replsets[%s].instances[%s]", rs.Name, i.Name)
 
-	if !IsReservedGroupName(i.Name) {
+	if !isReservedGroupName(i.Name) {
 		if errs := validation.IsDNS1123Label(i.Name); len(errs) > 0 {
 			return errors.Errorf("%s.name: %s", path, strings.Join(errs, "; "))
 		}
@@ -240,7 +278,7 @@ func (i *InstanceSpec) SetDefaults(cr *PerconaServerMongoDB, rs *ReplsetSpec) er
 		i.ContainerSecurityContext = rs.ContainerSecurityContext.DeepCopy()
 	}
 
-	isArbiter := i.resolvesToArbiter()
+	isArbiter := i.ResolveMember().ArbiterOnly
 	if i.namesLegacySideRole() {
 		// The legacy nonvoting and hidden sections default it themselves, the
 		// legacy arbiter leaves it empty.
@@ -314,7 +352,7 @@ func (i InstanceSpec) resolveConfiguration(rs *ReplsetSpec) MongoConfiguration {
 // do these names: rewriting a legacy replica set as instances[] must not
 // restart their pods. Like resolveConfiguration, this goes by name alone.
 func (i InstanceSpec) namesLegacySideRole() bool {
-	return IsReservedGroupName(i.Name) && i.Name != ReservedGroupMongod
+	return isReservedGroupName(i.Name) && i.Name != ReservedGroupMongod
 }
 
 func (i *InstanceSpec) inheritMultiAZ(rs *ReplsetSpec) {
@@ -348,7 +386,7 @@ func (i *InstanceSpec) inheritMultiAZ(rs *ReplsetSpec) {
 	if i.RuntimeClassName == nil && rs.RuntimeClassName != nil {
 		i.RuntimeClassName = new(*rs.RuntimeClassName)
 	}
-	if i.HookScript.IsEmpty() && !rs.HookScript.IsEmpty() {
+	if i.HookScript.isEmpty() && !rs.HookScript.isEmpty() {
 		i.HookScript = rs.HookScript
 	}
 	if !resourcesDeclared(i.Resources) && resourcesDeclared(rs.Resources) {
@@ -369,29 +407,6 @@ func resourcesDeclared(r corev1.ResourceRequirements) bool {
 	return len(r.Limits) > 0 || len(r.Requests) > 0 || len(r.Claims) > 0
 }
 
-// ResolvedPriority returns the effective priority of the instance, taking into account arbiter, hidden, and voting status.
-func (i InstanceSpec) ResolvedPriority() int32 {
-	if i.IsArbiterOnly() || i.IsHidden() || i.GetVotes() == 0 {
-		return 0
-	}
-	return i.GetPriority()
-}
-
-// IsPrimaryEligible returns true if the instance is eligible to become the primary in the replica set.
-func (i InstanceSpec) IsPrimaryEligible() bool {
-	return i.Replicas > 0 && i.GetVotes() > 0 && i.ResolvedPriority() > 0
-}
-
-// IsDataBearing returns true if the instance holds data, i.e., it is not an arbiter.
-func (i InstanceSpec) IsDataBearing() bool { return !i.IsArbiterOnly() }
-
-// resolvesToArbiter reports whether the group runs arbiters: either it says so
-// in rsConfig, or it is the reserved arbiter name with no rsConfig at all,
-// which keeps the legacy arbiter role.
-func (i InstanceSpec) resolvesToArbiter() bool {
-	return i.IsArbiterOnly() || (i.Name == ReservedGroupArbiter && i.UsesReservedDefaults())
-}
-
 // UseImplicitVotePolicy reports whether this replica set keeps the historical vote
 // algorithm (mongo.ConfigMembers.UpdateVotes). True for a legacy topology, and for
 // an instances[] topology whose groups are all reserved names with no rsConfig
@@ -403,43 +418,26 @@ func (r *ReplsetSpec) UseImplicitVotePolicy() bool {
 		return true
 	}
 	for i := range r.Instances {
-		if !r.Instances[i].UsesReservedDefaults() {
+		if !isReservedGroupName(r.Instances[i].Name) || r.Instances[i].hasMemberConfig() {
 			return false
 		}
 	}
 	return true
 }
 
-// resolvedMember returns the (votes, priority, dataBearing) for the instance.
-func (i InstanceSpec) resolvedMember() (votes, priority int32, dataBearing bool) {
-	if i.UsesReservedDefaults() {
-		switch i.Name {
-		case ReservedGroupArbiter:
-			return 1, 0, false
-		case ReservedGroupNonVoting:
-			return 0, 0, true
-		case ReservedGroupHidden:
-			return 1, 0, true
-		default: // ReservedGroupMongod
-			return 1, defaultInstancePriority, true
-		}
-	}
-	return i.GetVotes(), i.ResolvedPriority(), i.IsDataBearing()
-}
-
 func (r *ReplsetSpec) instanceCounts() (members, voters, dataBearingVoters, primaryEligible int32) {
 	for j := range r.Instances {
 		i := &r.Instances[j]
-		votes, priority, dataBearing := i.resolvedMember()
+		m := i.ResolveMember()
 
 		members += i.Replicas
-		if votes > 0 {
+		if m.Votes > 0 {
 			voters += i.Replicas
-			if dataBearing {
+			if !m.ArbiterOnly {
 				dataBearingVoters += i.Replicas
 			}
 		}
-		if i.Replicas > 0 && votes > 0 && priority > 0 {
+		if m.Electable() {
 			primaryEligible += i.Replicas
 		}
 	}
@@ -519,16 +517,4 @@ func (r *ReplsetSpec) countElectablePods() int32 {
 		return electable
 	}
 	return r.GetMongodSize()
-}
-
-func DerivedStatefulSetName(clusterName, rsName, groupName string) string {
-	base := clusterName + "-" + rsName
-	switch groupName {
-	case ReservedGroupMongod:
-		return base
-	case ReservedGroupNonVoting:
-		return base + "-nv"
-	default:
-		return base + "-" + groupName
-	}
 }

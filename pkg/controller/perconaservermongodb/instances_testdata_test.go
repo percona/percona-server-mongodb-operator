@@ -52,8 +52,8 @@ func resolveGroup(t *testing.T, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpe
 	set, err := membergroup.Resolve(cr, rs)
 	require.NoError(t, err)
 
-	group, ok := set.GetByName(name)
-	require.Truef(t, ok, "no member group %q in replset %s (have %v)", name, rs.Name, set.GetNames())
+	group, ok := set.ByName(name)
+	require.Truef(t, ok, "no member group %q in replset %s (have %v)", name, rs.Name, set.StatefulSetNames())
 
 	return group
 }
@@ -161,4 +161,48 @@ func groupSTS(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, g membergroup.G
 			ReadyReplicas: readyReplicas,
 		},
 	}
+}
+
+// stsGroup returns the member group that runs sts, found by its replset and
+// component labels, the way reconcileReplset pairs groups with statefulsets.
+func stsGroup(cr *api.PerconaServerMongoDB, sts *appsv1.StatefulSet) (membergroup.Group, bool) {
+	rs := cr.Spec.Replset(sts.Labels[naming.LabelKubernetesReplset])
+	if rs == nil {
+		return membergroup.Group{}, false
+	}
+	set, err := membergroup.Resolve(cr, rs)
+	if err != nil {
+		return membergroup.Group{}, false
+	}
+	return set.ByLabels(sts.Labels)
+}
+
+// journalStorage returns the journal claim spec of the group running sts.
+func journalStorage(cr *api.PerconaServerMongoDB, sts *appsv1.StatefulSet) *api.PVCSpec {
+	g, ok := stsGroup(cr, sts)
+	if !ok {
+		return nil
+	}
+	return g.JournalStorage
+}
+
+// logStorage returns the log claim spec of the group running sts.
+func logStorage(cr *api.PerconaServerMongoDB, sts *appsv1.StatefulSet) *api.PVCSpec {
+	g, ok := stsGroup(cr, sts)
+	if !ok {
+		return nil
+	}
+	return g.LogStorage
+}
+
+// mustStsGroup is stsGroup for statefulsets a test knows belong to a group.
+func mustStsGroup(t interface {
+	require.TestingT
+	Helper()
+}, cr *api.PerconaServerMongoDB, sts *appsv1.StatefulSet) membergroup.Group {
+	t.Helper()
+
+	g, ok := stsGroup(cr, sts)
+	require.Truef(t, ok, "no member group runs statefulset %s", sts.Name)
+	return g
 }

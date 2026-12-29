@@ -1169,9 +1169,9 @@ func TestStatefulSpecLogStoragePerComponent(t *testing.T) {
 
 			set, err := membergroup.Resolve(cr, rs)
 			require.NoError(t, err)
-			require.Len(t, set.GetAll(), 4, "mongod, arbiter, nonVoting and hidden")
+			require.Len(t, set.All(), 4, "mongod, arbiter, nonVoting and hidden")
 
-			for _, group := range set.GetAll() {
+			for _, group := range set.All() {
 				component := group.Component
 				spec, err := StatefulSpec(t.Context(), cr, rs, group, cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
 				require.NoError(t, err, component)

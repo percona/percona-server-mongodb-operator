@@ -2,6 +2,7 @@ package perconaservermongodb
 
 import (
 	"context"
+	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"maps"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -39,7 +40,7 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 			"custom.percona.com/volume-annotation": "desired",
 		}
 
-		selectorLabels := naming.MongodLabels(cr, replset)
+		selectorLabels := naming.GroupLabels(cr, replset, api.ReservedGroupMongod)
 		sts := newStatefulSet(namespaceName, naming.MongodStatefulSetName(cr, replset), selectorLabels, resource.MustParse("1Gi"))
 		pvc := existingPVC(namespaceName, config.MongodDataVolClaimName+"-"+sts.Name+"-0", nil)
 		pvc.Labels["custom.percona.com/existing-label"] = "kept"
@@ -50,7 +51,7 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 		Expect(k8sClient.Create(ctx, sts)).To(Succeed())
 		Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 
-		Expect(reconciler().reconcilePVCs(ctx, cr, sts, mustStsGroup(cr, sts))).To(Succeed())
+		Expect(reconciler().reconcilePVCs(ctx, cr, sts, mustStsGroup(GinkgoT(), cr, sts))).To(Succeed())
 
 		updated := &corev1.PersistentVolumeClaim{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pvc), updated)).To(Succeed())
@@ -80,14 +81,14 @@ var _ = Describe("PersistentVolumeClaim metadata reconciliation", func() {
 			"custom.percona.com/volume-annotation": "desired",
 		}
 
-		selectorLabels := naming.MongodLabels(cr, replset)
+		selectorLabels := naming.GroupLabels(cr, replset, api.ReservedGroupMongod)
 		sts := newStatefulSet(namespaceName, naming.MongodStatefulSetName(cr, replset), selectorLabels, resource.MustParse("1Gi"))
 		pvc := existingPVC(namespaceName, config.MongodDataVolClaimName+"-"+sts.Name+"-0", selectorLabels)
 
 		Expect(k8sClient.Create(ctx, sts)).To(Succeed())
 		Expect(k8sClient.Create(ctx, pvc)).To(Succeed())
 
-		Expect(reconciler().reconcilePVCs(ctx, cr, sts, mustStsGroup(cr, sts))).To(Succeed())
+		Expect(reconciler().reconcilePVCs(ctx, cr, sts, mustStsGroup(GinkgoT(), cr, sts))).To(Succeed())
 
 		updated := &corev1.PersistentVolumeClaim{}
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pvc), updated)).To(Succeed())

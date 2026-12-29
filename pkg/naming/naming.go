@@ -59,11 +59,7 @@ func MongodContainerName(component string) string {
 }
 
 func MongodStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return GroupStatefulSetName(cr, rs, GroupMongod)
-}
-
-func MongodCustomConfigName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return GroupConfigMapName(cr, rs, GroupMongod)
+	return GroupStatefulSetName(cr, rs, psmdbv1.ReservedGroupMongod)
 }
 
 func MongosStatefulSetName(cr *psmdbv1.PerconaServerMongoDB) string {
@@ -94,27 +90,15 @@ func MongosCustomConfigName(cr *psmdbv1.PerconaServerMongoDB) string {
 }
 
 func NonVotingStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return GroupStatefulSetName(cr, rs, GroupNonVoting)
-}
-
-func NonVotingPodName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec, idx int) string {
-	return GroupPodName(cr, rs, GroupNonVoting, idx)
-}
-
-func NonVotingConfigMapName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return GroupConfigMapName(cr, rs, GroupNonVoting)
+	return GroupStatefulSetName(cr, rs, psmdbv1.ReservedGroupNonVoting)
 }
 
 func HiddenStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return GroupStatefulSetName(cr, rs, GroupHidden)
-}
-
-func HiddenConfigMapName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return GroupConfigMapName(cr, rs, GroupHidden)
+	return GroupStatefulSetName(cr, rs, psmdbv1.ReservedGroupHidden)
 }
 
 func ArbiterStatefulSetName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec) string {
-	return GroupStatefulSetName(cr, rs, GroupArbiter)
+	return GroupStatefulSetName(cr, rs, psmdbv1.ReservedGroupArbiter)
 }
 
 func HookScriptConfigMapName(cr *psmdbv1.PerconaServerMongoDB, rs *psmdbv1.ReplsetSpec, component string) string {

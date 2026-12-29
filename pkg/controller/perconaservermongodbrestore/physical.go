@@ -304,7 +304,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) reconcilePhysicalRestore(
 				return status, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 			}
 
-			toDelete := set.GetStatefulSetNames()
+			toDelete := set.StatefulSetNames()
 
 			if cluster.IsSearchEnabled() && rs.ClusterRole != api.ClusterRoleConfigSvr {
 				toDelete = append(toDelete, naming.SearchStatefulSetName(cluster, rs))
@@ -635,7 +635,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) statefulSetsPreparedForRestore(ct
 	// Any annotated statefulset of the first replset means setup has run.
 	// Groups are not prepared in a fixed order, and with instances[] there may
 	// be no <cluster>-<rs> statefulset at all.
-	for _, name := range set.GetStatefulSetNames() {
+	for _, name := range set.StatefulSetNames() {
 		sts := appsv1.StatefulSet{}
 		nn := types.NamespacedName{Namespace: cluster.Namespace, Name: name}
 		if err := r.client.Get(ctx, nn, &sts); err != nil {
@@ -664,7 +664,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) prepareStatefulSetsForPhysicalRes
 			return false, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 		}
 
-		for _, group := range set.GetAll() {
+		for _, group := range set.All() {
 			nn := types.NamespacedName{Namespace: cluster.Namespace, Name: group.STSName}
 			if err := r.client.Get(ctx, nn, &appsv1.StatefulSet{}); err != nil {
 				if k8serrors.IsNotFound(err) {
@@ -675,7 +675,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) prepareStatefulSetsForPhysicalRes
 
 			log.Info("Preparing statefulset for physical restore", "name", group.STSName)
 
-			if !group.DataBearing {
+			if !group.DataBearing() {
 				if err := r.shutdownStatefulSetForRestore(ctx, nn); err != nil {
 					return false, errors.Wrapf(err, "prepare statefulset %s for physical restore", group.STSName)
 				}
@@ -885,12 +885,12 @@ func (r *ReconcilePerconaServerMongoDBRestore) checkIfStatefulSetsAreReadyForPhy
 	}
 
 	for _, rs := range replsets {
-		groups, err := r.restoreGroups(ctx, cluster, rs)
+		set, err := membergroup.Resolve(cluster, rs)
 		if err != nil {
-			return false, err
+			return false, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 		}
 
-		for _, group := range groups {
+		for _, group := range set.DataBearing() {
 			ready, err := r.checkStatefulSetForPhysicalRestore(ctx, cluster, rs, group)
 			if err != nil {
 				return false, errors.Wrapf(err, "check statefulset %s", group.STSName)

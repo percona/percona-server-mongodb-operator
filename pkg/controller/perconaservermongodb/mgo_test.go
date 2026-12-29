@@ -965,7 +965,7 @@ func TestBootstrapPod(t *testing.T) {
 		pods      []podSpec
 		wantPod   string
 		wantGroup string
-		wantErr   string
+		wantErr   error
 	}{
 		{
 			name:      "the lowest ready ordinal of the only group",
@@ -989,7 +989,7 @@ func TestBootstrapPod(t *testing.T) {
 			pods: []podSpec{
 				{"mongod", 0, false}, {"mongod", 1, false}, {"mongod", 2, true},
 			},
-			wantErr: "no ready primary-eligible member pod",
+			wantErr: errNoRunningMongodContainers,
 		},
 		{
 			name: "the highest-priority group goes first",
@@ -1019,7 +1019,7 @@ func TestBootstrapPod(t *testing.T) {
 					ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))}},
 			},
 			pods:    []podSpec{{"arb", 0, true}},
-			wantErr: "no ready primary-eligible member pod",
+			wantErr: errNoRunningMongodContainers,
 		},
 		{
 			name: "never a hidden member",
@@ -1029,7 +1029,7 @@ func TestBootstrapPod(t *testing.T) {
 					Hidden: new(true), Votes: new(int32(1)), Priority: new(int32(0))}},
 			},
 			pods:    []podSpec{{"hid", 0, true}},
-			wantErr: "no ready primary-eligible member pod",
+			wantErr: errNoRunningMongodContainers,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1052,9 +1052,8 @@ func TestBootstrapPod(t *testing.T) {
 			r := buildFakeClient(objs...)
 
 			pod, group, err := r.bootstrapPod(ctx, cr, rs, set)
-			if tt.wantErr != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.wantErr)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -1085,8 +1084,8 @@ func TestBootstrapPodChecksTheGroupsContainer(t *testing.T) {
 	r := buildFakeClient(cr, pod)
 
 	_, _, err = r.bootstrapPod(ctx, cr, rs, set)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no ready primary-eligible member pod")
+	require.ErrorIs(t, err, errNoRunningMongodContainers)
+	assert.ErrorContains(t, err, "no ready primary-eligible member pod")
 }
 
 func TestRemoveUndesiredMembers(t *testing.T) {

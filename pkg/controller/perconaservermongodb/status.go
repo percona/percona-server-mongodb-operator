@@ -331,7 +331,7 @@ func (r *ReconcilePerconaServerMongoDB) isAwaitingSmartUpdate(ctx context.Contex
 		if err != nil {
 			return false, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 		}
-		statefulSets = append(statefulSets, set.GetStatefulSetNames()...)
+		statefulSets = append(statefulSets, set.StatefulSetNames()...)
 	}
 
 	if cr.Spec.Sharding.Enabled {
@@ -585,12 +585,12 @@ func pbmAgentHosts(ctx context.Context, cl client.Client, cr *api.PerconaServerM
 		}
 
 		// only data bearing instances are considered
-		for _, group := range set.GetDataBearing() {
+		for _, group := range set.DataBearing() {
 			if backup.EligibleForBackup(group, cr) != nil {
 				continue
 			}
 
-			pods, err := psmdb.GetGroupPods(ctx, cl, cr, rs, group)
+			pods, err := psmdb.GetGroupPods(ctx, cl, cr, group)
 			if err != nil {
 				return nil, errors.Wrapf(err, "get pods of group %s", group.Name)
 			}

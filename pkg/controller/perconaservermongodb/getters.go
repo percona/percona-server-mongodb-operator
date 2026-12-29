@@ -223,33 +223,29 @@ func (r *ReconcilePerconaServerMongoDB) getMemberStatefulsets(
 }
 
 // getEligibleMemberPod returns a pod suitable for a specific operation, chosen
-// across every group of the replica set.
+// across the given groups in order.
 //
 // Selection is by the predicate.
 func (r *ReconcilePerconaServerMongoDB) getEligibleMemberPod(
 	ctx context.Context,
 	cr *api.PerconaServerMongoDB,
 	rs *api.ReplsetSpec,
-	set *membergroup.Set,
+	groups []membergroup.Group,
 	eligible func(membergroup.Group, *corev1.Pod) bool,
 ) (*corev1.Pod, *membergroup.Group, error) {
-	for _, group := range set.GetAll() {
+	for _, group := range groups {
 		if group.Replicas == 0 {
 			continue
 		}
 
-		pods, err := psmdb.GetGroupPods(ctx, r.client, cr, rs, group)
+		pods, err := psmdb.GetGroupPods(ctx, r.client, cr, group)
 		if err != nil {
 			return nil, nil, err
 		}
 
-		for i := range pods.Items {
-			pod := &pods.Items[i]
-			if ordinal, ok := naming.PodOrdinal(pod.Name); !ok || ordinal >= int(group.Replicas) {
-				continue
-			}
-			if eligible(group, pod) {
-				return pod, &group, nil
+		for _, pod := range group.DesiredPods(pods.Items) {
+			if eligible(group, &pod) {
+				return &pod, &group, nil
 			}
 		}
 	}
@@ -261,8 +257,8 @@ func (r *ReconcilePerconaServerMongoDB) getEligibleMemberPod(
 // the replset passes the check, as opposed to an error reading the pods.
 var errNoEligibleMemberPod = errors.New("no eligible member pod")
 
-func IsReadyDataBearingPod(group membergroup.Group, pod *corev1.Pod) bool {
-	return group.DataBearing &&
+func isReadyDataBearingPod(group membergroup.Group, pod *corev1.Pod) bool {
+	return group.DataBearing() &&
 		k8s.IsContainerAndPodRunning(*pod, group.ContainerName) &&
 		isPodReady(*pod)
 }

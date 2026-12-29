@@ -256,68 +256,6 @@ func TestGetRSPodsForUndeclaredReplset(t *testing.T) {
 			"selector loses the replset label")
 }
 
-func TestSelectDesiredOrdinals(t *testing.T) {
-	pod := func(name string) corev1.Pod {
-		return corev1.Pod{Name: name}
-	}
-
-	all := []corev1.Pod{
-		pod("cluster1-rs0-0"),
-		pod("cluster1-rs0-1"),
-		pod("cluster1-rs0-2"),
-		pod("cluster1-rs0-10"),
-	}
-
-	tests := map[string]struct {
-		pods     []corev1.Pod
-		replicas int32
-		want     []string
-	}{
-		"zero keeps nothing": {
-			pods: all, replicas: 0, want: []string{},
-		},
-		"one keeps the lowest ordinal": {
-			pods: all, replicas: 1, want: []string{"cluster1-rs0-0"},
-		},
-		"three keeps ordinals 0 to 2": {
-			pods: all, replicas: 3,
-			want: []string{"cluster1-rs0-0", "cluster1-rs0-1", "cluster1-rs0-2"},
-		},
-		"eleven keeps the double-digit ordinal too": {
-			pods: all, replicas: 11,
-			want: []string{"cluster1-rs0-0", "cluster1-rs0-1", "cluster1-rs0-2", "cluster1-rs0-10"},
-		},
-		"a name with no ordinal is dropped": {
-			pods: []corev1.Pod{pod("cluster1-rs0"), pod("cluster1-rs0-0")}, replicas: 3,
-			want: []string{"cluster1-rs0-0"},
-		},
-		"a non-numeric suffix is dropped": {
-			pods: []corev1.Pod{pod("cluster1-rs0-abc"), pod("cluster1-rs0-0")}, replicas: 3,
-			want: []string{"cluster1-rs0-0"},
-		},
-		"input order is preserved, not sorted": {
-			// The caller sorts before filtering; this must not reorder.
-			pods: []corev1.Pod{pod("cluster1-rs0-2"), pod("cluster1-rs0-0")}, replicas: 3,
-			want: []string{"cluster1-rs0-2", "cluster1-rs0-0"},
-		},
-		"no pods": {
-			pods: nil, replicas: 3, want: []string{},
-		},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			got := selectDesiredOrdinals(tt.pods, tt.replicas)
-
-			names := make([]string, 0, len(got))
-			for i := range got {
-				names = append(names, got[i].Name)
-			}
-			assert.Equal(t, tt.want, names)
-		})
-	}
-}
-
 func TestGetGroupPods(t *testing.T) {
 	rs := &api.ReplsetSpec{Name: "rs0", Instances: []api.InstanceSpec{
 		{Name: "hot", Replicas: 2, VolumeSpec: gettersVol()},
@@ -333,20 +271,20 @@ func TestGetGroupPods(t *testing.T) {
 	set, err := membergroup.Resolve(cr, rs)
 	require.NoError(t, err)
 
-	hot, ok := set.GetByName("hot")
+	hot, ok := set.ByName("hot")
 	require.True(t, ok)
 
-	pods, err := GetGroupPods(t.Context(), cl, cr, rs, hot)
+	pods, err := GetGroupPods(t.Context(), cl, cr, hot)
 	require.NoError(t, err)
 	assert.Equal(t,
 		[]string{"cluster1-rs0-hot-0", "cluster1-rs0-hot-1", "cluster1-rs0-hot-2"},
 		podNames(pods),
 		"every observed pod is returned, including the one above the declared replicas")
 
-	cold, ok := set.GetByName("cold")
+	cold, ok := set.ByName("cold")
 	require.True(t, ok)
 
-	pods, err = GetGroupPods(t.Context(), cl, cr, rs, cold)
+	pods, err = GetGroupPods(t.Context(), cl, cr, cold)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"cluster1-rs0-cold-0"}, podNames(pods),
 		"a sibling group's pods are not returned")

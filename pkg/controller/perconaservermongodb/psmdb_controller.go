@@ -568,7 +568,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileReplset(ctx context.Context, cr
 		return errors.Wrapf(err, "resolve member groups for %s", replset.Name)
 	}
 
-	for _, group := range set.GetAll() {
+	for _, group := range set.All() {
 		if _, err := r.reconcileStatefulSet(ctx, cr, replset, group); err != nil {
 			return errors.Errorf("reconcile StatefulSet %s for %s: %v", group.STSName, replset.Name, err)
 		}
@@ -582,7 +582,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileReplset(ctx context.Context, cr
 	// labels but are not members, and non-voting members don't count towards a
 	// majority: neither may use up the budget or satisfy minAvailable.
 	excluded := []string{naming.ComponentSearch}
-	for _, group := range set.GetAll() {
+	for _, group := range set.All() {
 		if group.Member.Votes == 0 {
 			excluded = append(excluded, group.Component)
 		}
@@ -862,30 +862,13 @@ func (r *ReconcilePerconaServerMongoDB) safeDownscale(ctx context.Context, cr *a
 			return false, err
 		}
 
-		for _, group := range set.GetAll() {
+		for _, group := range set.All() {
 			want, ok := target[group.STSName]
 			if !ok || want == group.Replicas {
 				continue
 			}
 			isDownscale = true
-
-			if rs.InstanceMode() {
-				if inst := rs.Instance(group.Name); inst != nil {
-					inst.Replicas = want
-				}
-				continue
-			}
-
-			switch group.Name {
-			case naming.GroupMongod:
-				rs.SetMongodSize(want)
-			case naming.GroupArbiter:
-				rs.Arbiter.Size = want
-			case naming.GroupNonVoting:
-				rs.NonVoting.Size = want
-			case naming.GroupHidden:
-				rs.Hidden.Size = want
-			}
+			rs.SetGroupReplicas(group.Name, want)
 		}
 	}
 
@@ -1171,7 +1154,7 @@ func (r *ReconcilePerconaServerMongoDB) deleteOrphanPVCs(ctx context.Context, cr
 			return errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 		}
 
-		for _, group := range set.GetDataBearing() {
+		for _, group := range set.DataBearing() {
 			if err := r.deleteGroupOrphanPVCs(ctx, cr, group); err != nil {
 				return errors.Wrapf(err, "group %s of replset %s", group.Name, rs.Name)
 			}
@@ -1398,13 +1381,13 @@ func (r *ReconcilePerconaServerMongoDB) reconcileMongodConfigMaps(ctx context.Co
 		}
 
 		want := make(map[string]struct{}, set.Len()*2)
-		for _, group := range set.GetAll() {
+		for _, group := range set.All() {
 			want[group.ConfigName] = struct{}{}
 			if err := reconcileConfigMap(rs, group.ConfigName, string(group.Configuration)); err != nil {
 				return errors.Wrapf(err, "reconcile config map for group %s", group.Name)
 			}
 
-			hookName := naming.GroupHookScriptConfigMapName(cr, rs, group.Component)
+			hookName := naming.HookScriptConfigMapName(cr, rs, group.Component)
 			want[hookName] = struct{}{}
 			if err := reconcileHookscript(rs, group.Component, group.MultiAZ.HookScript); err != nil {
 				return errors.Wrapf(err, "reconcile hookscript for group %s", group.Name)
@@ -2260,14 +2243,14 @@ func (r *ReconcilePerconaServerMongoDB) getStatefulSetsToRemove(
 		Namespace: cr.Namespace,
 		LabelSelector: labels.SelectorFromSet(map[string]string{
 			naming.LabelKubernetesInstance: cr.Name,
-			naming.LabelKubernetesReplset:  set.GetReplsetName(),
+			naming.LabelKubernetesReplset:  set.ReplsetName(),
 		}),
 	}); err != nil {
 		return nil, errors.Wrap(err, "list statefulsets")
 	}
 
 	desired := make(map[string]struct{}, set.Len())
-	for _, name := range set.GetStatefulSetNames() {
+	for _, name := range set.StatefulSetNames() {
 		desired[name] = struct{}{}
 	}
 
@@ -2447,7 +2430,7 @@ func (r *ReconcilePerconaServerMongoDB) downscaleTarget(
 		target[sts.Name] = observed - 1
 	}
 
-	for _, group := range set.GetAll() {
+	for _, group := range set.All() {
 		target[group.STSName] = group.Replicas
 
 		sts := new(appsv1.StatefulSet)
@@ -2530,8 +2513,8 @@ func (r *ReconcilePerconaServerMongoDB) shutdownTarget(
 	observed := make([]observedGroup, 0, set.Len())
 	totalRunning := 0
 
-	for _, group := range set.GetAll() {
-		pods, err := psmdb.GetGroupPods(ctx, r.client, cr, rs, group)
+	for _, group := range set.All() {
+		pods, err := psmdb.GetGroupPods(ctx, r.client, cr, group)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2558,7 +2541,7 @@ func (r *ReconcilePerconaServerMongoDB) shutdownTarget(
 
 	for i := range observed {
 		og := &observed[i]
-		if !og.group.DataBearing {
+		if !og.group.DataBearing() {
 			continue
 		}
 		for j := range og.live {
@@ -2750,31 +2733,4 @@ func (r *ReconcilePerconaServerMongoDB) readConfiguredVoters(
 		}
 	}
 	return voters, nil
-}
-
-// applyShutdownTarget writes the target into the working copy of the spec so
-// downstream StatefulSet reconciliation scales the workloads. It never touches
-// a group that is absent from the target.
-func (r *ReconcilePerconaServerMongoDB) applyShutdownTarget(rs *api.ReplsetSpec, target map[string]int32) {
-	if rs.InstanceMode() {
-		for name, want := range target {
-			if inst := rs.Instance(name); inst != nil {
-				inst.Replicas = want
-			}
-		}
-		return
-	}
-
-	for name, want := range target {
-		switch name {
-		case naming.GroupMongod:
-			rs.SetMongodSize(want)
-		case naming.GroupArbiter:
-			rs.Arbiter.Size = want
-		case naming.GroupNonVoting:
-			rs.NonVoting.Size = want
-		case naming.GroupHidden:
-			rs.Hidden.Size = want
-		}
-	}
 }

@@ -91,8 +91,8 @@ func readyMongodPod(t *testing.T, cluster *psmdbv1.PerconaServerMongoDB, ordinal
 	set, err := membergroup.Resolve(cluster, rs)
 	require.NoError(t, err)
 
-	group, ok := set.GetByName(naming.GroupMongod)
-	require.Truef(t, ok, "no mongod group in replset %s (have %v)", rs.Name, set.GetNames())
+	group, ok := set.ByName(psmdbv1.ReservedGroupMongod)
+	require.Truef(t, ok, "no mongod group in replset %s (have %v)", rs.Name, set.StatefulSetNames())
 
 	return &corev1.Pod{
 		Name:      naming.GroupPodName(cluster, rs, group.Name, ordinal),
@@ -860,7 +860,7 @@ func TestRolloutRestoredPVCs(t *testing.T) {
 		assert.True(t, done)
 
 		// Verify a nonvoting PVC was created
-		nvPVCName := config.MongodDataVolClaimName + "-" + naming.NonVotingPodName(clusterWithNV, rsNV, 0)
+		nvPVCName := config.MongodDataVolClaimName + "-" + naming.GroupPodName(clusterWithNV, rsNV, psmdbv1.ReservedGroupNonVoting, 0)
 		nvPVC := &corev1.PersistentVolumeClaim{}
 		err = r.client.Get(ctx, types.NamespacedName{Name: nvPVCName, Namespace: ns}, nvPVC)
 		require.NoError(t, err, "expected nonvoting PVC to be created")
