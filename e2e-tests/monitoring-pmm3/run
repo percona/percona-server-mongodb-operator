@@ -66,72 +66,47 @@ verify_custom_cluster_name() {
 	return $verified
 }
 
-check_custom_pmm_probes() {
-	desc 'verify custom PMM liveness/readiness probes set via CR are applied'
+check_custom_probes() {
+	local generation
+	# The pmm and logcollector probes sit on different containers, so one patch checks both
+	# with one rs0 rollout to apply them and one to revert them.
+	desc 'verify custom PMM and logcollector (logs + logrotate) probes set via CR are applied'
 
+	generation=$(kubectl_bin get statefulset "${cluster}-rs0" -o jsonpath='{.metadata.generation}')
 	kubectl_bin patch psmdb ${cluster} --type=json -p='[
 	  {"op":"add","path":"/spec/pmm/livenessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":30,"periodSeconds":15}},
-	  {"op":"add","path":"/spec/pmm/readinessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":5,"periodSeconds":10}}
-	]'
-
-	wait_for_running $cluster-rs0 3
-
-	local liveness readiness
-	liveness=$(kubectl_bin get statefulset/${cluster}-rs0 -o jsonpath='{.spec.template.spec.containers[?(@.name=="pmm-client")].livenessProbe.exec.command[0]}')
-	readiness=$(kubectl_bin get statefulset/${cluster}-rs0 -o jsonpath='{.spec.template.spec.containers[?(@.name=="pmm-client")].readinessProbe.exec.command[0]}')
-
-	if [[ $liveness != "/bin/true" ]]; then
-		echo "error: custom pmm livenessProbe was not applied, got: '$liveness'"
-		exit 1
-	fi
-	if [[ $readiness != "/bin/true" ]]; then
-		echo "error: custom pmm readinessProbe was not applied, got: '$readiness'"
-		exit 1
-	fi
-
-	desc 'revert custom PMM probes to defaults'
-	kubectl_bin patch psmdb ${cluster} --type=json -p='[
-	  {"op":"remove","path":"/spec/pmm/livenessProbe"},
-	  {"op":"remove","path":"/spec/pmm/readinessProbe"}
-	]'
-	wait_for_running $cluster-rs0 3
-}
-
-check_custom_logcollector_probes() {
-	desc 'verify custom logcollector probes (logs + logrotate) set via CR are applied'
-
-	kubectl_bin patch psmdb ${cluster} --type=json -p='[
+	  {"op":"add","path":"/spec/pmm/readinessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":5,"periodSeconds":10}},
 	  {"op":"add","path":"/spec/logcollector/livenessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":30,"periodSeconds":15}},
 	  {"op":"add","path":"/spec/logcollector/readinessProbe","value":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":5,"periodSeconds":10}},
 	  {"op":"add","path":"/spec/logcollector/logrotate","value":{"livenessProbe":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":30},"readinessProbe":{"exec":{"command":["/bin/true"]},"initialDelaySeconds":5}}}
 	]'
 
+	# The old pods still run, so wait_for_running alone returns before the operator applies the patch.
+	wait_for_sts_rollout "${cluster}-rs0" "" 600 "$((generation + 1))"
 	wait_for_running $cluster-rs0 3
 
-	local logs_ready logrotate_live logrotate_ready
-	logs_ready=$(kubectl_bin get statefulset/${cluster}-rs0 -o jsonpath='{.spec.template.spec.containers[?(@.name=="logs")].readinessProbe.exec.command[0]}')
-	logrotate_live=$(kubectl_bin get statefulset/${cluster}-rs0 -o jsonpath='{.spec.template.spec.containers[?(@.name=="logrotate")].livenessProbe.exec.command[0]}')
-	logrotate_ready=$(kubectl_bin get statefulset/${cluster}-rs0 -o jsonpath='{.spec.template.spec.containers[?(@.name=="logrotate")].readinessProbe.exec.command[0]}')
+	local probe container kind command
+	for probe in pmm-client:livenessProbe pmm-client:readinessProbe logs:readinessProbe logrotate:livenessProbe logrotate:readinessProbe; do
+		container=${probe%%:*}
+		kind=${probe#*:}
+		command=$(kubectl_bin get statefulset/${cluster}-rs0 -o jsonpath="{.spec.template.spec.containers[?(@.name==\"$container\")].$kind.exec.command[0]}")
+		if [[ $command != "/bin/true" ]]; then
+			echo "error: custom $container $kind was not applied, got: '$command'"
+			exit 1
+		fi
+	done
 
-	if [[ $logs_ready != "/bin/true" ]]; then
-		echo "error: custom logs readinessProbe was not applied, got: '$logs_ready'"
-		exit 1
-	fi
-	if [[ $logrotate_live != "/bin/true" ]]; then
-		echo "error: custom logrotate livenessProbe was not applied, got: '$logrotate_live'"
-		exit 1
-	fi
-	if [[ $logrotate_ready != "/bin/true" ]]; then
-		echo "error: custom logrotate readinessProbe was not applied, got: '$logrotate_ready'"
-		exit 1
-	fi
-
-	desc 'revert custom logcollector probes to defaults'
+	desc 'revert custom PMM and logcollector probes to defaults'
+	generation=$(kubectl_bin get statefulset "${cluster}-rs0" -o jsonpath='{.metadata.generation}')
 	kubectl_bin patch psmdb ${cluster} --type=json -p='[
+	  {"op":"remove","path":"/spec/pmm/livenessProbe"},
+	  {"op":"remove","path":"/spec/pmm/readinessProbe"},
 	  {"op":"remove","path":"/spec/logcollector/livenessProbe"},
 	  {"op":"remove","path":"/spec/logcollector/readinessProbe"},
 	  {"op":"remove","path":"/spec/logcollector/logrotate"}
 	]'
+	# The old pods still run, so wait_for_running alone returns before the operator applies the patch.
+	wait_for_sts_rollout "${cluster}-rs0" "" 600 "$((generation + 1))"
 	wait_for_running $cluster-rs0 3
 }
 
@@ -381,7 +356,9 @@ kubectl_bin patch secret some-users --type merge --patch '{"stringData": {"PMM_S
 
 desc 'check if all 3 Pods started'
 wait_for_running $cluster-rs0 3
-sleep 90
+for component in rs0 cfg mongos; do
+	wait_for_sts_rollout "$cluster-$component" pmm-client
+done
 
 desc 'check if pmm-client container enabled'
 compare_kubectl statefulset/$cluster-rs0
@@ -390,9 +367,7 @@ compare_kubectl service/$cluster-mongos
 compare_kubectl statefulset/$cluster-cfg
 compare_kubectl statefulset/$cluster-mongos
 
-check_custom_pmm_probes
-
-check_custom_logcollector_probes
+check_custom_probes
 
 desc 'create new PMM token and add it to the secret'
 NEW_TOKEN=$(get_pmm_server_token "operator_new")
@@ -425,12 +400,10 @@ desc 'check mongos metrics'
 MONGOS_POD_NAME=$(kubectl get pod -l app.kubernetes.io/component=mongos -o jsonpath="{.items[0].metadata.name}")
 get_metric_values node_boot_time_seconds $namespace-$MONGOS_POD_NAME $NEW_TOKEN bearer
 
-#wait for QAN
-sleep 90
-
 desc 'check QAN data'
-get_qan_values mongodb "dev-mongod" $NEW_TOKEN bearer
-get_qan_values mongodb "dev-mongos" $NEW_TOKEN bearer
+# QAN data shows up a minute or two after the clients start, so poll for up to 150 seconds.
+get_qan_values mongodb "dev-mongod" $NEW_TOKEN bearer 75
+get_qan_values mongodb "dev-mongos" $NEW_TOKEN bearer 75
 
 desc 'verify that the custom cluster name is configured'
 verify_custom_cluster_name $custom_cluster_name $NEW_TOKEN ${namespace}-${cluster}-mongos-0 ${namespace}-${cluster}-cfg-0 ${namespace}-${cluster}-rs0-0
@@ -445,17 +418,20 @@ for node_id in "${nodeList_from_pmm[@]}"; do
 done
 
 desc 'patch cluster to switch QAN source to mongolog'
+rs0_generation=$(kubectl_bin get statefulset "$cluster-rs0" -o jsonpath='{.metadata.generation}')
+cfg_generation=$(kubectl_bin get statefulset "$cluster-cfg" -o jsonpath='{.metadata.generation}')
 kubectl_bin patch psmdb $cluster --type=json -p='[
   {"op":"add","path":"/spec/pmm/querySource","value":"mongolog"},
   {"op":"replace","path":"/spec/pmm/mongodParams","value":"--enable-all-collectors --environment=dev-mongod-mongolog"}
 ]'
 
+wait_for_sts_rollout "$cluster-rs0" "" 600 "$((rs0_generation + 1))"
+wait_for_sts_rollout "$cluster-cfg" "" 600 "$((cfg_generation + 1))"
 wait_for_running $cluster-rs0 3
-# wait for QAN data to be collected and pushed from mongolog
-sleep 90
 
 desc 'check mongolog QAN data'
-get_qan_values mongodb "dev-mongod-mongolog" $NEW_TOKEN bearer
+# QAN data from mongolog shows up a minute or two after the restart, so poll for up to 150 seconds.
+get_qan_values mongodb "dev-mongod-mongolog" $NEW_TOKEN bearer 75
 
 kubectl_bin patch psmdb ${cluster} --type json -p='[{"op":"add","path":"/spec/pause","value":true}]'
 wait_for_delete "pod/${cluster}-mongos-0"
