@@ -36,6 +36,9 @@ type primaryProvider struct {
 	// leaves the config empty, which the shutdown treats as "no information"
 	// and is what every case that does not care about quorum gets.
 	configVoters int
+	// config and status, if set, are what every member reports.
+	config *mongo.RSConfig
+	status mongo.Status
 }
 
 // withConfigVoters makes ReadConfig report a replica set config holding that
@@ -114,11 +117,19 @@ func (c *primaryFakeClient) ReadConfig(ctx context.Context) (mongo.RSConfig, err
 		return mongo.RSConfig{}, errors.Errorf("replset config unreadable on %s", c.pod)
 	}
 
+	if c.provider.config != nil {
+		return *c.provider.config, nil
+	}
+
 	cnf := mongo.RSConfig{}
 	for i := 0; i < c.provider.configVoters; i++ {
 		cnf.Members = append(cnf.Members, mongo.ConfigMember{ID: i, Votes: 1})
 	}
 	return cnf, nil
+}
+
+func (c *primaryFakeClient) RSStatus(ctx context.Context) (mongo.Status, error) {
+	return c.provider.status, nil
 }
 
 func (c *primaryFakeClient) StepDown(ctx context.Context, seconds int, force bool) error {
