@@ -90,7 +90,11 @@ def read_instance_groups(cluster: str, rs: str = "rs0") -> list[InstanceGroup]:
     groups = []
     for inst in instances:
         name = inst["name"]
-        arbiter_only = bool((inst.get("rsConfig") or {}).get("arbiterOnly", False))
+        rs_config = inst.get("rsConfig")
+        # A reserved name without rsConfig keeps its old role, so this one is an arbiter.
+        arbiter_only = (
+            name == "arbiter" if rs_config is None else bool(rs_config.get("arbiterOnly", False))
+        )
         component, container = _RESERVED.get(
             name, (name, "mongod-arbiter" if arbiter_only else "mongod")
         )

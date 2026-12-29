@@ -280,29 +280,42 @@ def _replset_field(cluster_name: str, rs_name: str, path: str) -> str:
     ).strip()
 
 
+def _side_role_size(cluster_name: str, rs_name: str, block: str, instance: str) -> int:
+    """Members of a side role, declared in its own block or as a reserved instance."""
+    if _replset_field(cluster_name, rs_name, f"{block}.enabled") == "true":
+        size = _replset_field(cluster_name, rs_name, f"{block}.size")
+    else:
+        path = f'instances[?(@.name=="{instance}")].replicas'
+        size = _replset_field(cluster_name, rs_name, path)
+    return int(size or 0)
+
+
 @step("Wait for {expected_pods} pods of {cluster_name} to be running")
 def wait_for_running(
     cluster_name: str, expected_pods: int, check_cluster_readyness: bool = True, timeout: int = 600
 ) -> None:
-    """Wait for all pods of a replset (incl. arbiter/nonvoting/hidden) to be ready."""
-    last_pod = expected_pods - 1
+    """Wait for all pods of a replset to be ready.
+
+    expected_pods counts the mongod pods. The arbiter, non-voting and hidden pods are read
+    from the CR and waited for too.
+    """
     rs_name = cluster_name.split("-")[-1]
+    psmdb = cluster_name.removesuffix(f"-{rs_name}")
 
     for i in range(expected_pods):
-        if i == last_pod and _replset_field(cluster_name, rs_name, "arbiter.enabled") == "true":
-            wait_pod(f"{cluster_name}-arbiter-0")
-        else:
-            wait_pod(f"{cluster_name}-{i}")
+        wait_pod(f"{cluster_name}-{i}")
 
-    for pod_type, component in (("nv", "nonvoting"), ("hidden", "hidden")):
-        if _replset_field(cluster_name, rs_name, f"{component}.enabled") == "true":
-            size = _replset_field(cluster_name, rs_name, f"{component}.size")
-            for i in range(int(size or 0)):
-                wait_pod(f"{cluster_name}-{pod_type}-{i}")
+    for suffix, block, instance in (
+        ("arbiter", "arbiter", "arbiter"),
+        ("nv", "nonvoting", "nonVoting"),
+        ("hidden", "hidden", "hidden"),
+    ):
+        for i in range(_side_role_size(psmdb, rs_name, block, instance)):
+            wait_pod(f"{cluster_name}-{suffix}-{i}")
 
     time.sleep(10)
     if check_cluster_readyness:
-        _wait_cluster_ready(cluster_name.replace(f"-{rs_name}", ""), timeout)
+        _wait_cluster_ready(psmdb, timeout)
 
 
 def wait_deployment_ready(name: str, expected_replicas: int, timeout: int = 300) -> None:
