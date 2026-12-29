@@ -10,6 +10,7 @@ Each guideline holds the rules of one discipline. A review skill under
 | [`architecture.md`](architecture.md) | code placement, reconcile flow, CR changes, compatibility | `review-architecture` |
 | [`go-style.md`](go-style.md) | errors, logging, context, naming, tests, lint | `review-go-style` |
 | [`qa.md`](qa.md) | e2e tests, golden files, Go tests, CI test selection | `review-qa` |
+| [`docs-impact.md`](docs-impact.md) | user-facing changes and their user docs, while the docs live in percona/k8spsmdb-docs | `review-docs` |
 | [`agent-files.md`](agent-files.md) | `AGENTS.md`, guidelines and skills themselves | none, reviewed by code owners |
 
 ## Review procedure

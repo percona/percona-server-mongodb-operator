@@ -1,17 +1,15 @@
 ---
 name: review-pr
-description: Review a pull request or branch across all applicable disciplines (architecture, Go style, QA), add a manual test plan for Go changes, synthesize findings, and prepare a GitHub review comment. Use when asked to review a PR or branch.
+description: Review a pull request or branch across all applicable disciplines (architecture, Go style, QA, user docs), add a manual test plan for Go changes, synthesize findings, and prepare a GitHub review comment. Use when asked to review a PR or branch.
 ---
 
 # Review a pull request or branch
 
 Review a PR or branch across the disciplines that match the changed files,
-following the procedure in `docs/guidelines/README.md`.
+following the procedure in `docs/guidelines/README.md`. Input: a pull request
+number or URL, or a branch name (the current branch by default).
 
 ## 1. Scope
-
-Input: a pull request number or URL, or a branch name (the current branch by
-default).
 
 Collect, before any review starts:
 
@@ -38,8 +36,11 @@ and run only the reviews of the groups that have files:
 | Agent files | `AGENTS.md` files, `docs/guidelines/`, `.agents/`, `.claude/` | checked in step 3 |
 
 A diff with test code only gets `review-qa` alone; it applies the "Tests"
-section of `go-style.md` to Go tests itself. Other files (docs) get no
-review; say so in the report.
+section of `go-style.md` to Go tests itself. Also run `review-docs` when the
+diff is user-facing (CR types in `pkg/apis`, `deploy/cr.yaml`, defaults,
+statuses and conditions, user-visible log or error messages; the full list is
+in `docs/guidelines/docs-impact.md`) or touches the user docs. Other files get
+no review; say so in the report.
 
 ## 2. Review execution
 
@@ -73,11 +74,7 @@ Before showing it, check it against the format list there, item by item, and
 fix what does not match.
 
 Output: present the complete review to the user for approval. Once approved,
-post as one review comment:
-
-```bash
-gh pr review <pr> --comment --body-file <file>
-```
+post it as one review comment: `gh pr review <pr> --comment --body-file <file>`.
 
 If a commit lands on the PR before posting, rerun the reviews on the new
 head, or say in the footer which commit was reviewed.

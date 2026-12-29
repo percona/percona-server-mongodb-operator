@@ -1,7 +1,7 @@
 // Run: node --test .github/scripts/
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { commentableLines, selectComments, fitReviewBody } = require('./ai-review-inline.cjs');
+const { commentableLines, selectComments, fitReviewBody, docsLabelAction } = require('./ai-review-inline.cjs');
 
 const patch = [
   '@@ -10,4 +10,5 @@ func HasActiveJobs(',
@@ -118,4 +118,18 @@ test('fitReviewBody cuts a long summary, links the run and stays under the limit
   assert.ok(body.startsWith('H\n'));
   assert.ok(body.endsWith('\nF'));
   assert.ok(body.includes('[run](https://run)'));
+});
+
+test('docsLabelAction adds the label when the review found missing docs', () => {
+  assert.equal(docsLabelAction('needs-docs\n'), 'add');
+});
+
+test('docsLabelAction removes the label after a review with docs in order', () => {
+  assert.equal(docsLabelAction('ok'), 'remove');
+});
+
+test('docsLabelAction leaves the label alone without a clear answer', () => {
+  for (const signal of [null, undefined, '', 'maybe', 'needs-docs ok']) {
+    assert.equal(docsLabelAction(signal), 'keep', String(signal));
+  }
 });

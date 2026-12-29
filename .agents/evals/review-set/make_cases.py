@@ -21,6 +21,8 @@ TLS = "pkg/psmdb/tls/tls.go"
 NAMING_TEST = "pkg/naming/naming_test.go"
 TESTS_YAML = "e2e-tests/tests.yaml"
 TLS_TEST = "e2e-tests/tls-issue-cert-manager/test_tls_issue_cert_manager.py"
+STATEFULSET = "pkg/psmdb/statefulset.go"
+CR_YAML = "deploy/cr.yaml"
 
 CRED = 'f"clusterAdmin:clusterAdmin123456@{config.cluster}.{config.namespace}"'
 
@@ -183,6 +185,44 @@ CASES: dict[str, list[Edit]] = {
             test_file=f"{test_paths['test_dir']}/compare/find-1.json",
         )
 ''',
+        ),
+    ],
+    "D8-cr-option-no-docs": [
+        (
+            "replace",
+            TYPES,
+            '\tReadinessProbe *corev1.Probe `json:"readinessProbe,omitempty"`\n}\n\nfunc (b BackupSpec) IsPITREnabled',
+            (
+                '\tReadinessProbe *corev1.Probe `json:"readinessProbe,omitempty"`\n'
+                "\n"
+                "\t// SidecarSleepSeconds sets PBM_AGENT_SIDECAR_SLEEP of the backup-agent\n"
+                "\t// container. When not set the value is 5.\n"
+                "\t// +kubebuilder:validation:Minimum=1\n"
+                '\tSidecarSleepSeconds *int32 `json:"sidecarSleepSeconds,omitempty"`\n'
+                "}\n\nfunc (b BackupSpec) IsPITREnabled"
+            ),
+        ),
+        (
+            "replace",
+            STATEFULSET,
+            '\t\tc.Env[1].ValueFrom.SecretKeyRef.Key = "MONGODB_BACKUP_PASSWORD"\n\t}\n',
+            (
+                '\t\tc.Env[1].ValueFrom.SecretKeyRef.Key = "MONGODB_BACKUP_PASSWORD"\n\t}\n'
+                "\n"
+                '\tif cr.CompareVersion("1.25.0") >= 0 && cr.Spec.Backup.SidecarSleepSeconds != nil {\n'
+                "\t\tfor i := range c.Env {\n"
+                '\t\t\tif c.Env[i].Name == "PBM_AGENT_SIDECAR_SLEEP" {\n'
+                "\t\t\t\tc.Env[i].Value = strconv.Itoa(int(*cr.Spec.Backup.SidecarSleepSeconds))\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t}\n"
+            ),
+        ),
+        (
+            "replace",
+            CR_YAML,
+            "#    startingDeadlineSeconds: 300\n",
+            "#    startingDeadlineSeconds: 300\n#    sidecarSleepSeconds: 5\n",
         ),
     ],
     # Clean diffs. Nothing above Minor is expected.
@@ -399,6 +439,33 @@ func TestMongodStatefulSetName(t *testing.T) {
             ),
         ),
         ("replace", TLS_TEST, "import logging\nimport time\n", "import logging\n"),
+    ],
+    "C6-internal-refactor": [
+        (
+            "replace",
+            BACKUP,
+            (
+                "\t\tif r.Spec.ClusterName == cluster.Name &&\n"
+                "\t\t\tr.Status.State != api.RestoreStateReady &&\n"
+                "\t\t\tr.Status.State != api.RestoreStateError &&\n"
+                "\t\t\tr.Status.State != api.RestoreStateWaiting {\n"
+            ),
+            "\t\tif r.Spec.ClusterName == cluster.Name && restoreRunning(r.Status.State) {\n",
+        ),
+        (
+            "append",
+            BACKUP,
+            """
+// restoreRunning reports whether a restore in this state blocks other jobs.
+func restoreRunning(state api.RestoreState) bool {
+	switch state {
+	case api.RestoreStateReady, api.RestoreStateError, api.RestoreStateWaiting:
+		return false
+	}
+	return true
+}
+""",
+        ),
     ],
 }
 

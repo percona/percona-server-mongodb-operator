@@ -21,6 +21,10 @@ Run the commands from the "Checks to run before pushing" table in `AGENTS.md`
 that match the changed files. If CR types or RBAC changed, run
 `make generate manifests` and confirm that `git status` shows no new changes.
 
+User docs: when `docs/AGENTS.md` exists and the diff changes the docs, build
+them with `mkdocs build --strict` as that file describes. Otherwise report the
+docs build as not verified: the docs live in percona/k8spsmdb-docs.
+
 ## 2. Tests
 
 - Go: `make test`. Run the changed packages first, then the full target.
@@ -37,7 +41,10 @@ that match the changed files. If CR types or RBAC changed, run
 ## 3. Acceptance criteria
 
 For each criterion report done, partly done or not done, with the evidence:
-the command and its result, the test name, or the file and line.
+the command and its result, the test name, or the file and line. Every
+user-facing criterion (`docs/guidelines/docs-impact.md` says what is
+user-facing) has a docs change in the diff or a line in the Documentation
+section of the PR description; otherwise it is partly done.
 
 ## 4. Reviews
 
@@ -48,7 +55,9 @@ Run the review skills that match the diff:
   behavior has a unit or envtest test;
 - test code anywhere: a path with an `e2e-tests/` segment, `test_*.py`,
   `*_test.go`, golden files, `e2e-tests/tests.yaml`, and the scripts and
-  `make` targets that run tests: `review-qa`.
+  `make` targets that run tests: `review-qa`;
+- user-facing changes (see `docs/guidelines/docs-impact.md`) or user docs:
+  `review-docs`.
 
 If your tool runs subagents, run them in parallel. Otherwise run each in a
 fresh session, so the review does not inherit this session's assumptions.
@@ -67,6 +76,7 @@ The reviews must cover the commit you push.
 ```
 Checks: <command>: pass | fail (<summary>)
 Tests: <command>: pass | fail | not run (<reason>)
+Docs: <docs change | Documentation section | none (<reason>)>; build: pass | fail | not verified (<reason>)
 Acceptance criteria:
   1. <criterion>: done | partly | not done. Evidence: <...>
 Not verified: <item>: <reason>
