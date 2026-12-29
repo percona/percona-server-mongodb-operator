@@ -48,8 +48,8 @@ func TestCanRestartMember(t *testing.T) {
 	for _, tt := range []struct {
 		name      string
 		instances []api.InstanceSpec
-		// ready maps a group name to its StatefulSet's ReadyReplicas. A group
-		// absent from the map gets no StatefulSet at all.
+		// ready maps a group name to how many of its pods are ready. A group
+		// absent from the map gets no StatefulSet and no pods.
 		ready map[string]int32
 		// update is the group to restart a member of, mongod if empty.
 		update string
@@ -152,48 +152,223 @@ func TestCanRestartMember(t *testing.T) {
 			set, err := membergroup.Resolve(cr, rs)
 			require.NoError(t, err)
 
-			objs := []client.Object{cr}
-			for name, ready := range tt.ready {
-				g := resolveGroup(t, cr, rs, name)
-				objs = append(objs, groupSTS(cr, rs, g, g.Replicas, ready))
-			}
-			r := buildFakeClient(objs...)
+			r := buildFakeClient(append(groupObjs(t, cr, rs, tt.ready), cr)...)
 
-			unavailable, err := r.unavailableVoters(t.Context(), cr, set)
+			voters, err := r.replsetVoters(t.Context(), cr, rs, set)
 			require.NoError(t, err)
 
 			group := resolveGroup(t, cr, rs, cmp.Or(tt.update, naming.GroupMongod))
-			assert.Equal(t, tt.want, canRestartMember(set, group, unavailable))
+			assert.Equal(t, tt.want, canRestartMember(group, voters))
 		})
 	}
 }
 
-// TestUnavailableVoterPods covers the names logged when an update waits.
-func TestUnavailableVoterPods(t *testing.T) {
-	t.Parallel()
+// groupObjs returns the StatefulSets and pods of the groups in ready, which maps
+// a group name to how many of its pods are ready.
+func groupObjs(t *testing.T, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, ready map[string]int32) []client.Object {
+	t.Helper()
 
-	cr := instanceCR(t, "sm-cr", "sm", []api.InstanceSpec{voting("mongod", 3), voting("hot", 1)}, unsafeSize)
-	rs := cr.Spec.Replsets[0]
-	set, err := membergroup.Resolve(cr, rs)
-	require.NoError(t, err)
-
-	mongod := resolveGroup(t, cr, rs, naming.GroupMongod)
-	pod := func(name string, ready bool) *corev1.Pod {
-		return &corev1.Pod{
-			Name: name, Namespace: cr.Namespace, Labels: mongod.Labels,
-			Status: corev1.PodStatus{
-				Phase:             corev1.PodRunning,
-				ContainerStatuses: []corev1.ContainerStatus{{Name: mongod.ContainerName, Ready: ready}},
-				Conditions:        []corev1.PodCondition{{Type: corev1.ContainersReady, Status: map[bool]corev1.ConditionStatus{true: corev1.ConditionTrue, false: corev1.ConditionFalse}[ready]}},
-			},
+	var objs []client.Object
+	for name, n := range ready {
+		g := resolveGroup(t, cr, rs, name)
+		objs = append(objs, groupSTS(cr, rs, g, g.Replicas, n))
+		for i := range g.Replicas {
+			pod := groupPod(cr, rs, g, int(i))
+			if i >= n {
+				pod = notReady(pod)
+			}
+			objs = append(objs, pod)
 		}
 	}
-	// rs0-2 and the only pod of hot don't exist.
-	r := buildFakeClient(cr, pod("sm-cr-rs0-0", true), pod("sm-cr-rs0-1", false))
+	return objs
+}
 
-	got, err := r.unavailableVoterPods(t.Context(), cr, rs, set, map[string]int32{"mongod": 2, "hot": 1})
-	require.NoError(t, err)
-	assert.Equal(t, []string{"sm-cr-rs0-hot-0", "sm-cr-rs0-1", "sm-cr-rs0-2"}, got)
+// TestCanRestartMemberLiveConfig covers replica sets whose live config doesn't
+// match the votes in the CR.
+func TestCanRestartMemberLiveConfig(t *testing.T) {
+	t.Parallel()
+
+	arbiter := api.InstanceSpec{Name: "arb", Replicas: 1, RSConfig: &api.MemberConfigSpec{
+		ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))}}
+
+	member := func(pod string, votes int) mongo.ConfigMember {
+		return mongo.ConfigMember{Host: "old-host-of-" + pod, Votes: votes, Tags: mongo.ReplsetTags{"podName": pod}}
+	}
+	external := func(host string) mongo.ConfigMember {
+		return mongo.ConfigMember{Host: host, Votes: 1, Tags: mongo.ReplsetTags{"external": "true"}}
+	}
+	// matched by host, since arbiters have no tags
+	arbiterMember := mongo.ConfigMember{
+		Host: "sm-cr-rs0-arb-0.sm-cr-rs0.sm.svc.cluster.local:27017", Votes: 1, ArbiterOnly: true}
+	mongods := func(n int) []mongo.ConfigMember {
+		var out []mongo.ConfigMember
+		for i := range n {
+			out = append(out, member("sm-cr-rs0-"+strconv.Itoa(i), 1))
+		}
+		return out
+	}
+
+	for _, tt := range []struct {
+		name      string
+		instances []api.InstanceSpec
+		ready     map[string]int32
+		live      []mongo.ConfigMember
+		// down are the hosts the replica set status reports as down.
+		down []string
+		// uninitialized replica sets and unreadable configs use the CR's votes.
+		uninitialized bool
+		unreadable    bool
+		update        string
+		want          bool
+		wantNames     []string
+	}{
+		{
+			// Votes 1→0 is declared but not applied: 5 votes, 3 left up, and
+			// restarting a mongod would leave 2.
+			name:      "a group losing its votes still votes",
+			instances: []api.InstanceSpec{voting("mongod", 3), nonVotingInst("hot", 2)},
+			ready:     map[string]int32{"mongod": 3, "hot": 0},
+			live:      append(mongods(3), member("sm-cr-rs0-hot-0", 1), member("sm-cr-rs0-hot-1", 1)),
+			want:      false,
+			wantNames: []string{"sm-cr-rs0-hot-0", "sm-cr-rs0-hot-1"},
+		},
+		{
+			name:      "updating a group that is losing its votes",
+			instances: []api.InstanceSpec{voting("mongod", 3), nonVotingInst("hot", 1)},
+			ready:     map[string]int32{"mongod": 2, "hot": 1},
+			live:      append(mongods(3), member("sm-cr-rs0-hot-0", 1)),
+			update:    "hot",
+			want:      false,
+			wantNames: []string{"sm-cr-rs0-2"},
+		},
+		{
+			// Votes 0→1 is declared but not applied.
+			name:      "a group gaining votes doesn't vote yet",
+			instances: []api.InstanceSpec{voting("mongod", 3), voting("hot", 2)},
+			ready:     map[string]int32{"mongod": 3, "hot": 0},
+			live:      append(mongods(3), member("sm-cr-rs0-hot-0", 0), member("sm-cr-rs0-hot-1", 0)),
+			want:      true,
+		},
+		{
+			name:      "a group that hasn't joined doesn't vote yet",
+			instances: []api.InstanceSpec{voting("mongod", 3), voting("hot", 1)},
+			ready:     map[string]int32{"mongod": 3},
+			live:      mongods(3),
+			want:      true,
+		},
+		{
+			name:      "a voter whose pod is missing",
+			instances: []api.InstanceSpec{voting("mongod", 3), voting("hot", 1)},
+			ready:     map[string]int32{"mongod": 3},
+			live:      append(mongods(3), member("sm-cr-rs0-hot-0", 1)),
+			want:      false,
+			wantNames: []string{"sm-cr-rs0-hot-0"},
+		},
+		{
+			name:      "a removed group is still in the config",
+			instances: []api.InstanceSpec{voting("mongod", 3)},
+			ready:     map[string]int32{"mongod": 3},
+			live:      append(mongods(3), member("sm-cr-rs0-gone-0", 1), member("sm-cr-rs0-gone-1", 1)),
+			want:      false,
+			wantNames: []string{"sm-cr-rs0-gone-0", "sm-cr-rs0-gone-1"},
+		},
+		{
+			name:      "an arbiter that is up is matched by host",
+			instances: []api.InstanceSpec{voting("mongod", 2), arbiter},
+			ready:     map[string]int32{"mongod": 2, "arb": 1},
+			live:      append(mongods(2), arbiterMember),
+			want:      true,
+		},
+		{
+			name:      "an arbiter that is down is matched by host",
+			instances: []api.InstanceSpec{voting("mongod", 2), arbiter},
+			ready:     map[string]int32{"mongod": 2, "arb": 0},
+			live:      append(mongods(2), arbiterMember),
+			want:      false,
+			wantNames: []string{"sm-cr-rs0-arb-0"},
+		},
+		{
+			name:      "external voters keep the majority",
+			instances: []api.InstanceSpec{voting("mongod", 2), voting("hot", 1)},
+			ready:     map[string]int32{"mongod": 2, "hot": 0},
+			live:      append(mongods(2), member("sm-cr-rs0-hot-0", 1), external("ext-0"), external("ext-1")),
+			want:      true,
+			wantNames: []string{"sm-cr-rs0-hot-0"},
+		},
+		{
+			name:      "an external voter is down as well",
+			instances: []api.InstanceSpec{voting("mongod", 2), voting("hot", 1)},
+			ready:     map[string]int32{"mongod": 2, "hot": 0},
+			live:      append(mongods(2), member("sm-cr-rs0-hot-0", 1), external("ext-0"), external("ext-1")),
+			down:      []string{"ext-1"},
+			want:      false,
+			wantNames: []string{"sm-cr-rs0-hot-0", "ext-1"},
+		},
+		{
+			// This cluster can't bring the other site back, so a lost site
+			// must not hold back its updates.
+			name:      "only external voters are down",
+			instances: []api.InstanceSpec{voting("mongod", 3)},
+			ready:     map[string]int32{"mongod": 3},
+			live:      append(mongods(3), external("ext-0"), external("ext-1")),
+			down:      []string{"ext-0", "ext-1"},
+			want:      true,
+			wantNames: []string{"ext-0", "ext-1"},
+		},
+		{
+			name:          "an uninitialized replica set uses the CR",
+			instances:     []api.InstanceSpec{voting("mongod", 3), voting("hot", 1)},
+			ready:         map[string]int32{"mongod": 3, "hot": 0},
+			live:          mongods(3),
+			uninitialized: true,
+			want:          false,
+			wantNames:     []string{"sm-cr-rs0-hot-0"},
+		},
+		{
+			name:       "an unreadable config falls back to the CR",
+			instances:  []api.InstanceSpec{voting("mongod", 3), voting("hot", 1)},
+			ready:      map[string]int32{"mongod": 3, "hot": 0},
+			live:       mongods(3),
+			unreadable: true,
+			want:       false,
+			wantNames:  []string{"sm-cr-rs0-hot-0"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cr := instanceCR(t, "sm-cr", "sm", tt.instances, unsafeSize)
+			rs := cr.Spec.Replsets[0]
+			cr.Status.Replsets = map[string]api.ReplsetStatus{rs.Name: {Initialized: !tt.uninitialized}}
+
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+
+			provider := newPrimaryProvider()
+			provider.config = new(mongo.RSConfig)
+			for i, m := range tt.live {
+				m.ID = i
+				provider.config.Members = append(provider.config.Members, m)
+
+				state := mongo.MemberStateSecondary
+				if slices.Contains(tt.down, m.Host) {
+					state = mongo.MemberStateDown
+				}
+				provider.status.Members = append(provider.status.Members, &mongo.Member{Id: i, Name: m.Host, State: state})
+			}
+			if tt.unreadable {
+				provider.withUnreadableConfig("sm-cr-rs0-0", "sm-cr-rs0-1", "sm-cr-rs0-2")
+			}
+
+			r := buildFakeClient(append(groupObjs(t, cr, rs, tt.ready), cr)...)
+			r.mongoClientProvider = provider
+
+			voters, err := r.replsetVoters(t.Context(), cr, rs, set)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantNames, unavailableVoterNames(voters))
+
+			group := resolveGroup(t, cr, rs, cmp.Or(tt.update, naming.GroupMongod))
+			assert.Equal(t, tt.want, canRestartMember(group, voters))
+		})
+	}
 }
 
 // TestIsArbiterPod covers the check that keeps arbiters out of freeze and
@@ -953,6 +1128,9 @@ func TestSmartUpdateMissingClaims(t *testing.T) {
 				hidden := mockReadyReplsetSts("some-name-rs0-hidden", "some-namespace", "some-name", "rs0", naming.ComponentHidden, *tt.hiddenReady)
 				hidden.Spec.Selector = &metav1.LabelSelector{MatchLabels: maps.Clone(hidden.Labels)}
 				objs = append(objs, hidden)
+				for i := range *tt.hiddenReady {
+					objs = append(objs, mockReadyReplsetPod("some-name-rs0-hidden-"+strconv.Itoa(int(i)), "some-namespace", "some-name", "rs0", naming.ComponentHidden))
+				}
 			}
 
 			provider := &primaryMongoProvider{primary: tt.primary, next: tt.next}

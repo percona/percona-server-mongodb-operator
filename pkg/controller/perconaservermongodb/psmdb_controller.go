@@ -55,6 +55,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/logcollector/logrotate"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/pmm"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/secret"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
@@ -2702,30 +2703,52 @@ func (r *ReconcilePerconaServerMongoDB) configuredVoters(
 	rs *api.ReplsetSpec,
 	pods []corev1.Pod,
 ) (int, bool) {
+	cnf, _, ok := r.readLiveReplset(ctx, cr, rs, pods)
+	if !ok {
+		return 0, false
+	}
+
+	voters := 0
+	for _, member := range cnf.Members {
+		if member.Votes > 0 {
+			voters++
+		}
+	}
+	return voters, true
+}
+
+// readLiveReplset returns the replica set config and status from the first of
+// the pods that can report them, and whether any of them could.
+func (r *ReconcilePerconaServerMongoDB) readLiveReplset(
+	ctx context.Context,
+	cr *api.PerconaServerMongoDB,
+	rs *api.ReplsetSpec,
+	pods []corev1.Pod,
+) (mongo.RSConfig, mongo.Status, bool) {
 	log := logf.FromContext(ctx)
 
 	for i := range pods {
-		voters, err := r.readConfiguredVoters(ctx, cr, rs, pods[i])
+		cnf, status, err := r.readReplsetFromPod(ctx, cr, rs, pods[i])
 		if err != nil {
 			log.V(1).Info("could not read the replset config",
 				"pod", pods[i].Name, "error", err.Error())
 			continue
 		}
-		return voters, true
+		return cnf, status, true
 	}
 
-	return 0, false
+	return mongo.RSConfig{}, mongo.Status{}, false
 }
 
-func (r *ReconcilePerconaServerMongoDB) readConfiguredVoters(
+func (r *ReconcilePerconaServerMongoDB) readReplsetFromPod(
 	ctx context.Context,
 	cr *api.PerconaServerMongoDB,
 	rs *api.ReplsetSpec,
 	pod corev1.Pod,
-) (int, error) {
+) (mongo.RSConfig, mongo.Status, error) {
 	cli, err := r.standaloneClientWithRole(ctx, cr, rs, api.RoleClusterAdmin, pod)
 	if err != nil {
-		return 0, errors.Wrapf(err, "connect to %s", pod.Name)
+		return mongo.RSConfig{}, mongo.Status{}, errors.Wrapf(err, "connect to %s", pod.Name)
 	}
 	defer func() {
 		if err := cli.Disconnect(ctx); err != nil {
@@ -2735,21 +2758,20 @@ func (r *ReconcilePerconaServerMongoDB) readConfiguredVoters(
 
 	cnf, err := cli.ReadConfig(ctx)
 	if err != nil {
-		return 0, errors.Wrapf(err, "read replset config from %s", pod.Name)
+		return mongo.RSConfig{}, mongo.Status{}, errors.Wrapf(err, "read replset config from %s", pod.Name)
 	}
 
 	// An empty read is not a zero-voter replica set, it is no information.
 	if len(cnf.Members) == 0 {
-		return 0, errors.Errorf("replset config read from %s has no members", pod.Name)
+		return mongo.RSConfig{}, mongo.Status{}, errors.Errorf("replset config read from %s has no members", pod.Name)
 	}
 
-	voters := 0
-	for _, member := range cnf.Members {
-		if member.Votes > 0 {
-			voters++
-		}
+	status, err := cli.RSStatus(ctx)
+	if err != nil {
+		return mongo.RSConfig{}, mongo.Status{}, errors.Wrapf(err, "read replset status from %s", pod.Name)
 	}
-	return voters, nil
+
+	return cnf, status, nil
 }
 
 // applyShutdownTarget writes the target into the working copy of the spec so

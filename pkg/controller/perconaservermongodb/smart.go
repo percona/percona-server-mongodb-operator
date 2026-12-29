@@ -118,23 +118,19 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 	if err != nil {
 		return errors.Wrapf(err, "resolve member groups for %s", replset.Name)
 	}
-	unavailable, err := r.unavailableVoters(ctx, cr, set)
+	voters, err := r.replsetVoters(ctx, cr, replset, set)
 	if err != nil {
 		return errors.Wrap(err, "check replset voter availability")
 	}
-	if !canRestartMember(set, group, unavailable) {
-		pods, err := r.unavailableVoterPods(ctx, cr, replset, set, unavailable)
-		if err != nil {
-			return errors.Wrap(err, "list unavailable voters")
-		}
-		log := log.WithValues("unavailable", pods)
+	if !canRestartMember(group, voters) {
+		log := log.WithValues("unavailable", unavailableVoterNames(voters))
 
 		// A missing pod of this StatefulSet can also be the cause: once a volume
 		// claim is added, the StatefulSet controller can't recreate a missing pod
 		// until the lowest pod without the claim is recreated. Restarting another
 		// voter while one is already down risks quorum, so the operator waits and
 		// leaves that decision to a human.
-		if pod, blocked := podBlockingClaimRollout(sfs, list.Items); blocked && group.Member.Votes > 0 {
+		if pod, blocked := podBlockingClaimRollout(sfs, list.Items); blocked {
 			log.Info("can't start/continue 'SmartUpdate': a voting member of this replica set is unavailable, "+
 				"and the statefulset can't recreate its missing pods until this pod gets its volume claims. "+
 				"Delete the pod manually to continue if losing one more voter is acceptable",
@@ -299,96 +295,201 @@ func (r *ReconcilePerconaServerMongoDB) smartUpdate(
 	return nil
 }
 
-// unavailableVoters counts the voting members that are not ready, by group
-// name. Groups with every voter ready are left out.
-func (r *ReconcilePerconaServerMongoDB) unavailableVoters(
+// voter is a replica set member that has a vote.
+type voter struct {
+	// name is the pod name, or the host of a member that has no pod.
+	name string
+	// group is empty for a member that belongs to no declared member group.
+	group       string
+	dataBearing bool
+	available   bool
+	external    bool
+}
+
+// replsetVoters lists the voting members of the replica set.
+//
+// Votes come from the live config, since the CR can be ahead of it: a member
+// whose votes were just set to 0 still counts towards the majority until the
+// replica set is reconfigured. The CR is used only when there is no config yet
+// or no member can report it.
+func (r *ReconcilePerconaServerMongoDB) replsetVoters(
 	ctx context.Context,
 	cr *api.PerconaServerMongoDB,
+	rs *api.ReplsetSpec,
 	set *membergroup.Set,
-) (map[string]int32, error) {
-	unavailable := make(map[string]int32)
+) ([]voter, error) {
+	pods, err := psmdb.GetOutdatedRSPods(ctx, r.client, cr, rs.Name)
+	if err != nil {
+		return nil, errors.Wrapf(err, "get pods of replset %s", rs.Name)
+	}
+
+	if !cr.Status.Replsets[rs.Name].Initialized {
+		return declaredVoters(cr, rs, set, pods.Items), nil
+	}
+
+	var readable []corev1.Pod
+	for _, pod := range pods.Items {
+		if group, ok := set.GetByLabels(pod.Labels); ok && IsReadyDataBearingPod(group, &pod) {
+			readable = append(readable, pod)
+		}
+	}
+
+	cnf, status, ok := r.readLiveReplset(ctx, cr, rs, readable)
+	if !ok {
+		logf.FromContext(ctx).Info("no member could report the replica set config, using the votes declared in the CR", "replset", rs.Name)
+		return declaredVoters(cr, rs, set, pods.Items), nil
+	}
+
+	return r.liveVoters(ctx, cr, rs, set, pods.Items, cnf, status), nil
+}
+
+// declaredVoters lists the voting members the CR asks for. A declared pod that
+// doesn't exist is unavailable.
+func declaredVoters(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, set *membergroup.Set, pods []corev1.Pod) []voter {
+	var voters []voter
 	for _, group := range set.GetAll() {
-		// TODO: read the voter count from live replicaset.
-		// During a votes 1→0 transition, an unavailable member is skipped here even though
-		// it still votes in the live replica set, allowing SmartUpdate to delete another voter and
-		// potentially lose quorum.
-		if group.Member.Votes == 0 || group.Replicas == 0 {
+		if group.Member.Votes == 0 {
+			continue
+		}
+		for _, name := range group.DesiredPodNames(cr, rs) {
+			voters = append(voters, voter{
+				name:        name,
+				group:       group.Name,
+				dataBearing: group.DataBearing,
+				available: slices.ContainsFunc(pods, func(pod corev1.Pod) bool {
+					return pod.Name == name && k8s.IsPodReady(pod)
+				}),
+			})
+		}
+	}
+	return voters
+}
+
+// liveVoters lists the voting members in the live config. Members run by this
+// cluster are available if their pod is ready. External ones have no pod here,
+// so the replica set status decides.
+func (r *ReconcilePerconaServerMongoDB) liveVoters(
+	ctx context.Context,
+	cr *api.PerconaServerMongoDB,
+	rs *api.ReplsetSpec,
+	set *membergroup.Set,
+	pods []corev1.Pod,
+	cnf mongo.RSConfig,
+	status mongo.Status,
+) []voter {
+	log := logf.FromContext(ctx)
+
+	// Arbiters have no tags, so they can be matched only by host.
+	podByHost := make(map[string]string, len(pods))
+	podByName := make(map[string]corev1.Pod, len(pods))
+	for _, pod := range pods {
+		podByName[pod.Name] = pod
+
+		host, err := psmdb.MongoHost(ctx, r.client, cr, cr.Spec.ClusterServiceDNSMode, rs, rs.Expose.Enabled, pod)
+		if err != nil {
+			log.V(1).Info("could not get the host of a pod", "pod", pod.Name, "error", err.Error())
+			continue
+		}
+		podByHost[host] = pod.Name
+	}
+
+	groupByPodName := make(map[string]string)
+	for _, group := range set.GetAll() {
+		for _, name := range group.DesiredPodNames(cr, rs) {
+			groupByPodName[name] = group.Name
+		}
+	}
+
+	up := make(map[int]bool, len(status.Members))
+	for _, member := range status.Members {
+		switch member.State {
+		case mongo.MemberStatePrimary, mongo.MemberStateSecondary, mongo.MemberStateArbiter:
+			up[member.Id] = true
+		}
+	}
+
+	var voters []voter
+	for _, member := range cnf.Members {
+		if member.Votes == 0 {
 			continue
 		}
 
-		// A declared voting group with no workload yet has no ready member.
-		sts := new(appsv1.StatefulSet)
-		err := r.client.Get(ctx,
-			types.NamespacedName{Name: group.STSName, Namespace: cr.Namespace}, sts)
-		if client.IgnoreNotFound(err) != nil {
-			return nil, errors.Wrapf(err, "get statefulset %s", group.STSName)
+		v := voter{name: member.Host, dataBearing: !member.ArbiterOnly}
+
+		if _, ok := member.Tags["external"]; ok || (member.ArbiterOnly && isExternalArbiter(member, rs)) {
+			v.external = true
+			v.available = up[member.ID]
+			voters = append(voters, v)
+			continue
 		}
 
-		if sts.Status.ReadyReplicas < group.Replicas {
-			unavailable[group.Name] = group.Replicas - sts.Status.ReadyReplicas
+		podName, ok := member.Tags["podName"]
+		if !ok {
+			podName, ok = podByHost[member.Host]
 		}
+		if ok {
+			v.name = podName
+			v.group = groupByPodName[podName]
+			pod, exists := podByName[podName]
+			v.available = exists && k8s.IsPodReady(pod)
+		}
+		voters = append(voters, v)
 	}
-
-	return unavailable, nil
+	return voters
 }
 
 // canRestartMember reports whether SmartUpdate may take down one member of the
-// group while the given voters are unavailable.
+// group.
 //
-// A voting group waits for its own members. For the other groups' members it
-// waits only if the restart would leave too few data-bearing voters for a
+// A voting group waits for its own members. For other members of this cluster
+// it waits only if the restart would leave too few data-bearing voters for a
 // majority write: 4 mongods can be updated with the arbiter down (3 of 5 stay),
-// 2 mongods can't (1 of 3). PodDisruptionBudgets don't cover this, since the
-// operator deletes the pods itself.
-func canRestartMember(set *membergroup.Set, group membergroup.Group, unavailable map[string]int32) bool {
-	if len(unavailable) == 0 || group.Member.Votes == 0 {
+// 2 mongods can't (1 of 3). An external voter that is down counts against the
+// majority, but isn't waited for on its own: this cluster can't bring it back.
+// PodDisruptionBudgets don't cover any of this, since the operator deletes the
+// pods itself.
+func canRestartMember(group membergroup.Group, voters []voter) bool {
+	votes, waiting := false, false
+	for _, v := range voters {
+		if v.group == group.Name {
+			if !v.available {
+				return false
+			}
+			votes = true
+		}
+		if !v.available && !v.external {
+			waiting = true
+		}
+	}
+	if !votes || !waiting {
 		return true
 	}
-	if unavailable[group.Name] > 0 {
-		return false
-	}
 
-	voters := min(set.GetVoterCount(), mongo.MaxVotingMembers)
+	// The CR can declare more voters than MongoDB allows.
+	total := min(len(voters), mongo.MaxVotingMembers)
 
-	left := voters - set.GetArbiterMemberCount()
-	for _, g := range set.GetDataBearing() {
-		left -= unavailable[g.Name]
+	left := total
+	for _, v := range voters {
+		if !v.dataBearing || !v.available {
+			left--
+		}
 	}
 	if group.DataBearing {
 		left--
 	}
 
-	majority := voters/2 + 1
+	majority := total/2 + 1
 	return left >= majority
 }
 
-// unavailableVoterPods names the pods behind unavailableVoters: the declared
-// pods of those groups that are missing or not ready.
-func (r *ReconcilePerconaServerMongoDB) unavailableVoterPods(
-	ctx context.Context,
-	cr *api.PerconaServerMongoDB,
-	replset *api.ReplsetSpec,
-	set *membergroup.Set,
-	unavailable map[string]int32,
-) ([]string, error) {
+func unavailableVoterNames(voters []voter) []string {
 	var names []string
-	for _, group := range set.GetAll() {
-		if unavailable[group.Name] == 0 {
-			continue
-		}
-
-		pods := new(corev1.PodList)
-		if err := r.client.List(ctx, pods, client.InNamespace(cr.Namespace), client.MatchingLabels(group.Labels)); err != nil {
-			return nil, errors.Wrapf(err, "list pods of group %s", group.Name)
-		}
-
-		for _, name := range group.DesiredPodNames(cr, replset) {
-			if !slices.ContainsFunc(pods.Items, func(pod corev1.Pod) bool { return pod.Name == name && k8s.IsPodReady(pod) }) {
-				names = append(names, name)
-			}
+	for _, v := range voters {
+		if !v.available {
+			names = append(names, v.name)
 		}
 	}
-	return names, nil
+	return names
 }
 
 func (r *ReconcilePerconaServerMongoDB) stepDownPrimary(
