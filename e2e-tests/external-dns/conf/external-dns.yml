@@ -41,11 +41,13 @@ spec:
         prefix: prod
         domain: mongo.example.com
         ttl: 300
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
   secrets:
     users: some-users

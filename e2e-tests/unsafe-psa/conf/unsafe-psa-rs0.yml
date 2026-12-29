@@ -16,18 +16,24 @@ spec:
     enabled: false
   replsets:
   - name: rs0
-    size: 2
+    instances:
+    - name: mongod
+      replicas: 2
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: arbiter
+      replicas: 1
+      affinity:
+       antiAffinityTopologyKey: "kubernetes.io/hostname"
     affinity:
       antiAffinityTopologyKey: "kubernetes.io/hostname"
     podDisruptionBudget:
       maxUnavailable: 1
     expose:
       enabled: false
-    arbiter:
-      enabled: true
-      size: 1
-      affinity:
-       antiAffinityTopologyKey: "kubernetes.io/hostname"
     resources:
       limits:
         cpu: "300m"
@@ -35,11 +41,6 @@ spec:
       requests:
         cpu: "300m"
         memory: "0.5G"
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
   backup:
     enabled: true
     image: perconalab/percona-server-mongodb-operator:9.9.9-backup

@@ -9,8 +9,10 @@ spec:
     configuration: |
       security:
         enableEncryption: true
-    volumeSpec:
-      emptyDir: {}
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        emptyDir: {}
   secrets:
     users: some-users

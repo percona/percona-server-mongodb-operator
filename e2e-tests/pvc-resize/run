@@ -11,7 +11,7 @@ function patch_pvc_request() {
 
 	echo "Patching PVC request to ${size} in ${cluster}"
 
-	kubectl_bin patch psmdb "${cluster}" --type=json -p='[{"op": "replace", "path": "/spec/replsets/0/volumeSpec/persistentVolumeClaim/resources/requests/storage", "value":"'"${size}"'"}]'
+	kubectl_bin patch psmdb "${cluster}" --type=json -p='[{"op": "replace", "path": "/spec/replsets/0/instances/0/volumeSpec/persistentVolumeClaim/resources/requests/storage", "value":"'"${size}"'"}]'
 }
 
 function get_default_storageclass() {
@@ -83,7 +83,7 @@ function wait_pvc_request_revert() {
 	local retry=0
 
 	echo -n "Waiting for psmdb/${cluster} storage request to revert to ${expected}"
-	until [[ $(kubectl_bin get psmdb "${cluster}" -o jsonpath='{.spec.replsets[0].volumeSpec.persistentVolumeClaim.resources.requests.storage}') == "${expected}" ]]; do
+	until [[ $(kubectl_bin get psmdb "${cluster}" -o jsonpath='{.spec.replsets[0].instances[0].volumeSpec.persistentVolumeClaim.resources.requests.storage}') == "${expected}" ]]; do
 		if [[ $retry -ge 60 ]]; then
 			echo
 			echo "psmdb/${cluster} storage request did not revert to ${expected}, max retries exceeded"

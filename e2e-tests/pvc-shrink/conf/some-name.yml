@@ -52,15 +52,27 @@ spec:
             journalCompressor: snappy
           indexConfig:
             prefixCompression: true
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 10Gi
-    size: 3
-    nonvoting:
-      enabled: true
-      size: 2
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 10Gi
+    - name: arbiter
+      replicas: 1
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        limits:
+          cpu: 300m
+          memory: 0.5G
+        requests:
+          cpu: 100m
+          memory: 0.1G
+    - name: nonVoting
+      replicas: 2
       affinity:
         antiAffinityTopologyKey: none
       resources:
@@ -75,9 +87,8 @@ spec:
           resources:
             requests:
               storage: 10Gi
-    hidden:
-      enabled: true
-      size: 2
+    - name: hidden
+      replicas: 2
       affinity:
         antiAffinityTopologyKey: none
       resources:
@@ -92,17 +103,5 @@ spec:
           resources:
             requests:
               storage: 10Gi
-    arbiter:
-      enabled: true
-      size: 1
-      affinity:
-        antiAffinityTopologyKey: none
-      resources:
-        limits:
-          cpu: 300m
-          memory: 0.5G
-        requests:
-          cpu: 100m
-          memory: 0.1G
   secrets:
     users: some-users

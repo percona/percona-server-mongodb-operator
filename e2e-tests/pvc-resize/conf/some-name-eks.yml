@@ -93,12 +93,14 @@ spec:
             journalCompressor: snappy
           indexConfig:
             prefixCompression: true
-    volumeSpec:
-      persistentVolumeClaim:
-        storageClassName: gp3-resizable
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          storageClassName: gp3-resizable
+          resources:
+            requests:
+              storage: 1Gi
   secrets:
     users: some-users

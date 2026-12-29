@@ -14,24 +14,16 @@ spec:
     enabled: false
   replsets:
     - name: rs0
-      size: 3
-      affinity:
-        antiAffinityTopologyKey: none
-      resources:
-        limits:
-          cpu: 500m
-          memory: 1G
-        requests:
-          cpu: 100m
-          memory: 0.1G
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 3Gi
-      hidden:
-        enabled: true
-        size: 1
+      instances:
+      - name: mongod
+        replicas: 3
+        volumeSpec:
+          persistentVolumeClaim:
+            resources:
+              requests:
+                storage: 3Gi
+      - name: hidden
+        replicas: 1
         affinity:
           antiAffinityTopologyKey: none
         resources:
@@ -46,6 +38,15 @@ spec:
             resources:
               requests:
                 storage: 3Gi
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        limits:
+          cpu: 500m
+          memory: 1G
+        requests:
+          cpu: 100m
+          memory: 0.1G
   secrets:
     users: some-users
   logcollector:

@@ -108,7 +108,7 @@ wait_cluster_consistency ${cluster}
 desc "Scale down unused data-bearing secondary on the replica cluster"
 kubectl_bin config set-context $(kubectl_bin config current-context) --namespace="$replica_namespace"
 kubectl_bin patch psmdb/${cluster} --type=json -p='[
-	{"op":"replace","path":"/spec/replsets/0/size","value":1}
+	{"op":"replace","path":"/spec/replsets/0/instances/0/replicas","value":1}
 ]'
 wait_for_running "${cluster}-rs0" 1 "false"
 

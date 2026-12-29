@@ -45,7 +45,7 @@ def _wait_pvc_size(pvc: str, expected: str, max_attempts: int = 120, delay: int 
 
 
 def _cr_storage(replset: str) -> str:
-    jsonpath = f'{{.spec.replsets[?(@.name=="{replset}")].volumeSpec.persistentVolumeClaim.resources.requests.storage}}'
+    jsonpath = f'{{.spec.replsets[?(@.name=="{replset}")].instances[?(@.name=="mongod")].volumeSpec.persistentVolumeClaim.resources.requests.storage}}'
     return kubectl_bin("get", "psmdb", CLUSTER, "-o", f"jsonpath={jsonpath}").strip()
 
 
@@ -103,7 +103,7 @@ def _patch_replset_storage(replset: str, size: str) -> None:
             [
                 {
                     "op": "replace",
-                    "path": f"/spec/replsets/{idx}/volumeSpec/persistentVolumeClaim/resources/requests/storage",
+                    "path": f"/spec/replsets/{idx}/instances/0/volumeSpec/persistentVolumeClaim/resources/requests/storage",
                     "value": size,
                 }
             ]

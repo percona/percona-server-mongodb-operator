@@ -15,7 +15,14 @@ spec:
     sslInternal: cross-site-sharded-replica-ssl-internal
   replsets:
   - name: rs0
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
     affinity:
       antiAffinityTopologyKey: none
     podDisruptionBudget:
@@ -23,30 +30,6 @@ spec:
     expose:
       enabled: true
       type: ClusterIp
-    nonvoting:
-      enabled: false
-      size: 3
-      affinity:
-        antiAffinityTopologyKey: none
-      podDisruptionBudget:
-        maxUnavailable: 1
-      resources:
-        limits:
-          cpu: "300m"
-          memory: "0.5G"
-        requests:
-          cpu: "300m"
-          memory: "0.5G"
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 1Gi
-    arbiter:
-      enabled: false
-      size: 1
-      affinity:
-        antiAffinityTopologyKey: none
     resources:
       limits:
         cpu: "300m"
@@ -54,13 +37,15 @@ spec:
       requests:
         cpu: "300m"
         memory: "0.5G"
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 3Gi
   - name: rs1
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
     affinity:
       antiAffinityTopologyKey: none
     podDisruptionBudget:
@@ -68,30 +53,6 @@ spec:
     expose:
       enabled: true
       type: ClusterIp
-    nonvoting:
-      enabled: false
-      size: 3
-      affinity:
-        antiAffinityTopologyKey: none
-      podDisruptionBudget:
-        maxUnavailable: 1
-      resources:
-        limits:
-          cpu: "300m"
-          memory: "0.5G"
-        requests:
-          cpu: "300m"
-          memory: "0.5G"
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 1Gi
-    arbiter:
-      enabled: false
-      size: 1
-      affinity:
-        antiAffinityTopologyKey: none
     resources:
       limits:
         cpu: "300m"
@@ -99,11 +60,6 @@ spec:
       requests:
         cpu: "300m"
         memory: "0.5G"
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 3Gi
   sharding:
     enabled: true
 

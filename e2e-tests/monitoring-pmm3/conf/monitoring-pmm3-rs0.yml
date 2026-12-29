@@ -11,12 +11,14 @@ spec:
   - name: rs0
     affinity:
       antiAffinityTopologyKey: none
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     configuration: |
       net:
         port: 27019
