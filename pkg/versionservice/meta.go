@@ -67,14 +67,14 @@ func BuildMeta(ctx context.Context, cl client.Client, cr *api.PerconaServerMongo
 		if err != nil {
 			return Meta{}, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 		}
-		for _, g := range set.GetAll() {
+		for _, g := range set.All() {
 			if g.Replicas == 0 {
 				continue
 			}
 			if g.Member.ArbiterOnly {
 				vm.ArbiterEnabled = true
 			}
-			if g.DataBearing && g.Member.Votes == 0 {
+			if g.DataBearing() && g.Member.Votes == 0 {
 				vm.NonVotingEnabled = true
 			}
 			if len(g.MultiAZ.Sidecars) > 0 {

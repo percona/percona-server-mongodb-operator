@@ -76,108 +76,70 @@ func TestUseImplicitVotePolicy(t *testing.T) {
 	}
 }
 
-func TestInstanceSpecMemberAccessors(t *testing.T) {
+func TestResolveMember(t *testing.T) {
 	tests := map[string]struct {
 		inst InstanceSpec
-
-		wantHasConfig   bool
-		wantPriority    int32
-		wantVotes       int32
-		wantResolved    int32
-		wantHidden      bool
-		wantArbiterOnly bool
-		wantEligible    bool
-		wantDataBearing bool
+		want MemberSettings
 	}{
 		"no rsConfig takes the instance defaults": {
-			inst:          bare("hot", 1),
-			wantHasConfig: false,
-			wantPriority:  defaultInstancePriority, wantVotes: defaultVotes,
-			wantResolved: 2, wantEligible: true, wantDataBearing: true,
+			inst: bare("hot", 1),
+			want: MemberSettings{Priority: defaultInstancePriority, Votes: defaultVotes},
 		},
-		"an empty rsConfig takes the same defaults but is declared": {
-			// Identical values, opposite HasMemberConfig. That difference alone
-			// flips the replica set's vote policy.
-			inst:          declared("hot", 1, &MemberConfigSpec{}),
-			wantHasConfig: true,
-			wantPriority:  defaultInstancePriority, wantVotes: defaultVotes,
-			wantResolved: 2, wantEligible: true, wantDataBearing: true,
+		"an empty rsConfig takes the same defaults": {
+			inst: declared("hot", 1, nil),
+			want: MemberSettings{Priority: defaultInstancePriority, Votes: defaultVotes},
 		},
-		"explicit priority": {
-			inst:          declared("hot", 1, &MemberConfigSpec{Priority: new(int32(10))}),
-			wantHasConfig: true,
-			wantPriority:  10, wantVotes: 1, wantResolved: 10,
-			wantEligible: true, wantDataBearing: true,
-		},
-		"priority zero cannot be elected": {
-			inst:          declared("cold", 1, &MemberConfigSpec{Priority: new(int32(0))}),
-			wantHasConfig: true,
-			wantPriority:  0, wantVotes: 1, wantResolved: 0,
-			wantEligible: false, wantDataBearing: true,
-		},
-		"votes zero flattens the resolved priority": {
-			inst: declared("an", 1, &MemberConfigSpec{
-				Votes: new(int32(0)), Priority: new(int32(0)),
+		"explicit priority and tags": {
+			inst: declared("hot", 1, &MemberConfigSpec{
+				Priority: new(int32(10)), Tags: map[string]string{"workload": "analytics"},
 			}),
-			wantHasConfig: true,
-			wantPriority:  0, wantVotes: 0, wantResolved: 0,
-			wantEligible: false, wantDataBearing: true,
+			want: MemberSettings{Priority: 10, Votes: 1, Tags: map[string]string{"workload": "analytics"}},
 		},
-		"hidden with a stale priority still resolves to zero": {
-			// MongoDB rejects a hidden member with a nonzero priority. The
-			// declared value survives GetPriority so the user's input is not
-			// silently rewritten, but ResolvedPriority is what reaches rs.conf().
+		"votes zero forces priority zero": {
+			inst: declared("an", 1, &MemberConfigSpec{
+				Votes: new(int32(0)), Priority: new(int32(3)),
+			}),
+			want: MemberSettings{},
+		},
+		"hidden with a stale priority resolves to zero": {
 			inst: declared("an", 1, &MemberConfigSpec{
 				Hidden: new(true), Priority: new(int32(5)),
 			}),
-			wantHasConfig: true,
-			wantPriority:  5, wantVotes: 1, wantResolved: 0,
-			wantHidden: true, wantEligible: false, wantDataBearing: true,
+			want: MemberSettings{Votes: 1, Hidden: true},
 		},
-		"arbiterOnly holds no data and cannot be elected": {
-			// Priority is unset here, so GetPriority returns the instance
-			// default of 2 while ResolvedPriority returns 0. Anything reading
-			// GetPriority directly for an arbiter would be wrong.
+		"arbiterOnly drops priority and tags": {
 			inst: declared("arb", 1, &MemberConfigSpec{
-				ArbiterOnly: new(true), Votes: new(int32(1)),
+				ArbiterOnly: new(true), Tags: map[string]string{"a": "b"},
 			}),
-			wantHasConfig: true,
-			wantPriority:  defaultInstancePriority, wantVotes: 1, wantResolved: 0,
-			wantArbiterOnly: true, wantEligible: false, wantDataBearing: false,
+			want: MemberSettings{Votes: 1, ArbiterOnly: true},
 		},
-		"a group scaled to zero keeps its priority but cannot hold the primary": {
-			// ResolvedPriority is a configuration property; eligibility also
-			// needs a member to exist. bootstrapPod depends on the distinction.
-			inst:          declared("hot", 0, &MemberConfigSpec{Priority: new(int32(5))}),
-			wantHasConfig: true,
-			wantPriority:  5, wantVotes: 1, wantResolved: 5,
-			wantEligible: false, wantDataBearing: true,
+		"a reserved name with rsConfig loses its legacy role": {
+			inst: declared(ReservedGroupNonVoting, 1, nil),
+			want: MemberSettings{Priority: defaultInstancePriority, Votes: defaultVotes},
+		},
+		"a bare nonVoting group stays non-voting": {
+			inst: bare(ReservedGroupNonVoting, 2),
+			want: MemberSettings{Tags: map[string]string{ComponentNonVoting: "true"}},
+		},
+		"a bare arbiter stays an arbiter": {
+			inst: bare(ReservedGroupArbiter, 1),
+			want: MemberSettings{Votes: 1, ArbiterOnly: true},
+		},
+		"a bare hidden group stays hidden": {
+			inst: bare(ReservedGroupHidden, 1),
+			want: MemberSettings{Votes: 1, Hidden: true, Tags: map[string]string{ComponentHidden: "true"}},
+		},
+		"a bare mongod group keeps the legacy defaults": {
+			inst: bare(ReservedGroupMongod, 3),
+			want: MemberSettings{Priority: defaultInstancePriority, Votes: defaultVotes},
 		},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tt.wantHasConfig, tt.inst.HasMemberConfig(), "HasMemberConfig")
-			assert.Equal(t, tt.wantPriority, tt.inst.GetPriority(), "GetPriority")
-			assert.Equal(t, tt.wantVotes, tt.inst.GetVotes(), "GetVotes")
-			assert.Equal(t, tt.wantResolved, tt.inst.ResolvedPriority(), "ResolvedPriority")
-			assert.Equal(t, tt.wantHidden, tt.inst.IsHidden(), "IsHidden")
-			assert.Equal(t, tt.wantArbiterOnly, tt.inst.IsArbiterOnly(), "IsArbiterOnly")
-			assert.Equal(t, tt.wantEligible, tt.inst.IsPrimaryEligible(), "IsPrimaryEligible")
-			assert.Equal(t, tt.wantDataBearing, tt.inst.IsDataBearing(), "IsDataBearing")
+			assert.Equal(t, tt.want, tt.inst.ResolveMember())
 		})
 	}
-}
-
-func TestInstanceSpecGetTags(t *testing.T) {
-	assert.Nil(t, bare("hot", 1).GetTags(),
-		"no rsConfig means no tags, not an empty map")
-	assert.Nil(t, declared("hot", 1, &MemberConfigSpec{}).GetTags())
-	assert.Equal(t,
-		map[string]string{"workload": "analytics"},
-		declared("an", 1, &MemberConfigSpec{
-			Tags: map[string]string{"workload": "analytics"},
-		}).GetTags())
 }
 
 func TestInstanceCounts(t *testing.T) {
@@ -283,6 +245,16 @@ func TestInstanceCounts(t *testing.T) {
 			wantMembers: 3, wantVoters: 3, wantDataVoters: 3, wantElectable: 3,
 			wantImplicitPol: false,
 		},
+		"bare reserved names beside a custom group keep their legacy roles": {
+			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
+				bare("hot", 3),
+				bare(ReservedGroupArbiter, 1),
+				bare(ReservedGroupNonVoting, 2),
+				bare(ReservedGroupHidden, 1),
+			}},
+			wantMembers: 7, wantVoters: 5, wantDataVoters: 4, wantElectable: 3,
+			wantImplicitPol: false,
+		},
 	}
 
 	for name, tt := range tests {
@@ -358,6 +330,13 @@ func TestMaxUnavailablePods(t *testing.T) {
 			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
 				bare(ReservedGroupMongod, 3),
 				bare(ReservedGroupHidden, 1),
+			}},
+			want: 1,
+		},
+		"a bare nonVoting group beside a custom group does not vote": {
+			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
+				bare("hot", 3),
+				bare(ReservedGroupNonVoting, 2),
 			}},
 			want: 1,
 		},
@@ -552,7 +531,8 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 			rs: &ReplsetSpec{Instances: []InstanceSpec{
 				declared("hot", 3, &MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(0))}),
 			}},
-			wantErr: "no instance can hold the primary",
+			wantErr: "no instance can hold the primary: at least one instance needs replicas > 0 " +
+				"with votes > 0 and a nonzero effective priority",
 		},
 		"too few data-bearing voters": {
 			// Three voters, but two of them are arbiters, so a single node
@@ -561,7 +541,14 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 				declared("hot", 1, nil),
 				declared("arb", 2, &MemberConfigSpec{ArbiterOnly: new(true), Votes: new(int32(1))}),
 			}},
-			wantErr: "a replica set needs at least 3 data-bearing voting members, got 1",
+			wantErr: "a replica set needs at least 3 data-bearing voting members, got 1. Set spec.unsafeFlags.replsetSize to true to disable this check",
+		},
+		"a bare nonVoting group does not make the voter count odd": {
+			rs: &ReplsetSpec{Instances: []InstanceSpec{
+				bare("hot", 2),
+				bare(ReservedGroupNonVoting, 1),
+			}},
+			wantErr: "the number of voting members must be odd, got 2. Set spec.unsafeFlags.replsetSize to true to disable this check",
 		},
 		"beyond the voting ceiling": {
 			rs:      &ReplsetSpec{Instances: []InstanceSpec{declared("hot", 9, nil)}},
@@ -588,7 +575,7 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 		},
 		"an even voter count": {
 			rs:      &ReplsetSpec{Instances: []InstanceSpec{declared("hot", 4, nil)}},
-			wantErr: "the number of voting members must be odd, got 4",
+			wantErr: "the number of voting members must be odd, got 4. Set spec.unsafeFlags.replsetSize to true to disable this check",
 		},
 		"bare nonVoting and hidden groups count as what they resolve to": {
 			// Three mongods and two hidden members vote, nonVoting does not.
@@ -605,7 +592,7 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 				bare(ReservedGroupNonVoting, 1),
 				bare(ReservedGroupHidden, 1),
 			}},
-			wantErr: "the number of voting members must be odd, got 4",
+			wantErr: "the number of voting members must be odd, got 4. Set spec.unsafeFlags.replsetSize to true to disable this check",
 		},
 		"an even voter count is allowed when unsafe": {
 			rs:     &ReplsetSpec{Instances: []InstanceSpec{declared("hot", 4, nil)}},
@@ -634,8 +621,9 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 			rs: &ReplsetSpec{Instances: []InstanceSpec{
 				declared("hot", 1, &MemberConfigSpec{Votes: new(int32(0)), Priority: new(int32(0))}),
 			}},
-			unsafe:  UnsafeFlags{ReplsetSize: true},
-			wantErr: "no instance can hold the primary",
+			unsafe: UnsafeFlags{ReplsetSize: true},
+			wantErr: "no instance can hold the primary: at least one instance needs replicas > 0 " +
+				"with votes > 0 and a nonzero effective priority",
 		},
 		"unsafe waives only the quorum minimum": {
 			rs:     &ReplsetSpec{Instances: []InstanceSpec{declared("hot", 1, nil)}},
@@ -654,7 +642,7 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 				declared("hot", 3, nil),
 				declared("arb", 2, &MemberConfigSpec{ArbiterOnly: new(true)}),
 			}},
-			wantErr: "a replica set must have at most one arbiter, got 2",
+			wantErr: "a replica set must have at most one arbiter, got 2. Set spec.unsafeFlags.replsetSize to true to disable this check",
 		},
 		"more than one arbiter across groups": {
 			rs: &ReplsetSpec{Instances: []InstanceSpec{
@@ -662,7 +650,7 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 				bare(ReservedGroupArbiter, 1),
 				declared("arb", 1, &MemberConfigSpec{ArbiterOnly: new(true)}),
 			}},
-			wantErr: "a replica set must have at most one arbiter, got 2",
+			wantErr: "a replica set must have at most one arbiter, got 2. Set spec.unsafeFlags.replsetSize to true to disable this check",
 		},
 		"an external arbiter counts too": {
 			rs: &ReplsetSpec{
@@ -672,7 +660,7 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 				},
 				ExternalNodes: []*ExternalNode{{Host: "e1", Votes: 1, ArbiterOnly: true}},
 			},
-			wantErr: "a replica set must have at most one arbiter, got 2",
+			wantErr: "a replica set must have at most one arbiter, got 2. Set spec.unsafeFlags.replsetSize to true to disable this check",
 		},
 		"one arbiter": {
 			rs: &ReplsetSpec{Instances: []InstanceSpec{
@@ -707,7 +695,7 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 				Configuration: MongoConfiguration("net:\n  tls: requireTLS"),
 				Instances:     []InstanceSpec{declared("hot", 3, nil)},
 			},
-			wantErr: "get tls mode",
+			wantErr: "get tls mode: tls configuration is invalid",
 		},
 	}
 
@@ -718,37 +706,9 @@ func TestCheckSafeInstanceDefaults(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			require.EqualError(t, err, tt.wantErr)
 		})
 	}
-}
-
-func TestDerivedStatefulSetName(t *testing.T) {
-	tests := map[string]struct {
-		group string
-		want  string
-	}{
-		// The base group keeps the bare replica set name: renaming it would
-		// orphan every existing StatefulSet.
-		"mongod takes no suffix":       {ReservedGroupMongod, "cluster1-rs0"},
-		"nonVoting uses a short alias": {ReservedGroupNonVoting, "cluster1-rs0-nv"},
-		"arbiter uses its own name":    {ReservedGroupArbiter, "cluster1-rs0-arbiter"},
-		"hidden uses its own name":     {ReservedGroupHidden, "cluster1-rs0-hidden"},
-		"a custom group is appended":   {"hot", "cluster1-rs0-hot"},
-	}
-
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tt.want, DerivedStatefulSetName("cluster1", "rs0", tt.group))
-		})
-	}
-
-	// The collision the "nv" CEL rule exists to prevent: a custom group called
-	// "nv" derives the same StatefulSet name as the reserved nonVoting group.
-	assert.Equal(t,
-		DerivedStatefulSetName("cluster1", "rs0", ReservedGroupNonVoting),
-		DerivedStatefulSetName("cluster1", "rs0", "nv"))
 }
 
 func TestReplsetGetSize(t *testing.T) {
@@ -865,6 +825,73 @@ func TestDefaultPodDisruptionBudget(t *testing.T) {
 			require.NotNil(t, got.MaxUnavailable)
 			assert.Nil(t, got.MinAvailable)
 			assert.Equal(t, tt.want, got.MaxUnavailable.IntVal)
+		})
+	}
+}
+
+func TestSetGroupReplicas(t *testing.T) {
+	legacy := func() *ReplsetSpec {
+		return &ReplsetSpec{Name: "rs0", Size: new(int32(3)),
+			Arbiter:   Arbiter{Enabled: true, Size: 1},
+			NonVoting: NonVotingSpec{Enabled: true, Size: 2},
+			Hidden:    HiddenSpec{Enabled: true, Size: 1}}
+	}
+	sizes := func(rs *ReplsetSpec) map[string]int32 {
+		if rs.InstanceMode() {
+			got := make(map[string]int32, len(rs.Instances))
+			for _, inst := range rs.Instances {
+				got[inst.Name] = inst.Replicas
+			}
+			return got
+		}
+		return map[string]int32{
+			ReservedGroupMongod:    rs.GetMongodSize(),
+			ReservedGroupArbiter:   rs.Arbiter.Size,
+			ReservedGroupNonVoting: rs.NonVoting.Size,
+			ReservedGroupHidden:    rs.Hidden.Size,
+		}
+	}
+
+	tests := map[string]struct {
+		rs     *ReplsetSpec
+		target map[string]int32
+		want   map[string]int32
+	}{
+		"legacy, every group zeroed": {
+			rs:     legacy(),
+			target: map[string]int32{"mongod": 0, "arbiter": 0, "nonVoting": 0, "hidden": 0},
+			want:   map[string]int32{"mongod": 0, "arbiter": 0, "nonVoting": 0, "hidden": 0},
+		},
+		"legacy, a partial target leaves the rest alone": {
+			rs:     legacy(),
+			target: map[string]int32{"mongod": 2},
+			want:   map[string]int32{"mongod": 2, "arbiter": 1, "nonVoting": 2, "hidden": 1},
+		},
+		"legacy, an unknown group is ignored": {
+			rs:     legacy(),
+			target: map[string]int32{"hot": 0},
+			want:   map[string]int32{"mongod": 3, "arbiter": 1, "nonVoting": 2, "hidden": 1},
+		},
+		"instances": {
+			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
+				{Name: "hot", Replicas: 3}, {Name: "cold", Replicas: 1}}},
+			target: map[string]int32{"hot": 1},
+			want:   map[string]int32{"hot": 1, "cold": 1},
+		},
+		"instances, a reserved name that is not declared is ignored": {
+			rs: &ReplsetSpec{Name: "rs0", Instances: []InstanceSpec{
+				{Name: "hot", Replicas: 3}}},
+			target: map[string]int32{"arbiter": 1, "gone": 0},
+			want:   map[string]int32{"hot": 3},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			for group, replicas := range tt.target {
+				tt.rs.SetGroupReplicas(group, replicas)
+			}
+			assert.Equal(t, tt.want, sizes(tt.rs))
 		})
 	}
 }

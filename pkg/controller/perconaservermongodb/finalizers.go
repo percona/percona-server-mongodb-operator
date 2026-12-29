@@ -162,7 +162,12 @@ func (r *ReconcilePerconaServerMongoDB) deleteReplset(ctx context.Context, cr *a
 		return errors.Wrapf(err, "compute shutdown target for replset %s", rs.Name)
 	}
 
-	r.applyShutdownTarget(rs, target)
+	// The target goes into the working copy of the spec so downstream
+	// StatefulSet reconciliation scales the workloads. A group absent from
+	// the target is left alone.
+	for group, want := range target {
+		rs.SetGroupReplicas(group, want)
+	}
 
 	if done {
 		return nil

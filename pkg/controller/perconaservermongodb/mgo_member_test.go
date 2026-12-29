@@ -224,7 +224,7 @@ func TestGetConfigMemberForPodImplicit(t *testing.T) {
 
 			set, err := membergroup.Resolve(cr, rs)
 			require.NoError(t, err)
-			require.Equal(t, membergroup.PolicyImplicit, set.GetPolicy(),
+			require.True(t, set.ImplicitVotes(),
 				"these rows exercise the legacy vote engine")
 
 			group := resolveGroup(t, cr, rs, tt.group)
@@ -376,7 +376,7 @@ func TestGetConfigMemberForPodExplicit(t *testing.T) {
 				}
 			},
 			group:   "an",
-			wantErr: `instance "an" requires priority 0`,
+			wantErr: `spec.replsets[rs0].replsetOverrides[inst-cr-rs0-an-0].priority: instance "an" requires priority 0`,
 		},
 		{
 			name: "a nonzero priority override is rejected on a non-voter",
@@ -388,7 +388,7 @@ func TestGetConfigMemberForPodExplicit(t *testing.T) {
 				}
 			},
 			group:   "ro",
-			wantErr: `instance "ro" requires priority 0`,
+			wantErr: `spec.replsets[rs0].replsetOverrides[inst-cr-rs0-ro-0].priority: instance "ro" requires priority 0`,
 		},
 		{
 			name: "a zero priority override is allowed on a hidden member",
@@ -459,7 +459,7 @@ func TestGetConfigMemberForPodExplicit(t *testing.T) {
 
 			set, err := membergroup.Resolve(cr, rs)
 			require.NoError(t, err)
-			require.Equal(t, membergroup.PolicyExplicit, set.GetPolicy())
+			require.False(t, set.ImplicitVotes())
 
 			g := resolveGroup(t, cr, rs, tt.group)
 			pod := groupPod(cr, rs, g, 0)
@@ -469,8 +469,7 @@ func TestGetConfigMemberForPodExplicit(t *testing.T) {
 
 			got, err := r.getConfigMemberForPod(ctx, cr, rs, set, 0, pod)
 			if tt.wantErr != "" {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.wantErr)
+				require.EqualError(t, err, tt.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -505,6 +504,5 @@ func TestGetConfigMemberForPodUndeclaredGroup(t *testing.T) {
 	r := buildFakeClient(cr, pod)
 
 	_, err = r.getConfigMemberForPod(ctx, cr, rs, set, 0, pod)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "belongs to no declared member group")
+	require.EqualError(t, err, `pod inst-cr-rs0-data-0 belongs to no declared member group (component "gone") in replset rs0`)
 }

@@ -78,8 +78,8 @@ func (r *ReconcilePerconaServerMongoDB) reconcileVPARecommendations(ctx context.
 
 		// Every data-bearing group is a StatefulSet of its own and is sized from
 		// its own VPA object. Arbiters are never sized from recommendations.
-		for _, g := range set.GetDataBearing() {
-			key := naming.GroupVPAStatusKey(cr, g.STSName, g.DataBearing)
+		for _, g := range set.DataBearing() {
+			key := naming.GroupVPAStatusKey(cr, g.STSName)
 			live[key] = struct{}{}
 			if err := r.reconcileComponentVPA(ctx, cr, key, g.ContainerName, g.MultiAZ.Resources, g.VPA); err != nil {
 				return errors.Wrapf(err, "failed to reconcile VPA for group '%s' in replset '%s'", g.Name, rs.Name)

@@ -1,36 +1,36 @@
 package util
 
 import (
-	"sort"
+	"cmp"
+	"slices"
 	"strconv"
+	"strings"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 )
 
+func PodOrdinal(podName string) (int, bool) {
+	idx := strings.LastIndex(podName, "-")
+	if idx < 0 {
+		return -1, false
+	}
+	ordinal, err := strconv.Atoi(podName[idx+1:])
+	if err != nil || ordinal < 0 {
+		return -1, false
+	}
+	return ordinal, true
+}
+
 func SortPodsByOrdinalAsc(pods []corev1.Pod) {
-	sortPodsByOrdinal(pods, func(i, j int) bool { return i < j })
+	slices.SortFunc(pods, compareByOrdinal)
 }
 
 func SortPodsByOrdinalDesc(pods []corev1.Pod) {
-	sortPodsByOrdinal(pods, func(i, j int) bool { return i > j })
+	slices.SortFunc(pods, func(a, b corev1.Pod) int { return compareByOrdinal(b, a) })
 }
 
-func sortPodsByOrdinal(pods []corev1.Pod, less func(i, j int) bool) {
-	sort.Slice(pods, func(i, j int) bool {
-		oi, oj := podOrdinal(&pods[i]), podOrdinal(&pods[j])
-		return less(oi, oj)
-	})
-}
-
-func podOrdinal(pod *corev1.Pod) int {
-	val, ok := pod.GetLabels()[appsv1.PodIndexLabel]
-	if !ok {
-		return -1
-	}
-	ordinal, err := strconv.Atoi(val)
-	if err != nil || ordinal < 0 {
-		return -1
-	}
-	return ordinal
+func compareByOrdinal(a, b corev1.Pod) int {
+	oa, _ := PodOrdinal(a.Name)
+	ob, _ := PodOrdinal(b.Name)
+	return cmp.Or(cmp.Compare(oa, ob), strings.Compare(a.Name, b.Name))
 }

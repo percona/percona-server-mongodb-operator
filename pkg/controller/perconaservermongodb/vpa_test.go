@@ -1303,5 +1303,5 @@ func TestReconcileVPAPerInstanceGroup(t *testing.T) {
 	assert.Len(t, cr.Status.VPAStatus, 2)
 
 	// The StatefulSet builder reads the same key back.
-	assert.Equal(t, "rs0-hot", naming.GroupVPAStatusKey(cr, naming.GroupStatefulSetName(cr, cr.Spec.Replsets[0], "hot"), true))
+	assert.Equal(t, "rs0-hot", naming.GroupVPAStatusKey(cr, naming.GroupStatefulSetName(cr, cr.Spec.Replsets[0], "hot")))
 }

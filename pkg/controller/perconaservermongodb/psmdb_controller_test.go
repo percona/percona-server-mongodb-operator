@@ -682,7 +682,7 @@ func TestDownscaleTargetBudgetsRetiringWorkloads(t *testing.T) {
 	require.NoError(t, err)
 
 	objs := []client.Object{cr}
-	for _, g := range full.GetAll() {
+	for _, g := range full.All() {
 		objs = append(objs, groupSTS(cr, rs, g, g.Replicas, g.Replicas))
 	}
 	r := buildFakeClient(objs...)
@@ -733,7 +733,7 @@ func TestSafeDownscale(t *testing.T) {
 		require.NoError(t, err)
 
 		objs := []client.Object{cr}
-		for _, g := range set.GetAll() {
+		for _, g := range set.All() {
 			// every workload is larger than its declared size
 			objs = append(objs, groupSTS(cr, rs, g, g.Replicas+3, g.Replicas+3))
 		}
@@ -1306,8 +1306,8 @@ func TestReplsetPDBSelectsOnlyVoters(t *testing.T) {
 
 			set, err := membergroup.Resolve(cr, rs)
 			require.NoError(t, err)
-			require.Positive(t, set.GetNonVotingMemberCount())
-			for _, group := range set.GetAll() {
+			require.True(t, slices.ContainsFunc(set.All(), func(g membergroup.Group) bool { return g.Member.Votes == 0 }))
+			for _, group := range set.All() {
 				assert.Equal(t, group.Member.Votes > 0, selector.Matches(labels.Set(group.Labels)), "group %s", group.Name)
 			}
 
@@ -1343,7 +1343,7 @@ func TestRemovedWorkloadsTakeTheirPDB(t *testing.T) {
 		// rs1 still has a workload but is no longer declared.
 		removed := cr.Spec.Replsets[0].DeepCopy()
 		removed.Name = "rs1"
-		group := resolveGroup(t, cr, removed, naming.GroupMongod)
+		group := resolveGroup(t, cr, removed, psmdbv1.ReservedGroupMongod)
 
 		r := buildFakeClient(cr, groupSTS(cr, removed, group, 1, 1), pdb(cr, naming.ReplsetPDBName(cr, "rs0")), pdb(cr, naming.ReplsetPDBName(cr, "rs1")))
 		r.mongoClientProvider = &initMongoClientProvider{cr: cr}

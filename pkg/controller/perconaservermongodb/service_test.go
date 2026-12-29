@@ -464,9 +464,7 @@ func TestExpectedExternalServiceNames(t *testing.T) {
 			set, err := membergroup.Resolve(cr, rs)
 			require.NoError(t, err)
 
-			r := buildFakeClient(cr)
-
-			assert.Equal(t, tt.want, r.expectedExternalServiceNames(cr, rs, set))
+			assert.Equal(t, tt.want, expectedExternalServiceNames(cr, rs, set))
 		})
 	}
 }

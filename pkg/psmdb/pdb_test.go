@@ -31,10 +31,10 @@ func TestPodDisruptionBudgetSelector(t *testing.T) {
 		require.NoError(t, err)
 
 		for name, ls := range map[string]map[string]string{
-			"mongod":         naming.MongodLabels(cr, rs),
-			"arbiter":        naming.ArbiterLabels(cr, rs),
-			"nonVoting":      naming.NonVotingLabels(cr, rs),
-			"hidden":         naming.HiddenLabels(cr, rs),
+			"mongod":         naming.GroupLabels(cr, rs, api.ReservedGroupMongod),
+			"arbiter":        naming.GroupLabels(cr, rs, api.ReservedGroupArbiter),
+			"nonVoting":      naming.GroupLabels(cr, rs, api.ReservedGroupNonVoting),
+			"hidden":         naming.GroupLabels(cr, rs, api.ReservedGroupHidden),
 			"instance group": customGroup,
 		} {
 			assert.True(t, selector.Matches(labels.Set(ls)), "%s pods must be covered", name)

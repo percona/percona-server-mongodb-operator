@@ -650,20 +650,6 @@ func (r *ReconcilePerconaServerMongoDBRestore) resyncStorage(
 	return nil
 }
 
-// restoreGroups returns the member groups that participate in physical restore.
-func (r *ReconcilePerconaServerMongoDBRestore) restoreGroups(
-	ctx context.Context,
-	cluster *psmdbv1.PerconaServerMongoDB,
-	rs *psmdbv1.ReplsetSpec,
-) ([]membergroup.Group, error) {
-	set, err := membergroup.Resolve(cluster, rs)
-	if err != nil {
-		return nil, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
-	}
-
-	return set.GetDataBearing(), nil
-}
-
 var errNoRunningDataBearingPod = errors.New("no running data-bearing pod")
 
 // restorePod returns a pod to exec PBM commands in, along with the group it belongs to.
@@ -684,10 +670,10 @@ func (r *ReconcilePerconaServerMongoDBRestore) restorePod(
 		runningGroup *membergroup.Group
 	)
 
-	groups := set.GetDataBearing()
+	groups := set.DataBearing()
 	for groupIdx := range groups {
 		group := groups[groupIdx]
-		pods, err := psmdb.GetGroupPods(ctx, r.client, cluster, rs, group)
+		pods, err := psmdb.GetGroupPods(ctx, r.client, cluster, group)
 		if err != nil {
 			return nil, nil, errors.Wrapf(err, "get pods of group %s", group.Name)
 		}

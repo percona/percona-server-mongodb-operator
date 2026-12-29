@@ -771,10 +771,10 @@ func TestRestorePod(t *testing.T) {
 		return p
 	}
 	pod := func(ordinal string, running, ready bool) *corev1.Pod {
-		return groupPod("my-cluster-rs0", naming.ContainerMongod, naming.MongodLabels(cluster, rs), ordinal, running, ready)
+		return groupPod("my-cluster-rs0", naming.ContainerMongod, naming.GroupLabels(cluster, rs, psmdbv1.ReservedGroupMongod), ordinal, running, ready)
 	}
 	nvPod := func(running, ready bool) *corev1.Pod {
-		return groupPod("my-cluster-rs0-nv", naming.ContainerNonVoting, naming.NonVotingLabels(cluster, rs), "0", running, ready)
+		return groupPod("my-cluster-rs0-nv", naming.ContainerNonVoting, naming.GroupLabels(cluster, rs, psmdbv1.ReservedGroupNonVoting), "0", running, ready)
 	}
 	terminating := func(p *corev1.Pod) *corev1.Pod {
 		p.DeletionTimestamp = &metav1.Time{Time: time.Now()}

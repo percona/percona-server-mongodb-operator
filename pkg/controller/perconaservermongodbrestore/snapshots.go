@@ -561,8 +561,8 @@ func (r *ReconcilePerconaServerMongoDBRestore) rolloutRestoredPVCs(
 
 		// Every data-bearing group has its own data PVCs. For a legacy replset
 		// these are the mongod (or cfg), nonVoting and hidden statefulsets.
-		components := make([]component, 0, len(set.GetDataBearing()))
-		for _, g := range set.GetDataBearing() {
+		components := make([]component, 0, len(set.DataBearing()))
+		for _, g := range set.DataBearing() {
 			components = append(components, component{
 				sts:    g.STSName,
 				size:   g.Replicas,

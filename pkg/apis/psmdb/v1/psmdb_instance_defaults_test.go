@@ -169,9 +169,7 @@ func TestInstanceSetDefaultsNormalizesVolumeSpec(t *testing.T) {
 			}},
 		}
 		err := inst.SetDefaults(cr, rs)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "spec.replsets[rs0].instances[hot].volumeSpec")
-		assert.Contains(t, err.Error(), "volume.resources.storage can't be empty")
+		require.EqualError(t, err, "spec.replsets[rs0].instances[hot].volumeSpec: volume.resources.storage can't be empty")
 	})
 }
 
@@ -185,10 +183,10 @@ func TestInstanceSetDefaultsValidatesName(t *testing.T) {
 	}{
 		"a lowercase label is fine":   {name: "hot"},
 		"digits and dashes are fine":  {name: "hot-2"},
-		"uppercase is rejected":       {name: "Hot", wantErr: "instances[Hot].name"},
-		"a trailing dash is rejected": {name: "hot-", wantErr: "instances[hot-].name"},
-		"underscores are rejected":    {name: "hot_1", wantErr: "instances[hot_1].name"},
-		"an empty name is rejected":   {name: "", wantErr: "instances[].name"},
+		"uppercase is rejected":       {name: "Hot", wantErr: "spec.replsets[rs0].instances[Hot].name: a lowercase RFC 1123 label must consist of"},
+		"a trailing dash is rejected": {name: "hot-", wantErr: "spec.replsets[rs0].instances[hot-].name: a lowercase RFC 1123 label must consist of"},
+		"underscores are rejected":    {name: "hot_1", wantErr: "spec.replsets[rs0].instances[hot_1].name: a lowercase RFC 1123 label must consist of"},
+		"an empty name is rejected":   {name: "", wantErr: "spec.replsets[rs0].instances[].name: a lowercase RFC 1123 label must consist of"},
 		"nonVoting is exempt": {
 			name: ReservedGroupNonVoting,
 		},
@@ -206,8 +204,7 @@ func TestInstanceSetDefaultsValidatesName(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
 }
@@ -222,9 +219,9 @@ func TestInstanceSetDefaultsRejectsShortGracePeriod(t *testing.T) {
 	}
 
 	err := inst.SetDefaults(cr, rs)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "spec.replsets[rs0].instances[hot]")
-	assert.Contains(t, err.Error(), "terminationGracePeriodSeconds must be at least 30 seconds")
+	require.EqualError(t, err, "spec.replsets[rs0].instances[hot]: reconcile multiAZ options: "+
+		"terminationGracePeriodSeconds must be at least 30 seconds for safe configuration. "+
+		"Set spec.unsafeFlags.terminationGracePeriod to true to disable this check")
 
 	t.Run("unsafeFlags waives it", func(t *testing.T) {
 		cr := testCR(currentCRVersion, TLSModeDisabled)
@@ -412,7 +409,7 @@ func TestValidateInstanceStorage(t *testing.T) {
 			mutate: func(_ *PerconaServerMongoDB, rs *ReplsetSpec) {
 				rs.NonVoting.LogStorage = testStorage("2Gi")
 			},
-			wantErr: "nonvoting and hidden journalStorage/logStorage are not used with instances[]",
+			wantErr: "nonvoting and hidden journalStorage/logStorage are not used with instances[]: declare them on the instance",
 		},
 	}
 
@@ -436,8 +433,7 @@ func TestValidateInstanceStorage(t *testing.T) {
 				require.NoError(t, err)
 				return
 			}
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			require.EqualError(t, err, tt.wantErr)
 		})
 	}
 }

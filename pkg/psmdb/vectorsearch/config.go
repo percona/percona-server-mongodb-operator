@@ -118,10 +118,10 @@ func defaultMongotConfig(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) (mon
 		return cfg, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 	}
 
-	groups := set.GetDataBearing()
+	groups := set.DataBearing()
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Name < groups[j].Name })
 
-	hosts := make([]string, 0, set.GetTotalMemberCount())
+	hosts := make([]string, 0, set.MemberCount())
 	for _, group := range groups {
 		for i := range group.Replicas {
 			hosts = append(hosts, memberHostAndPort(cr, rs, naming.GroupPodName(cr, rs, group.Name, int(i))))

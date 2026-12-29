@@ -758,10 +758,9 @@ func TestTriggerResize(t *testing.T) {
 				rsName = tt.cr.Spec.Replsets[0].Name
 			}
 			group := membergroup.Group{
-				Name:        naming.GroupMongod,
-				VolumeSpec:  volumeSpec,
-				DataBearing: true,
-				Source:      membergroup.SourceRef{ReplsetName: rsName},
+				Name:       api.ReservedGroupMongod,
+				VolumeSpec: volumeSpec,
+				Replset:    rsName,
 			}
 
 			err := r.triggerResize(t.Context(), tt.pvc, tt.newSize,
@@ -802,7 +801,7 @@ func TestTriggerResizeInstanceGroup(t *testing.T) {
 	set, err := membergroup.Resolve(cr, rs)
 	require.NoError(t, err)
 
-	group, ok := set.GetByName("hot")
+	group, ok := set.ByName("hot")
 	require.True(t, ok)
 
 	r := buildFakeClient(cr)
@@ -848,9 +847,9 @@ func TestReconcileStorageAutoscalingSkipsArbiters(t *testing.T) {
 	set, err := membergroup.Resolve(cr, rs)
 	require.NoError(t, err)
 
-	group, ok := set.GetByName("arb")
+	group, ok := set.ByName("arb")
 	require.True(t, ok)
-	require.False(t, group.DataBearing)
+	require.False(t, group.DataBearing())
 
 	// Autoscaling on, so the feature gates below the guard cannot be what
 	// answers.
@@ -980,6 +979,12 @@ func TestReconcileStorageAutoscalingComponents(t *testing.T) {
 		}
 	}
 
+	groupLabels := func(group string) func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string {
+		return func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string {
+			return naming.GroupLabels(cr, rs, group)
+		}
+	}
+
 	tests := map[string]struct {
 		labels        func(cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) map[string]string
 		stsName       string
@@ -994,8 +999,8 @@ func TestReconcileStorageAutoscalingComponents(t *testing.T) {
 		untouched func(cr *api.PerconaServerMongoDB) []*api.PVCSpec
 	}{
 		"mongod": {
-			group:         naming.GroupMongod,
-			labels:        naming.MongodLabels,
+			group:         api.ReservedGroupMongod,
+			labels:        groupLabels(api.ReservedGroupMongod),
 			stsName:       crName + "-" + rsName,
 			containerName: naming.ContainerMongod,
 			claimName:     psmdbconfig.MongodDataVolClaimName,
@@ -1003,8 +1008,8 @@ func TestReconcileStorageAutoscalingComponents(t *testing.T) {
 			pvcSpec:       mongodPVC(func(rs *api.ReplsetSpec) *api.VolumeSpec { return rs.VolumeSpec }),
 		},
 		"hidden": {
-			group:         naming.GroupHidden,
-			labels:        naming.HiddenLabels,
+			group:         api.ReservedGroupHidden,
+			labels:        groupLabels(api.ReservedGroupHidden),
 			stsName:       crName + "-" + rsName + "-hidden",
 			containerName: naming.ContainerHidden,
 			claimName:     psmdbconfig.MongodDataVolClaimName,
@@ -1012,8 +1017,8 @@ func TestReconcileStorageAutoscalingComponents(t *testing.T) {
 			pvcSpec:       mongodPVC(func(rs *api.ReplsetSpec) *api.VolumeSpec { return rs.Hidden.VolumeSpec }),
 		},
 		"non-voting": {
-			group:         naming.GroupNonVoting,
-			labels:        naming.NonVotingLabels,
+			group:         api.ReservedGroupNonVoting,
+			labels:        groupLabels(api.ReservedGroupNonVoting),
 			stsName:       crName + "-" + rsName + "-nv",
 			containerName: naming.ContainerNonVoting,
 			claimName:     psmdbconfig.MongodDataVolClaimName,
@@ -1021,8 +1026,8 @@ func TestReconcileStorageAutoscalingComponents(t *testing.T) {
 			pvcSpec:       mongodPVC(func(rs *api.ReplsetSpec) *api.VolumeSpec { return rs.NonVoting.VolumeSpec }),
 		},
 		"journal": {
-			group:         naming.GroupMongod,
-			labels:        naming.MongodLabels,
+			group:         api.ReservedGroupMongod,
+			labels:        groupLabels(api.ReservedGroupMongod),
 			stsName:       crName + "-" + rsName,
 			containerName: naming.ContainerMongod,
 			claimName:     psmdbconfig.MongodJournalVolClaimName,
@@ -1046,8 +1051,8 @@ func TestReconcileStorageAutoscalingComponents(t *testing.T) {
 			},
 		},
 		"logs": {
-			group:         naming.GroupMongod,
-			labels:        naming.MongodLabels,
+			group:         api.ReservedGroupMongod,
+			labels:        groupLabels(api.ReservedGroupMongod),
 			stsName:       crName + "-" + rsName,
 			containerName: naming.ContainerMongod,
 			claimName:     psmdbconfig.MongodLogVolClaimName,
@@ -1062,8 +1067,8 @@ func TestReconcileStorageAutoscalingComponents(t *testing.T) {
 			},
 		},
 		"hidden logs": {
-			group:         naming.GroupHidden,
-			labels:        naming.HiddenLabels,
+			group:         api.ReservedGroupHidden,
+			labels:        groupLabels(api.ReservedGroupHidden),
 			stsName:       crName + "-" + rsName + "-hidden",
 			containerName: naming.ContainerHidden,
 			claimName:     psmdbconfig.MongodLogVolClaimName,
@@ -1472,7 +1477,7 @@ func TestAutoscalingKeepsLargerPendingRequest(t *testing.T) {
 	// capacity is 10Gi and the growth step is 2Gi, so autoscaling would ask for 12Gi
 	cr := autoscalingCR(crName, namespace, "100Gi")
 	rs := cr.Spec.Replsets[0]
-	ls := naming.MongodLabels(cr, rs)
+	ls := naming.GroupLabels(cr, rs, api.ReservedGroupMongod)
 	sts := &appsv1.StatefulSet{
 		Name: stsName, Namespace: namespace, Labels: ls,
 		Spec: appsv1.StatefulSetSpec{
@@ -1490,7 +1495,7 @@ func TestAutoscalingKeepsLargerPendingRequest(t *testing.T) {
 
 	assert.NoError(t, r.reconcileStorageAutoscaling(ctx, cr, sts,
 		psmdbconfig.MongodDataVolClaimName, &rs.VolumeSpec.PersistentVolumeClaim, ls,
-		r.groupStorageWriter(cr, resolveGroup(t, cr, rs, naming.GroupMongod), psmdbconfig.MongodDataVolClaimName)))
+		r.groupStorageWriter(cr, resolveGroup(t, cr, rs, api.ReservedGroupMongod), psmdbconfig.MongodDataVolClaimName)))
 
 	requested := rs.VolumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
 	assert.Equal(t, "100Gi", requested.String(), "a pending larger request must not be downgraded")
@@ -1552,7 +1557,7 @@ func TestTriggerResizeKeepsSizeOnWriteFailure(t *testing.T) {
 	}
 
 	rs := cr.Spec.Replsets[0]
-	group := resolveGroup(t, cr, rs, naming.GroupMongod)
+	group := resolveGroup(t, cr, rs, api.ReservedGroupMongod)
 
 	err := r.triggerResize(ctx, pvc, resource.MustParse("12Gi"), pvcSpec,
 		r.groupStorageWriter(cr, group, psmdbconfig.MongodDataVolClaimName))
@@ -1840,7 +1845,7 @@ func TestReconcileStorageAutoscalingVolumeNotMounted(t *testing.T) {
 
 	cr := autoscalingCR(crName, namespace, "10Gi")
 	rs := cr.Spec.Replsets[0]
-	ls := naming.MongodLabels(cr, rs)
+	ls := naming.GroupLabels(cr, rs, api.ReservedGroupMongod)
 	pvc, pod := fullPVCAndPod(stsName, namespace, "10Gi", ls)
 
 	tests := map[string]struct {
@@ -1876,7 +1881,7 @@ func TestReconcileStorageAutoscalingVolumeNotMounted(t *testing.T) {
 
 			assert.NoError(t, r.reconcileStorageAutoscaling(ctx, crCopy, sts,
 				psmdbconfig.MongodDataVolClaimName, pvcSpec, ls,
-				r.groupStorageWriter(crCopy, resolveGroup(t, crCopy, crCopy.Spec.Replsets[0], naming.GroupMongod), psmdbconfig.MongodDataVolClaimName)))
+				r.groupStorageWriter(crCopy, resolveGroup(t, crCopy, crCopy.Spec.Replsets[0], api.ReservedGroupMongod), psmdbconfig.MongodDataVolClaimName)))
 
 			assert.Zero(t, execCalls, "no df without a known mount path")
 			assert.Empty(t, crCopy.Status.StorageAutoscaling)
@@ -1905,7 +1910,7 @@ func TestReconcileStorageAutoscalingPicksOwningContainer(t *testing.T) {
 
 	cr := autoscalingCR(crName, namespace, "10Gi")
 	rs := cr.Spec.Replsets[0]
-	ls := naming.MongodLabels(cr, rs)
+	ls := naming.GroupLabels(cr, rs, api.ReservedGroupMongod)
 	pvc, pod := fullPVCAndPod(stsName, namespace, "10Gi", ls)
 
 	sts := &appsv1.StatefulSet{
@@ -1949,7 +1954,7 @@ func TestReconcileStorageAutoscalingPicksOwningContainer(t *testing.T) {
 
 	assert.NoError(t, r.reconcileStorageAutoscaling(ctx, cr, sts,
 		psmdbconfig.MongodDataVolClaimName, &rs.VolumeSpec.PersistentVolumeClaim, ls,
-		r.groupStorageWriter(cr, resolveGroup(t, cr, rs, naming.GroupMongod), psmdbconfig.MongodDataVolClaimName)))
+		r.groupStorageWriter(cr, resolveGroup(t, cr, rs, api.ReservedGroupMongod), psmdbconfig.MongodDataVolClaimName)))
 
 	assert.Equal(t, naming.ContainerMongod, execContainer, "df must run in the container that owns the volume")
 	assert.Equal(t, []string{"df", "-B1", psmdbconfig.MongodContainerDataDir}, execCommand)

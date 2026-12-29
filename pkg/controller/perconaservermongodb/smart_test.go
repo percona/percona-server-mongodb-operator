@@ -162,7 +162,7 @@ func TestCanRestartMember(t *testing.T) {
 			unavailable, err := r.unavailableVoters(t.Context(), cr, set)
 			require.NoError(t, err)
 
-			group := resolveGroup(t, cr, rs, cmp.Or(tt.update, naming.GroupMongod))
+			group := resolveGroup(t, cr, rs, cmp.Or(tt.update, api.ReservedGroupMongod))
 			assert.Equal(t, tt.want, canRestartMember(set, group, unavailable))
 		})
 	}
@@ -177,7 +177,7 @@ func TestUnavailableVoterPods(t *testing.T) {
 	set, err := membergroup.Resolve(cr, rs)
 	require.NoError(t, err)
 
-	mongod := resolveGroup(t, cr, rs, naming.GroupMongod)
+	mongod := resolveGroup(t, cr, rs, api.ReservedGroupMongod)
 	pod := func(name string, ready bool) *corev1.Pod {
 		return &corev1.Pod{
 			Name: name, Namespace: cr.Namespace, Labels: mongod.Labels,
@@ -327,7 +327,7 @@ func TestSetPrimary(t *testing.T) {
 
 			objs := []client.Object{cr}
 			var expectedPod *corev1.Pod
-			for _, g := range set.GetAll() {
+			for _, g := range set.All() {
 				objs = append(objs, groupSTS(cr, rs, g, g.Replicas, g.Replicas))
 				for i := range int(g.Replicas) {
 					pod := groupPod(cr, rs, g, i)
@@ -430,17 +430,8 @@ func TestSmartUpdateWaitsForReplsetMembers(t *testing.T) {
 
 	// Pods that haven't joined the replset have no users, so checking them
 	// for primary would fail authentication and block the reconcile.
-	set, err := membergroup.Resolve(cr, rs)
-	if err != nil {
-		t.Fatalf("resolve member groups: %v", err)
-	}
-	group, ok := set.GetByName(naming.GroupMongod)
-	if !ok {
-		t.Fatal("mongod group not resolved")
-	}
-	if err := r.smartUpdate(ctx, cr, sts, rs, group); err != nil {
-		t.Fatalf("smart update should wait for replset members, got error: %v", err)
-	}
+	group := resolveGroup(t, cr, rs, api.ReservedGroupMongod)
+	require.NoError(t, r.smartUpdate(ctx, cr, sts, rs, group), "smart update should wait for replset members")
 }
 
 func TestSmartUpdateWaitsForObservedStatefulSet(t *testing.T) {
@@ -500,7 +491,7 @@ func TestSmartUpdateWaitsForObservedStatefulSet(t *testing.T) {
 			r := buildFakeClient(objs...)
 			r.mongoClientProvider = &primaryMongoProvider{primary: "some-name-rs0-0"}
 
-			err := r.smartUpdate(t.Context(), cr, sts, rs, smartUpdateGroup(t, cr, rs, sts))
+			err := r.smartUpdate(t.Context(), cr, sts, rs, mustStsGroup(t, cr, sts))
 			if tc.wantErrMsg != "" {
 				require.EqualError(t, err, tc.wantErrMsg)
 			} else {
@@ -565,17 +556,6 @@ func claimRolloutPod(ordinal int, volumes ...string) corev1.Pod {
 		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: v})
 	}
 	return *pod
-}
-
-// smartUpdateGroup resolves the member group sts runs, as reconcileReplset does.
-func smartUpdateGroup(t *testing.T, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, sts *appsv1.StatefulSet) membergroup.Group {
-	t.Helper()
-
-	set, err := membergroup.Resolve(cr, rs)
-	require.NoError(t, err)
-	group, ok := set.GetByLabels(sts.Labels)
-	require.Truef(t, ok, "no member group for statefulset %s (have %v)", sts.Name, set.GetNames())
-	return group
 }
 
 func claimRolloutSts(replicas int32) *appsv1.StatefulSet {
@@ -728,7 +708,7 @@ func TestSmartUpdateUnblocksClaimRollout(t *testing.T) {
 			r := buildFakeClient(objs...)
 			r.mongoClientProvider = provider
 
-			err := r.smartUpdate(t.Context(), cr, sts, rs, smartUpdateGroup(t, cr, rs, sts))
+			err := r.smartUpdate(t.Context(), cr, sts, rs, mustStsGroup(t, cr, sts))
 			if tc.wantErrMsg != "" {
 				require.EqualError(t, err, tc.wantErrMsg)
 			} else {
@@ -974,7 +954,7 @@ func TestSmartUpdateMissingClaims(t *testing.T) {
 				return c.Create(ctx, &restarted)
 			})
 
-			require.NoError(t, r.smartUpdate(t.Context(), cr, sts, rs, smartUpdateGroup(t, cr, rs, sts)))
+			require.NoError(t, r.smartUpdate(t.Context(), cr, sts, rs, mustStsGroup(t, cr, sts)))
 			assert.Equal(t, tt.wantEvents, provider.events)
 		})
 	}

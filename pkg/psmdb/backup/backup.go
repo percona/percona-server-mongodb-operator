@@ -93,7 +93,7 @@ func HasActiveJobs(ctx context.Context, newPBMFunc NewPBMFunc, cl client.Client,
 // EligibleForBackup reports whether a group's members can serve as a PBM backup
 // source.
 func EligibleForBackup(group membergroup.Group, cr *api.PerconaServerMongoDB) error {
-	if !group.DataBearing {
+	if !group.DataBearing() {
 		return errors.Errorf("group %s is cannot be used for backups", group.Name)
 	}
 	return nil

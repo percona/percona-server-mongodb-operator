@@ -1457,7 +1457,7 @@ func (m ConfigMembers) nextVoteChange(desired map[string]ConfigMember, skipHost 
 //   - If a vote change requires the existing primary to step down, it will be done when no
 //     more vote changes are pending.
 //
-// This is the PolicyExplicit counterpart of UpdateVotes. UpdateVotes must not be
+// This is the explicit-votes counterpart of UpdateVotes. UpdateVotes must not be
 // called for an explicit topology: it derives votes from role tags, caps voting
 // membership and removes a vote for parity, all of which would overwrite what
 // the user asked for.

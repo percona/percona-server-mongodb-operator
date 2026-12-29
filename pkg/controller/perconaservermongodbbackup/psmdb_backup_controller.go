@@ -974,12 +974,12 @@ func backupAgentPod(
 		return nil, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 	}
 
-	for _, group := range set.GetDataBearing() {
+	for _, group := range set.DataBearing() {
 		if backup.EligibleForBackup(group, cluster) != nil {
 			continue
 		}
 
-		pods, err := psmdb.GetGroupPods(ctx, cl, cluster, rs, group)
+		pods, err := psmdb.GetGroupPods(ctx, cl, cluster, group)
 		if err != nil {
 			return nil, errors.Wrapf(err, "get pods of group %s", group.Name)
 		}

@@ -262,7 +262,7 @@ func TestReconcileJournalPVCs(t *testing.T) {
 				cr.Spec.StorageScaling = &api.StorageScalingSpec{EnableExternalAutoscaling: true}
 			}
 
-			ls := naming.MongodLabels(cr, cr.Spec.Replsets[0])
+			ls := naming.GroupLabels(cr, cr.Spec.Replsets[0], api.ReservedGroupMongod)
 			sts := logStorageSts("some-cluster-rs0", ns, naming.ComponentMongod,
 				config.MongodDataVolClaimName, config.MongodJournalVolClaimName)
 			sts.Labels = ls
@@ -274,7 +274,7 @@ func TestReconcileJournalPVCs(t *testing.T) {
 
 			r := buildFakeClient(cr, sts, pod, journalPVC, dataPVC)
 
-			err = r.reconcileExtraPVCs(t.Context(), cr, sts, mustStsGroup(cr, sts), config.MongodJournalVolClaimName, journalStorage(cr, sts))
+			err = r.reconcileExtraPVCs(t.Context(), cr, sts, mustStsGroup(t, cr, sts), config.MongodJournalVolClaimName, journalStorage(cr, sts))
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 			} else {

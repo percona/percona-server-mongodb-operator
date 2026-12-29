@@ -41,7 +41,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcilePVCs(
 	sts *appsv1.StatefulSet,
 	group membergroup.Group,
 ) error {
-	if !group.DataBearing || group.VolumeSpec == nil ||
+	if !group.DataBearing() || group.VolumeSpec == nil ||
 		group.VolumeSpec.PersistentVolumeClaim.PersistentVolumeClaimSpec == nil {
 		return nil
 	}
@@ -103,7 +103,7 @@ func (r *ReconcilePerconaServerMongoDB) reconcileExtraPVCs(
 		return nil
 	}
 
-	if !group.DataBearing {
+	if !group.DataBearing() {
 		return nil
 	}
 
@@ -635,11 +635,11 @@ func (r *ReconcilePerconaServerMongoDB) revertVolumeTemplate(
 	if err != nil {
 		return errors.Wrapf(err, "resolve member groups for replset %s", rsName)
 	}
-	group, ok := set.GetByComponent(component)
+	group, ok := set.ByComponent(component)
 	if !ok {
 		return errors.Errorf("no member group for component %s in replset %s", component, rsName)
 	}
-	if !group.DataBearing {
+	if !group.DataBearing() {
 		return errors.Errorf("group %s of replset %s has no data volume", group.Name, rsName)
 	}
 
@@ -648,7 +648,7 @@ func (r *ReconcilePerconaServerMongoDB) revertVolumeTemplate(
 
 	// Rollback obeys the same ownership rule as expansion: it writes the
 	// owning group's storage.
-	return r.writeGroupStorageRequest(ctx, cr, group.Source, claimName, originalSize, storageRevert)
+	return r.writeGroupStorageRequest(ctx, cr, group, claimName, originalSize, storageRevert)
 }
 
 type shrinkContext struct {
@@ -711,13 +711,13 @@ func newShrinkContext(
 		if err != nil {
 			return shrinkContext{}, errors.Wrapf(err, "resolve member groups for %s", replset.Name)
 		}
-		group, ok := set.GetByLabels(sts.Labels)
+		group, ok := set.ByLabels(sts.Labels)
 		if !ok {
 			return shrinkContext{}, errors.Errorf("no member group of %s matches statefulset %s", replset.Name, sts.Name)
 		}
 		sc.set = set
 		sc.group = &group
-		sc.needsStepdown = group.PrimaryEligible
+		sc.needsStepdown = group.PrimaryEligible()
 	}
 
 	return sc, nil
@@ -842,7 +842,7 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 	if err != nil {
 		return errors.Wrapf(err, "resolve member groups for %s", sc.replset.Name)
 	}
-	if set != nil && set.GetDataBearingMemberCount() == 1 {
+	if set != nil && set.DataBearingMemberCount() == 1 {
 		if err := r.revertVolumeTemplate(ctx, sc.cr, sc.sts, sc.claimName, actual); err != nil {
 			return errors.Wrapf(err, "revert volume template for sts/%s", sc.sts.Name)
 		}
@@ -1033,7 +1033,7 @@ func (r *ReconcilePerconaServerMongoDB) shrinkProcessPods(
 		if err != nil {
 			return errors.Wrapf(err, "resolve member groups for %s", sc.replset.Name)
 		}
-		group, ok := set.GetByLabels(sc.ls)
+		group, ok := set.ByLabels(sc.ls)
 		if !ok {
 			return errors.Errorf("no member group of %s matches statefulset %s", sc.replset.Name, sc.sts.Name)
 		}
@@ -1396,7 +1396,7 @@ func clearStalePVCShrinkStates(ctx context.Context, cr *psmdbv1.PerconaServerMon
 			log.Error(err, "resolve member groups, keeping every shrink state", "replset", rs.Name)
 			return
 		}
-		for _, name := range set.GetDataBearingStatefulSetNames() {
+		for _, name := range set.DataBearingStatefulSetNames() {
 			wanted[name] = true
 		}
 	}
@@ -1429,7 +1429,7 @@ func shrinkingReplsetStatefulSet(sc shrinkContext) (string, error) {
 	if set == nil {
 		return "", nil
 	}
-	for _, name := range set.GetDataBearingStatefulSetNames() {
+	for _, name := range set.DataBearingStatefulSetNames() {
 		if name == sc.sts.Name {
 			continue
 		}
@@ -1443,7 +1443,7 @@ func shrinkingReplsetStatefulSet(sc shrinkContext) (string, error) {
 // replsetPVCShrinkInProgress reports whether any statefulset of the replset
 // that holds data-bearing members is being shrunk.
 func replsetPVCShrinkInProgress(cr *psmdbv1.PerconaServerMongoDB, set *membergroup.Set) bool {
-	for _, name := range set.GetDataBearingStatefulSetNames() {
+	for _, name := range set.DataBearingStatefulSetNames() {
 		if _, ok := cr.GetPVCShrinkState(name); ok {
 			return true
 		}
@@ -1639,31 +1639,30 @@ const (
 	storageRevert
 )
 
-// writeGroupStorageRequest sets the requested size of claimName for the group
-// identified by source.
+// writeGroupStorageRequest sets the requested size of claimName for the group.
 func (r *ReconcilePerconaServerMongoDB) writeGroupStorageRequest(
 	ctx context.Context,
 	cr *psmdbv1.PerconaServerMongoDB,
-	source membergroup.SourceRef,
+	group membergroup.Group,
 	claimName string,
 	size resource.Quantity,
 	write storageWrite,
 ) error {
-	what := fmt.Sprintf("%s of group %s of replset %s", claimName, groupLabelFor(source), source.ReplsetName)
+	what := fmt.Sprintf("%s of group %s of replset %s", claimName, group.Name, group.Replset)
 
 	return r.writeStorageRequest(ctx, cr, what, size,
 		func(obj *psmdbv1.PerconaServerMongoDB) (*psmdbv1.PVCSpec, error) {
-			rs := obj.Spec.Replset(source.ReplsetName)
+			rs := obj.Spec.Replset(group.Replset)
 			if rs == nil {
-				return nil, errors.Errorf("replset %s not found in cr", source.ReplsetName)
+				return nil, errors.Errorf("replset %s not found in cr", group.Replset)
 			}
 
-			return groupClaimTarget(rs, source, claimName, write)
+			return groupClaimTarget(rs, group.Name, claimName, write)
 		})
 }
 
 // writeMongosLogStorageRequest sets the requested size of the mongos log
-// volume. mongos is not a member group, so it has no SourceRef to resolve.
+// volume.
 func (r *ReconcilePerconaServerMongoDB) writeMongosLogStorageRequest(
 	ctx context.Context,
 	cr *psmdbv1.PerconaServerMongoDB,
@@ -1712,21 +1711,21 @@ func (r *ReconcilePerconaServerMongoDB) writeSearchStorageRequest(
 }
 
 // groupClaimTarget returns the claim spec of claimName the group owns.
-func groupClaimTarget(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, claimName string, write storageWrite) (*psmdbv1.PVCSpec, error) {
+func groupClaimTarget(rs *psmdbv1.ReplsetSpec, group string, claimName string, write storageWrite) (*psmdbv1.PVCSpec, error) {
 	switch claimName {
 	case config.MongodLogVolClaimName, config.MongodJournalVolClaimName:
-		storage, err := groupExtraStorage(rs, source, claimName, write)
+		storage, err := groupExtraStorage(rs, group, claimName, write)
 		if err != nil {
 			return nil, err
 		}
 		if storage == nil || storage.PersistentVolumeClaim == nil {
 			return nil, errors.Wrapf(errMissingStorageSpec, "%s of group %s of replset %s",
-				claimName, groupLabelFor(source), rs.Name)
+				claimName, group, rs.Name)
 		}
 		return storage.PersistentVolumeClaim, nil
 	}
 
-	volumeSpec, err := groupStorageTarget(rs, source)
+	volumeSpec, err := groupStorageTarget(rs, group)
 	if err != nil {
 		return nil, err
 	}
@@ -1736,7 +1735,7 @@ func groupClaimTarget(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, cla
 // groupExtraStorage returns the log or journal storage the group owns. An
 // instance group that inherits it from the replica set gets its own copy on
 // storageGrow; on storageRevert the replica set's value is returned.
-func groupExtraStorage(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, claimName string, write storageWrite) (*psmdbv1.StorageSpec, error) {
+func groupExtraStorage(rs *psmdbv1.ReplsetSpec, group string, claimName string, write storageWrite) (*psmdbv1.StorageSpec, error) {
 	pick := func(journal, logs *psmdbv1.StorageSpec) *psmdbv1.StorageSpec {
 		if claimName == config.MongodJournalVolClaimName {
 			return journal
@@ -1744,10 +1743,10 @@ func groupExtraStorage(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, cl
 		return logs
 	}
 
-	if source.InstanceName != "" {
-		inst := rs.Instance(source.InstanceName)
+	if rs.InstanceMode() {
+		inst := rs.Instance(group)
 		if inst == nil {
-			return nil, errors.Errorf("instance %s not found in replset %s", source.InstanceName, rs.Name)
+			return nil, errors.Errorf("instance %s not found in replset %s", group, rs.Name)
 		}
 
 		own := &inst.LogStorage
@@ -1766,12 +1765,12 @@ func groupExtraStorage(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, cl
 		return *own, nil
 	}
 
-	switch source.LegacyRole {
-	case "nonvoting":
+	switch group {
+	case psmdbv1.ReservedGroupNonVoting:
 		return pick(rs.NonVoting.JournalStorage, rs.NonVoting.LogStorage), nil
-	case "hidden":
+	case psmdbv1.ReservedGroupHidden:
 		return pick(rs.Hidden.JournalStorage, rs.Hidden.LogStorage), nil
-	case "arbiter":
+	case psmdbv1.ReservedGroupArbiter:
 		return nil, errors.Errorf("replset %s arbiter has no %s", rs.Name, claimName)
 	default:
 		return pick(rs.JournalStorage, rs.LogStorage), nil
@@ -1784,38 +1783,38 @@ func groupExtraStorage(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef, cl
 // the replica set's. Resizing it must not resize the mongod members too, so it
 // gets its own copy first: nil in the stored CR, and an alias of rs.VolumeSpec
 // in the defaulted working copy.
-func groupStorageTarget(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef) (*psmdbv1.VolumeSpec, error) {
-	if source.InstanceName != "" {
-		inst := rs.Instance(source.InstanceName)
+func groupStorageTarget(rs *psmdbv1.ReplsetSpec, group string) (*psmdbv1.VolumeSpec, error) {
+	if rs.InstanceMode() {
+		inst := rs.Instance(group)
 		if inst == nil {
 			return nil, errors.Errorf("instance %s not found in replset %s",
-				source.InstanceName, rs.Name)
+				group, rs.Name)
 		}
 		if inst.VolumeSpec == nil {
 			// Only reachable for an arbiter-only group, which has no data
 			// volume. SetDefaults requires a volumeSpec on every other group.
 			return nil, errors.Errorf("instance %s of replset %s has no data volume to resize",
-				source.InstanceName, rs.Name)
+				group, rs.Name)
 		}
 		return inst.VolumeSpec, nil
 	}
 
-	ownCopy := func(vs **psmdbv1.VolumeSpec, role string) (*psmdbv1.VolumeSpec, error) {
+	ownCopy := func(vs **psmdbv1.VolumeSpec) (*psmdbv1.VolumeSpec, error) {
 		if *vs == nil || *vs == rs.VolumeSpec {
 			if rs.VolumeSpec == nil {
-				return nil, errors.Errorf("replset %s %s has no volume spec", rs.Name, role)
+				return nil, errors.Errorf("replset %s %s has no volume spec", rs.Name, group)
 			}
 			*vs = rs.VolumeSpec.DeepCopy()
 		}
 		return *vs, nil
 	}
 
-	switch source.LegacyRole {
-	case "nonvoting":
-		return ownCopy(&rs.NonVoting.VolumeSpec, "nonvoting")
-	case "hidden":
-		return ownCopy(&rs.Hidden.VolumeSpec, "hidden")
-	case "arbiter":
+	switch group {
+	case psmdbv1.ReservedGroupNonVoting:
+		return ownCopy(&rs.NonVoting.VolumeSpec)
+	case psmdbv1.ReservedGroupHidden:
+		return ownCopy(&rs.Hidden.VolumeSpec)
+	case psmdbv1.ReservedGroupArbiter:
 		return nil, errors.Errorf("replset %s arbiter has no data volume", rs.Name)
 	default:
 		if rs.VolumeSpec == nil {
@@ -1823,14 +1822,4 @@ func groupStorageTarget(rs *psmdbv1.ReplsetSpec, source membergroup.SourceRef) (
 		}
 		return rs.VolumeSpec, nil
 	}
-}
-
-func groupLabelFor(source membergroup.SourceRef) string {
-	if source.InstanceName != "" {
-		return source.InstanceName
-	}
-	if source.LegacyRole != "" {
-		return source.LegacyRole
-	}
-	return naming.GroupMongod
 }

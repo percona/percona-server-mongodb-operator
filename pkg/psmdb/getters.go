@@ -98,7 +98,7 @@ func getRSPods(ctx context.Context, k8sclient client.Client, cr *api.PerconaServ
 				// members. Never fall back to the main group.
 				continue
 			}
-			pods.Items = selectDesiredOrdinals(pods.Items, group.Replicas)
+			pods.Items = group.DesiredPods(pods.Items)
 		}
 
 		rsPods.Items = append(rsPods.Items, pods.Items...)
@@ -111,24 +111,7 @@ func groupForSTS(set *membergroup.Set, sts *appsv1.StatefulSet) (membergroup.Gro
 	if set == nil {
 		return membergroup.Group{}, false
 	}
-	return set.GetByLabels(sts.Labels)
-}
-
-// selectDesiredOrdinals keeps the pods whose ordinal is inside [0, replicas).
-//
-// We can't use sts.Spec.Replicas because it can differ from the desired count
-// during a resize. Including a pod that is about to be deleted would insert it
-// into the replSetReconfig call in updateConfigMembers.
-func selectDesiredOrdinals(pods []corev1.Pod, replicas int32) []corev1.Pod {
-	kept := make([]corev1.Pod, 0, len(pods))
-	for i := range pods {
-		ordinal, ok := naming.PodOrdinal(pods[i].Name)
-		if !ok || ordinal >= int(replicas) {
-			continue
-		}
-		kept = append(kept, pods[i])
-	}
-	return kept
+	return set.ByLabels(sts.Labels)
 }
 
 func GetPrimaryPod(ctx context.Context, mgoClient mongo.Client) (string, error) {
@@ -213,7 +196,6 @@ func GetGroupPods(
 	ctx context.Context,
 	cl client.Client,
 	cr *api.PerconaServerMongoDB,
-	rs *api.ReplsetSpec,
 	group membergroup.Group,
 ) (corev1.PodList, error) {
 	pods := corev1.PodList{}

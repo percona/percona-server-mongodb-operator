@@ -47,7 +47,7 @@ func (r *ReconcilePerconaServerMongoDB) groupStorageWriter(
 	claimName string,
 ) storageWriter {
 	return func(ctx context.Context, size resource.Quantity) error {
-		return r.writeGroupStorageRequest(ctx, cr, group.Source, claimName, size, storageGrow)
+		return r.writeGroupStorageRequest(ctx, cr, group, claimName, size, storageGrow)
 	}
 }
 

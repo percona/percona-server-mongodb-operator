@@ -45,7 +45,7 @@ func TestDeleteOrphanPVCs(t *testing.T) {
 			return legacyCR(t, "orphan-cr", "orphan-pvcs", func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.Unsafe.ReplsetSize = true
 				rs := cr.Spec.Replsets[0]
-				rs.SetMongodSize(size)
+				rs.Size = new(size)
 				for _, m := range mutate {
 					m(rs)
 				}
@@ -71,28 +71,28 @@ func TestDeleteOrphanPVCs(t *testing.T) {
 	}{
 		"pods a mongod scale-down removed lose all their claims": {
 			cr:        legacy(1),
-			workloads: []workload{{group: naming.GroupMongod, stsReplicas: new(int32(1)), pods: []int{0}, pvcs: []int{0, 1, 2}}},
+			workloads: []workload{{group: api.ReservedGroupMongod, stsReplicas: new(int32(1)), pods: []int{0}, pvcs: []int{0, 1, 2}}},
 			deleted:   []string{"mongod:1", "mongod:2"},
 		},
 		"a pod missing below the desired size keeps its PVCs": {
 			cr:        legacy(3),
-			workloads: []workload{{group: naming.GroupMongod, stsReplicas: new(int32(3)), pods: []int{1, 2}, pvcs: []int{0, 1, 2}}},
+			workloads: []workload{{group: api.ReservedGroupMongod, stsReplicas: new(int32(3)), pods: []int{1, 2}, pvcs: []int{0, 1, 2}}},
 		},
 		"a nonvoting scale-down leaves another group's missing pod alone": {
 			cr: legacy(3, nonVoting(1)),
 			workloads: []workload{
-				{group: naming.GroupMongod, stsReplicas: new(int32(3)), pods: []int{1, 2}, pvcs: []int{0, 1, 2}},
-				{group: naming.GroupNonVoting, stsReplicas: new(int32(1)), pods: []int{0}, pvcs: []int{0, 1}},
+				{group: api.ReservedGroupMongod, stsReplicas: new(int32(3)), pods: []int{1, 2}, pvcs: []int{0, 1, 2}},
+				{group: api.ReservedGroupNonVoting, stsReplicas: new(int32(1)), pods: []int{0}, pvcs: []int{0, 1}},
 			},
 			deleted: []string{"nonVoting:1"},
 		},
 		"a removed pod that still exists keeps its PVCs until it is gone": {
 			cr:        legacy(1),
-			workloads: []workload{{group: naming.GroupMongod, stsReplicas: new(int32(1)), pods: []int{0, 1}, pvcs: []int{0, 1}}},
+			workloads: []workload{{group: api.ReservedGroupMongod, stsReplicas: new(int32(1)), pods: []int{0, 1}, pvcs: []int{0, 1}}},
 		},
 		"a statefulset not yet scaled down keeps the PVCs it still owns": {
 			cr:        legacy(1),
-			workloads: []workload{{group: naming.GroupMongod, stsReplicas: new(int32(3)), pods: []int{0}, pvcs: []int{0, 1, 2}}},
+			workloads: []workload{{group: api.ReservedGroupMongod, stsReplicas: new(int32(3)), pods: []int{0}, pvcs: []int{0, 1, 2}}},
 		},
 		"an instance group scale-down": {
 			cr: func(t *testing.T) *api.PerconaServerMongoDB {
@@ -107,17 +107,17 @@ func TestDeleteOrphanPVCs(t *testing.T) {
 		},
 		"a group whose statefulset is being recreated is skipped": {
 			cr:        legacy(1),
-			workloads: []workload{{group: naming.GroupMongod, pvcs: []int{0, 1}}},
+			workloads: []workload{{group: api.ReservedGroupMongod, pvcs: []int{0, 1}}},
 		},
 		"a group being shrunk is skipped": {
 			cr:        legacy(1),
-			shrinking: naming.GroupMongod,
-			workloads: []workload{{group: naming.GroupMongod, stsReplicas: new(int32(1)), pods: []int{0}, pvcs: []int{0, 1}}},
+			shrinking: api.ReservedGroupMongod,
+			workloads: []workload{{group: api.ReservedGroupMongod, stsReplicas: new(int32(1)), pods: []int{0}, pvcs: []int{0, 1}}},
 		},
 		"without the finalizer nothing is deleted": {
 			cr:          legacy(1),
 			noFinalizer: true,
-			workloads:   []workload{{group: naming.GroupMongod, stsReplicas: new(int32(1)), pods: []int{0}, pvcs: []int{0, 1}}},
+			workloads:   []workload{{group: api.ReservedGroupMongod, stsReplicas: new(int32(1)), pods: []int{0}, pvcs: []int{0, 1}}},
 		},
 	}
 
@@ -203,7 +203,7 @@ func TestReconcilePausedKeepsPVCs(t *testing.T) {
 				cr.Spec.Sharding.Enabled = false
 				cr.Spec.Pause = true
 				rs := cr.Spec.Replsets[0]
-				rs.Instances = []api.InstanceSpec{voting(naming.GroupMongod, size)}
+				rs.Instances = []api.InstanceSpec{voting(api.ReservedGroupMongod, size)}
 				rs.Size = nil
 				rs.VolumeSpec = nil
 			},
@@ -232,7 +232,7 @@ func TestReconcilePausedKeepsPVCs(t *testing.T) {
 			objs := []client.Object{cr}
 			var want []string
 			for _, rs := range defaulted.GetAllReplsets() {
-				group := resolveGroup(t, defaulted, rs, naming.GroupMongod)
+				group := resolveGroup(t, defaulted, rs, api.ReservedGroupMongod)
 				pods := 0
 				if rs.Name == "rs0" {
 					pods = tt.rs0Pods
@@ -314,7 +314,7 @@ func TestRecreateStsForStorageDeleteErrors(t *testing.T) {
 				},
 			})
 
-			recreated, err := r.recreateStsForStorageIfNeeded(t.Context(), cr, sts.DeepCopy(), mustStsGroup(cr, sts))
+			recreated, err := r.recreateStsForStorageIfNeeded(t.Context(), cr, sts.DeepCopy(), mustStsGroup(t, cr, sts))
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				return
@@ -371,7 +371,7 @@ func TestReconcileExtraPVCsSkips(t *testing.T) {
 			cr.Spec.Replsets[0].LogStorage = logStorageSpec("5Gi")
 			cr.Spec.StorageScaling = &api.StorageScalingSpec{EnableVolumeScaling: true}
 
-			ls := naming.MongodLabels(cr, cr.Spec.Replsets[0])
+			ls := naming.GroupLabels(cr, cr.Spec.Replsets[0], api.ReservedGroupMongod)
 			ls[naming.LabelKubernetesComponent] = tt.component
 			sts := logStorageSts("some-cluster-rs0", ns, tt.component,
 				config.MongodDataVolClaimName, config.MongodLogVolClaimName)
@@ -390,7 +390,7 @@ func TestReconcileExtraPVCsSkips(t *testing.T) {
 			if tt.noSpec {
 				pvcSpec = nil
 			}
-			require.NoError(t, r.reconcileExtraPVCs(t.Context(), cr, sts, mustStsGroup(cr, sts), config.MongodLogVolClaimName, pvcSpec))
+			require.NoError(t, r.reconcileExtraPVCs(t.Context(), cr, sts, mustStsGroup(t, cr, sts), config.MongodLogVolClaimName, pvcSpec))
 
 			got := new(corev1.PersistentVolumeClaim)
 			require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(logPVC), got))
@@ -519,7 +519,7 @@ func TestRecreateStsForStorageNeedsSmartUpdate(t *testing.T) {
 			sts.Status.Replicas = tt.replicas
 			r := buildFakeClient(cr, sts.DeepCopy())
 
-			recreated, err := r.recreateStsForStorageIfNeeded(t.Context(), cr, sts.DeepCopy(), mustStsGroup(cr, sts))
+			recreated, err := r.recreateStsForStorageIfNeeded(t.Context(), cr, sts.DeepCopy(), mustStsGroup(t, cr, sts))
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(sts), new(appsv1.StatefulSet)), "statefulset must be kept")

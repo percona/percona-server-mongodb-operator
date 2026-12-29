@@ -193,7 +193,7 @@ func TestRecreateStsForLogStorageIfNeeded(t *testing.T) {
 
 			desired := sts.DeepCopy()
 			desired.ResourceVersion = "999"
-			recreated, err := r.recreateStsForStorageIfNeeded(t.Context(), cr, desired, mustStsGroup(cr, desired))
+			recreated, err := r.recreateStsForStorageIfNeeded(t.Context(), cr, desired, mustStsGroup(t, cr, desired))
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantRecreated, recreated)
 
@@ -256,7 +256,7 @@ func TestReconcileLogPVCs(t *testing.T) {
 				cr.Spec.StorageScaling = &api.StorageScalingSpec{EnableVolumeScaling: true}
 			}
 
-			ls := naming.MongodLabels(cr, cr.Spec.Replsets[0])
+			ls := naming.GroupLabels(cr, cr.Spec.Replsets[0], api.ReservedGroupMongod)
 			sts := logStorageSts("some-cluster-rs0", ns, naming.ComponentMongod,
 				config.MongodDataVolClaimName, config.MongodLogVolClaimName)
 			sts.Labels = ls
@@ -268,7 +268,7 @@ func TestReconcileLogPVCs(t *testing.T) {
 
 			r := buildFakeClient(cr, sts, pod, logPVC, dataPVC)
 
-			err = r.reconcileExtraPVCs(t.Context(), cr, sts, mustStsGroup(cr, sts), config.MongodLogVolClaimName, logStorage(cr, sts))
+			err = r.reconcileExtraPVCs(t.Context(), cr, sts, mustStsGroup(t, cr, sts), config.MongodLogVolClaimName, logStorage(cr, sts))
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 			} else {
@@ -323,7 +323,7 @@ func TestReconcileLogPVCsDuringDataResize(t *testing.T) {
 			require.NoError(t, err)
 			cr.Spec.Replsets[0].LogStorage = logStorageSpec("3Gi")
 
-			ls := naming.MongodLabels(cr, cr.Spec.Replsets[0])
+			ls := naming.GroupLabels(cr, cr.Spec.Replsets[0], api.ReservedGroupMongod)
 			sts := logStorageSts("some-cluster-rs0", ns, naming.ComponentMongod,
 				config.MongodDataVolClaimName, config.MongodLogVolClaimName)
 			sts.Labels = ls
@@ -346,7 +346,7 @@ func TestReconcileLogPVCsDuringDataResize(t *testing.T) {
 			stale := sts.DeepCopy()
 			stale.Annotations = nil
 
-			require.NoError(t, r.reconcileExtraPVCs(t.Context(), cr, stale, mustStsGroup(cr, stale), config.MongodLogVolClaimName, logStorage(cr, stale)))
+			require.NoError(t, r.reconcileExtraPVCs(t.Context(), cr, stale, mustStsGroup(t, cr, stale), config.MongodLogVolClaimName, logStorage(cr, stale)))
 
 			err = r.client.Get(t.Context(), client.ObjectKeyFromObject(sts), new(appsv1.StatefulSet))
 			if tt.wantStsExists {

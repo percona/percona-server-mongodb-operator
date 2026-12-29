@@ -187,17 +187,17 @@ func (r *ReconcilePerconaServerMongoDB) exportServices(ctx context.Context, cr *
 // expectedExternalServiceNames returns the per-pod service names the replica
 // set's groups require, sorted. A per-pod service is named after its pod, so
 // this is exactly the union of every group's desired pod names.
-func (r *ReconcilePerconaServerMongoDB) expectedExternalServiceNames(
+func expectedExternalServiceNames(
 	cr *api.PerconaServerMongoDB,
 	rs *api.ReplsetSpec,
 	set *membergroup.Set,
 ) []string {
-	names := make([]string, 0, set.GetTotalMemberCount())
+	names := make([]string, 0, set.MemberCount())
 	if !rs.Expose.Enabled {
 		return names
 	}
 
-	for _, group := range set.GetAll() {
+	for _, group := range set.All() {
 		names = append(names, group.DesiredPodNames(cr, rs)...)
 	}
 
@@ -216,7 +216,7 @@ func (r *ReconcilePerconaServerMongoDB) removeOutdatedServices(ctx context.Conte
 		return errors.Wrapf(err, "resolve member groups for replset %s", replset.Name)
 	}
 
-	svcNames := r.expectedExternalServiceNames(cr, replset, set)
+	svcNames := expectedExternalServiceNames(cr, replset, set)
 
 	svcList := &corev1.ServiceList{}
 	if err := r.client.List(ctx, svcList, &client.ListOptions{

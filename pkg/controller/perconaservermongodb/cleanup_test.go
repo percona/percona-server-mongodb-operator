@@ -68,7 +68,7 @@ func TestCleanupRemovedInstances(t *testing.T) {
 			require.NoError(t, err)
 
 			objs := []client.Object{cr}
-			for _, g := range full.GetAll() {
+			for _, g := range full.All() {
 				sts := groupSTS(cr, rs, g, g.Replicas, g.Replicas)
 				if g.Name == "gone" {
 					sts = groupSTS(cr, rs, g, tt.specReplicas, tt.specReplicas)
@@ -107,7 +107,7 @@ func TestCleanupRemovedInstancesIgnoresForeignWorkloads(t *testing.T) {
 	mongosLs[naming.LabelKubernetesReplset] = rs.Name
 
 	objs := []client.Object{cr}
-	for _, g := range set.GetAll() {
+	for _, g := range set.All() {
 		objs = append(objs, groupSTS(cr, rs, g, g.Replicas, g.Replicas))
 	}
 	objs = append(objs,
@@ -141,9 +141,9 @@ func TestCleanupStaleGroupConfigs(t *testing.T) {
 	require.NoError(t, err)
 
 	want := make(map[string]struct{})
-	for _, g := range set.GetAll() {
+	for _, g := range set.All() {
 		want[g.ConfigName] = struct{}{}
-		want[naming.GroupHookScriptConfigMapName(cr, rs, g.Component)] = struct{}{}
+		want[naming.HookScriptConfigMapName(cr, rs, g.Component)] = struct{}{}
 	}
 
 	cm := func(name string, ls map[string]string, owned bool) *corev1.ConfigMap {

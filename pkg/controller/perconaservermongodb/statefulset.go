@@ -179,7 +179,7 @@ func (r *ReconcilePerconaServerMongoDB) recreateStsForStorageIfNeeded(
 		return false, nil
 	}
 
-	if !group.DataBearing {
+	if !group.DataBearing() {
 		return false, nil
 	}
 

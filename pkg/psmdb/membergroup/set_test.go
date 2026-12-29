@@ -51,27 +51,27 @@ func TestSetCounters(t *testing.T) {
 		why  string
 	}{
 		"total members": {
-			got: set.GetTotalMemberCount(), want: 7,
+			got: set.MemberCount(), want: 7,
 			why: "every group's replicas, arbiters included",
 		},
 		"voters": {
-			got: set.GetVoterCount(), want: 5,
+			got: voterCount(set), want: 5,
 			why: "data 3 + arb 1 + reporting 1; analytics votes 0",
 		},
 		"data-bearing voters": {
-			got: set.GetDataBearingVoterCount(), want: 4,
+			got: set.DataBearingVoterCount(), want: 4,
 			why: "the arbiter votes but holds no data, so quorum-with-data is one lower",
 		},
 		"primary-eligible members": {
-			got: set.GetPrimaryEligibleMemberCount(), want: 3,
+			got: set.PrimaryEligibleMemberCount(), want: 3,
 			why: "data only: reporting votes with priority 0",
 		},
 		"arbiter members": {
-			got: set.GetArbiterMemberCount(), want: 1,
+			got: set.ArbiterMemberCount(), want: 1,
 			why: "any arbiter at all changes the implicit default write concern",
 		},
 		"non-voting members": {
-			got: set.GetNonVotingMemberCount(), want: 2,
+			got: set.nonVotingMemberCount(), want: 2,
 			why: "analytics only; an arbiter is never counted as non-voting even though it holds no data",
 		},
 	}
@@ -83,8 +83,8 @@ func TestSetCounters(t *testing.T) {
 	}
 
 	assert.Equal(t, 4, set.Len())
-	assert.Equal(t, "rs0", set.GetReplsetName())
-	assert.Equal(t, PolicyExplicit, set.GetPolicy())
+	assert.Equal(t, "rs0", set.ReplsetName())
+	assert.False(t, set.ImplicitVotes())
 }
 
 func TestSetNonVotingCountExcludesArbiters(t *testing.T) {
@@ -96,18 +96,18 @@ func TestSetNonVotingCountExcludesArbiters(t *testing.T) {
 	))
 	require.NoError(t, err)
 
-	assert.Equal(t, int32(0), set.GetNonVotingMemberCount(),
+	assert.Equal(t, int32(0), set.nonVotingMemberCount(),
 		"an arbiter is excluded by ArbiterOnly, not by its vote count")
-	assert.Equal(t, int32(1), set.GetArbiterMemberCount())
-	assert.Equal(t, int32(3), set.GetVoterCount())
-	assert.Equal(t, int32(3), set.GetDataBearingVoterCount())
+	assert.Equal(t, int32(1), set.ArbiterMemberCount())
+	assert.Equal(t, int32(3), voterCount(set))
+	assert.Equal(t, int32(3), set.DataBearingVoterCount())
 }
 
 func TestSetFilters(t *testing.T) {
 	set, _ := mixedSet(t)
 
 	t.Run("names are sorted, not declaration-ordered", func(t *testing.T) {
-		assert.Equal(t, []string{"analytics", "arb", "data", "reporting"}, set.GetNames())
+		assert.Equal(t, []string{"analytics", "arb", "data", "reporting"}, groupNames(set.All()))
 	})
 
 	t.Run("statefulset names", func(t *testing.T) {
@@ -116,18 +116,18 @@ func TestSetFilters(t *testing.T) {
 			"cluster1-rs0-arb",
 			"cluster1-rs0-data",
 			"cluster1-rs0-reporting",
-		}, set.GetStatefulSetNames())
+		}, set.StatefulSetNames())
 	})
 
 	t.Run("data-bearing excludes only the arbiter", func(t *testing.T) {
 		assert.Equal(t, []string{"analytics", "data", "reporting"},
-			groupNames(set.GetDataBearing()))
+			groupNames(set.DataBearing()))
 	})
 
 	t.Run("primary-eligible excludes hidden, non-voting and arbiter groups", func(t *testing.T) {
 		// reporting votes and holds data but is hidden, so its resolved
 		// priority is 0; analytics has no vote; the arbiter has neither.
-		assert.Equal(t, []string{"data"}, groupNames(set.GetPrimaryEligible()))
+		assert.Equal(t, []string{"data"}, groupNames(set.PrimaryEligible()))
 	})
 }
 
@@ -138,12 +138,12 @@ func TestSetPrimaryEligibleRequiresMembers(t *testing.T) {
 	))
 	require.NoError(t, err)
 
-	hot, ok := set.GetByName("hot")
+	hot, ok := set.ByName("hot")
 	require.True(t, ok)
-	assert.True(t, hot.PrimaryEligible,
+	assert.True(t, hot.PrimaryEligible(),
 		"the group's configuration still permits an election")
 
-	assert.Empty(t, set.GetPrimaryEligible(),
+	assert.Empty(t, set.PrimaryEligible(),
 		"but no group has a member that could hold the primary")
 }
 
@@ -151,31 +151,31 @@ func TestSetLookups(t *testing.T) {
 	set, _ := mixedSet(t)
 
 	t.Run("by name", func(t *testing.T) {
-		g, ok := set.GetByName("analytics")
+		g, ok := set.ByName("analytics")
 		require.True(t, ok)
 		assert.Equal(t, "analytics", g.Name)
 
-		_, ok = set.GetByName("nope")
+		_, ok = set.ByName("nope")
 		assert.False(t, ok)
 
-		_, ok = set.GetByName("")
+		_, ok = set.ByName("")
 		assert.False(t, ok)
 	})
 
 	t.Run("by component", func(t *testing.T) {
-		g, ok := set.GetByComponent("reporting")
+		g, ok := set.ByComponent("reporting")
 		require.True(t, ok)
 		assert.Equal(t, "reporting", g.Name)
 
-		_, ok = set.GetByComponent("nope")
+		_, ok = set.ByComponent("nope")
 		assert.False(t, ok)
 	})
 
 	t.Run("by labels", func(t *testing.T) {
-		g, ok := set.GetByName("data")
+		g, ok := set.ByName("data")
 		require.True(t, ok)
 
-		found, ok := set.GetByLabels(g.Labels)
+		found, ok := set.ByLabels(g.Labels)
 		require.True(t, ok)
 		assert.Equal(t, "data", found.Name)
 	})
@@ -189,7 +189,7 @@ func TestSetLookups(t *testing.T) {
 			"unknown group":   {naming.LabelKubernetesComponent: "retired"},
 		} {
 			t.Run(name, func(t *testing.T) {
-				g, ok := set.GetByLabels(ls)
+				g, ok := set.ByLabels(ls)
 				assert.False(t, ok)
 				assert.Equal(t, Group{}, g, "no group is returned alongside a miss")
 			})
@@ -206,17 +206,17 @@ func TestSetLookupsFindLegacyComponents(t *testing.T) {
 	require.NoError(t, err)
 
 	for component, wantGroup := range map[string]string{
-		naming.ComponentMongod:    naming.GroupMongod,
-		naming.ComponentNonVoting: naming.GroupNonVoting,
-		naming.ComponentArbiter:   naming.GroupArbiter,
+		naming.ComponentMongod:    api.ReservedGroupMongod,
+		naming.ComponentNonVoting: api.ReservedGroupNonVoting,
+		naming.ComponentArbiter:   api.ReservedGroupArbiter,
 	} {
-		g, ok := set.GetByComponent(component)
+		g, ok := set.ByComponent(component)
 		require.Truef(t, ok, "component %q not found", component)
 		assert.Equal(t, wantGroup, g.Name)
 	}
 
 	// "nv" is the StatefulSet suffix
-	_, ok := set.GetByComponent(naming.ComponentNonVotingShort)
+	_, ok := set.ByComponent(naming.ComponentNonVotingShort)
 	assert.False(t, ok, "the short suffix must not resolve as a component")
 
 	cfgRS := legacyRS(api.ConfigReplSetName, 3)
@@ -224,61 +224,38 @@ func TestSetLookupsFindLegacyComponents(t *testing.T) {
 	cfgSet, err := Resolve(testCR(), cfgRS)
 	require.NoError(t, err)
 
-	g, ok := cfgSet.GetByComponent(naming.ComponentConfigSrv)
+	g, ok := cfgSet.ByComponent(naming.ComponentConfigSrv)
 	require.True(t, ok)
-	assert.Equal(t, naming.GroupMongod, g.Name,
+	assert.Equal(t, api.ReservedGroupMongod, g.Name,
 		"the config server's group is still named mongod")
 
-	_, ok = cfgSet.GetByComponent(naming.ComponentMongod)
+	_, ok = cfgSet.ByComponent(naming.ComponentMongod)
 	assert.False(t, ok,
 		"a config server declares no mongod component, so a pod labeled that way is foreign")
 }
 
-func TestSetTotalMemberCountWithExternal(t *testing.T) {
-	set, rs := mixedSet(t)
-
-	require.Equal(t, int32(7), set.GetTotalMemberCount())
-
-	t.Run("no external nodes", func(t *testing.T) {
-		assert.Equal(t, int32(7), set.GetTotalMemberCountWithExternal(rs))
-	})
-
-	t.Run("external nodes are added whatever they are", func(t *testing.T) {
-		rs.ExternalNodes = []*api.ExternalNode{
-			{Host: "ext1", Port: 27017, Votes: 1, Priority: 2},
-			{Host: "ext2", Port: 27017, Votes: 0, Priority: 0},
-			{Host: "ext3", Port: 27017, Votes: 1, ArbiterOnly: true},
-		}
-
-		// The count is over the whole replica set, so votes and arbiter status
-		// do not filter it. MaxMembers is what this feeds.
-		assert.Equal(t, int32(10), set.GetTotalMemberCountWithExternal(rs))
-
-		// The group-derived counters are unaffected: an external node has no
-		// StatefulSet, no pod and no group.
-		assert.Equal(t, int32(7), set.GetTotalMemberCount())
-		assert.Equal(t, int32(5), set.GetVoterCount())
-	})
-}
 func TestSetAccessorsOnEmptySet(t *testing.T) {
 	var s Set
 
 	assert.Equal(t, 0, s.Len())
-	assert.Empty(t, s.GetAll())
-	assert.Empty(t, s.GetNames())
-	assert.Empty(t, s.GetStatefulSetNames())
-	assert.Empty(t, s.GetDataBearing())
-	assert.Empty(t, s.GetPrimaryEligible())
-	assert.Equal(t, int32(0), s.GetTotalMemberCount())
-	assert.Equal(t, int32(0), s.GetVoterCount())
-	assert.Equal(t, int32(0), s.GetDataBearingVoterCount())
-	assert.Equal(t, int32(0), s.GetArbiterMemberCount())
-	assert.Equal(t, int32(0), s.GetNonVotingMemberCount())
+	assert.Empty(t, s.All())
+	assert.Empty(t, s.StatefulSetNames())
+	assert.Empty(t, s.DataBearing())
+	assert.Empty(t, s.PrimaryEligible())
+	assert.Equal(t, int32(0), s.MemberCount())
+	assert.Equal(t, int32(0), voterCount(&s))
+	assert.Equal(t, int32(0), s.DataBearingVoterCount())
+	assert.Equal(t, int32(0), s.ArbiterMemberCount())
+	assert.Equal(t, int32(0), s.nonVotingMemberCount())
 
-	_, ok := s.GetByName("anything")
+	_, ok := s.ByName("anything")
 	assert.False(t, ok)
-	_, ok = s.GetByComponent("anything")
+	_, ok = s.ByComponent("anything")
 	assert.False(t, ok)
-	_, ok = s.GetByLabels(map[string]string{naming.LabelKubernetesComponent: "anything"})
+	_, ok = s.ByLabels(map[string]string{naming.LabelKubernetesComponent: "anything"})
 	assert.False(t, ok)
+}
+
+func voterCount(s *Set) int32 {
+	return s.count(func(g *Group) bool { return g.Member.Votes > 0 })
 }

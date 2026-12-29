@@ -11,8 +11,6 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 )
 
-var emptyTags = map[string]string{}
-
 // wantGroup is the resolved shape of one group. Every field a call site branches
 // on is listed, so a case that changes one thing also proves it changed nothing
 // else.
@@ -23,10 +21,10 @@ type wantGroup struct {
 	container   string
 	configName  string
 	replicas    int32
-	member      MemberConfig
+	member      api.MemberSettings
 	dataBearing bool
 	primary     bool
-	source      SourceRef
+	replset     string
 	hasVolume   bool
 }
 
@@ -52,9 +50,9 @@ func assertGroups(t *testing.T, want []wantGroup, got []Group) {
 			assert.Equal(t, w.configName, g.ConfigName, "config map name")
 			assert.Equal(t, w.replicas, g.Replicas, "replicas")
 			assert.Equal(t, w.member, g.Member, "member config")
-			assert.Equal(t, w.dataBearing, g.DataBearing, "dataBearing")
-			assert.Equal(t, w.primary, g.PrimaryEligible, "primaryEligible")
-			assert.Equal(t, w.source, g.Source, "source ref")
+			assert.Equal(t, w.dataBearing, g.DataBearing(), "dataBearing")
+			assert.Equal(t, w.primary, g.PrimaryEligible(), "primaryEligible")
+			assert.Equal(t, w.replset, g.Replset, "replset")
 			assert.Equal(t, w.hasVolume, g.VolumeSpec != nil, "has volume spec")
 
 			// The selector labels of an existing StatefulSet are immutable, so
@@ -79,12 +77,12 @@ func TestResolveLegacy(t *testing.T) {
 		"base only": {
 			rs: legacyRS("rs0", 3),
 			want: []wantGroup{{
-				name: naming.GroupMongod, component: naming.ComponentMongod,
+				name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 				stsName: "cluster1-rs0", container: naming.ContainerMongod,
 				configName: "cluster1-rs0-mongod", replicas: 3,
-				member:      MemberConfig{Votes: 1, Priority: 2},
+				member:      api.MemberSettings{Votes: 1, Priority: 2},
 				dataBearing: true, primary: true, hasVolume: true,
-				source: SourceRef{ReplsetName: "rs0"},
+				replset: "rs0",
 			}},
 		},
 		"with arbiter": {
@@ -95,24 +93,24 @@ func TestResolveLegacy(t *testing.T) {
 			}(),
 			want: []wantGroup{
 				{
-					name: naming.GroupMongod, component: naming.ComponentMongod,
+					name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 					stsName: "cluster1-rs0", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-mongod", replicas: 4,
-					member:      MemberConfig{Votes: 1, Priority: 2},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0"},
+					replset: "rs0",
 				},
 				{
-					name: naming.GroupArbiter, component: naming.ComponentArbiter,
+					name: api.ReservedGroupArbiter, component: naming.ComponentArbiter,
 					stsName: "cluster1-rs0-arbiter", container: naming.ContainerArbiter,
 					// An arbiter has no configuration of its own: it mounts and
 					// hashes the base mongod config map.
 					configName: "cluster1-rs0-mongod", replicas: 1,
-					member:      MemberConfig{ArbiterOnly: true, Votes: 1, Priority: 0},
+					member:      api.MemberSettings{ArbiterOnly: true, Votes: 1, Priority: 0},
 					dataBearing: false, primary: false,
 					// No data volume is resolved; StatefulSpec injects an emptyDir.
 					hasVolume: false,
-					source:    SourceRef{ReplsetName: "rs0", LegacyRole: "arbiter"},
+					replset:   "rs0",
 				},
 			},
 		},
@@ -124,26 +122,26 @@ func TestResolveLegacy(t *testing.T) {
 			}(),
 			want: []wantGroup{
 				{
-					name: naming.GroupMongod, component: naming.ComponentMongod,
+					name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 					stsName: "cluster1-rs0", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-mongod", replicas: 3,
-					member:      MemberConfig{Votes: 1, Priority: 2},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0"},
+					replset: "rs0",
 				},
 				{
-					name: naming.GroupNonVoting, component: naming.ComponentNonVoting,
+					name: api.ReservedGroupNonVoting, component: naming.ComponentNonVoting,
 					// "nv", not "nonVoting": the StatefulSet suffix and the
 					// component label deliberately differ.
 					stsName: "cluster1-rs0-nv", container: naming.ContainerNonVoting,
 					configName: "cluster1-rs0-nv", replicas: 2,
 					// SetVotes reads this role tag, so it must survive.
-					member: MemberConfig{
+					member: api.MemberSettings{
 						Votes: 0, Priority: 0,
 						Tags: map[string]string{naming.ComponentNonVoting: "true"},
 					},
 					dataBearing: true, primary: false, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", LegacyRole: "nonvoting"},
+					replset: "rs0",
 				},
 			},
 		},
@@ -155,24 +153,24 @@ func TestResolveLegacy(t *testing.T) {
 			}(),
 			want: []wantGroup{
 				{
-					name: naming.GroupMongod, component: naming.ComponentMongod,
+					name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 					stsName: "cluster1-rs0", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-mongod", replicas: 3,
-					member:      MemberConfig{Votes: 1, Priority: 2},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0"},
+					replset: "rs0",
 				},
 				{
-					name: naming.GroupHidden, component: naming.ComponentHidden,
+					name: api.ReservedGroupHidden, component: naming.ComponentHidden,
 					stsName: "cluster1-rs0-hidden", container: naming.ContainerHidden,
 					configName: "cluster1-rs0-hidden", replicas: 1,
 					// A hidden member votes. It just cannot be elected.
-					member: MemberConfig{
+					member: api.MemberSettings{
 						Hidden: true, Votes: 1, Priority: 0,
 						Tags: map[string]string{naming.ComponentHidden: "true"},
 					},
 					dataBearing: true, primary: false, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", LegacyRole: "hidden"},
+					replset: "rs0",
 				},
 			},
 		},
@@ -187,12 +185,12 @@ func TestResolveLegacy(t *testing.T) {
 				return rs
 			}(),
 			want: []wantGroup{{
-				name: naming.GroupMongod, component: naming.ComponentMongod,
+				name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 				stsName: "cluster1-rs0", container: naming.ContainerMongod,
 				configName: "cluster1-rs0-mongod", replicas: 3,
-				member:      MemberConfig{Votes: 1, Priority: 2},
+				member:      api.MemberSettings{Votes: 1, Priority: 2},
 				dataBearing: true, primary: true, hasVolume: true,
-				source: SourceRef{ReplsetName: "rs0"},
+				replset: "rs0",
 			}},
 		},
 		"config server": {
@@ -205,12 +203,12 @@ func TestResolveLegacy(t *testing.T) {
 				// The group is still named mongod; only the component label
 				// becomes "cfg". Call sites look groups up by component, so the
 				// two must not be conflated.
-				name: naming.GroupMongod, component: naming.ComponentConfigSrv,
+				name: api.ReservedGroupMongod, component: naming.ComponentConfigSrv,
 				stsName: "cluster1-cfg", container: naming.ContainerMongod,
 				configName: "cluster1-cfg-mongod", replicas: 3,
-				member:      MemberConfig{Votes: 1, Priority: 2},
+				member:      api.MemberSettings{Votes: 1, Priority: 2},
 				dataBearing: true, primary: true, hasVolume: true,
-				source: SourceRef{ReplsetName: api.ConfigReplSetName},
+				replset: api.ConfigReplSetName,
 			}},
 		},
 	}
@@ -220,9 +218,9 @@ func TestResolveLegacy(t *testing.T) {
 			set, err := Resolve(testCR(), tt.rs)
 			require.NoError(t, err)
 
-			assert.Equal(t, PolicyImplicit, set.GetPolicy(),
+			assert.True(t, set.ImplicitVotes(),
 				"a replica set without instances[] always keeps the implicit vote policy")
-			assertGroups(t, tt.want, set.GetAll())
+			assertGroups(t, tt.want, set.All())
 		})
 	}
 }
@@ -244,11 +242,11 @@ func TestResolveLegacyGroupOrder(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t,
-		[]string{naming.GroupMongod, naming.GroupArbiter, naming.GroupNonVoting, naming.GroupHidden},
-		set.GetNames())
+		[]string{api.ReservedGroupMongod, api.ReservedGroupArbiter, api.ReservedGroupNonVoting, api.ReservedGroupHidden},
+		groupNames(set.All()))
 	assert.Equal(t,
 		[]string{"cluster1-rs0", "cluster1-rs0-arbiter", "cluster1-rs0-nv", "cluster1-rs0-hidden"},
-		set.GetStatefulSetNames())
+		set.StatefulSetNames())
 }
 
 // TestResolveLegacyGroupsOwnTheirConfig proves the per-role blocks are read
@@ -278,31 +276,31 @@ func TestResolveLegacyGroupsOwnTheirConfig(t *testing.T) {
 	require.NoError(t, err)
 
 	storage := func(name string) string {
-		g, ok := set.GetByName(name)
+		g, ok := set.ByName(name)
 		require.True(t, ok)
 		require.NotNil(t, g.VolumeSpec)
 		return g.VolumeSpec.PersistentVolumeClaim.Resources.Requests.Storage().String()
 	}
 	config := func(name string) string {
-		g, ok := set.GetByName(name)
+		g, ok := set.ByName(name)
 		require.True(t, ok)
 		return string(g.Configuration)
 	}
 
-	assert.Equal(t, "1Gi", storage(naming.GroupMongod))
-	assert.Equal(t, "5Gi", storage(naming.GroupNonVoting))
-	assert.Equal(t, "9Gi", storage(naming.GroupHidden))
+	assert.Equal(t, "1Gi", storage(api.ReservedGroupMongod))
+	assert.Equal(t, "5Gi", storage(api.ReservedGroupNonVoting))
+	assert.Equal(t, "9Gi", storage(api.ReservedGroupHidden))
 
-	assert.Equal(t, "base: true", config(naming.GroupMongod))
-	assert.Equal(t, "nonvoting: true", config(naming.GroupNonVoting))
-	assert.Equal(t, "hidden: true", config(naming.GroupHidden))
+	assert.Equal(t, "base: true", config(api.ReservedGroupMongod))
+	assert.Equal(t, "nonvoting: true", config(api.ReservedGroupNonVoting))
+	assert.Equal(t, "hidden: true", config(api.ReservedGroupHidden))
 
 	// An arbiter has no configuration block of its own and mounts the base one.
-	assert.Equal(t, "base: true", config(naming.GroupArbiter))
+	assert.Equal(t, "base: true", config(api.ReservedGroupArbiter))
 
 	// Resolved volume specs are copies. A caller that rewrites a group's
 	// requested size during a resize must not reach back into the CR.
-	g, ok := set.GetByName(naming.GroupMongod)
+	g, ok := set.ByName(api.ReservedGroupMongod)
 	require.True(t, ok)
 	assert.NotSame(t, baseVol, g.VolumeSpec, "resolved volume spec must be a copy of the CR's")
 }
@@ -313,9 +311,9 @@ func TestResolveLegacyGroupsOwnTheirConfig(t *testing.T) {
 // that look nearly identical can produce entirely different rs.conf() members.
 func TestResolveInstances(t *testing.T) {
 	tests := map[string]struct {
-		rs         *api.ReplsetSpec
-		wantPolicy Policy
-		want       []wantGroup
+		rs           *api.ReplsetSpec
+		wantImplicit bool
+		want         []wantGroup
 	}{
 		"groups are sorted by name": {
 			// Reordering the CR list must not change iteration order, and
@@ -325,31 +323,30 @@ func TestResolveInstances(t *testing.T) {
 				arbiterInst("arb", 1),
 				inst("cold", 1, nil),
 			),
-			wantPolicy: PolicyExplicit,
 			want: []wantGroup{
 				{
 					name: "arb", component: "arb",
 					stsName: "cluster1-rs0-arb", container: naming.ContainerArbiter,
 					configName: "cluster1-rs0-arb", replicas: 1,
-					member:      MemberConfig{ArbiterOnly: true, Votes: 1, Priority: 0},
+					member:      api.MemberSettings{ArbiterOnly: true, Votes: 1, Priority: 0},
 					dataBearing: false, primary: false, hasVolume: false,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: "arb"},
+					replset: "rs0",
 				},
 				{
 					name: "cold", component: "cold",
 					stsName: "cluster1-rs0-cold", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-cold", replicas: 1,
-					member:      MemberConfig{Votes: 1, Priority: 2, Tags: emptyTags},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: "cold"},
+					replset: "rs0",
 				},
 				{
 					name: "hot", component: "hot",
 					stsName: "cluster1-rs0-hot", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-hot", replicas: 1,
-					member:      MemberConfig{Votes: 1, Priority: 2, Tags: emptyTags},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: "hot"},
+					replset: "rs0",
 				},
 			},
 		},
@@ -359,17 +356,16 @@ func TestResolveInstances(t *testing.T) {
 				Votes:    new(int32(1)),
 				Tags:     map[string]string{"workload": "hot"},
 			})),
-			wantPolicy: PolicyExplicit,
 			want: []wantGroup{{
 				name: "hot", component: "hot",
 				stsName: "cluster1-rs0-hot", container: naming.ContainerMongod,
 				configName: "cluster1-rs0-hot", replicas: 2,
-				member: MemberConfig{
+				member: api.MemberSettings{
 					Votes: 1, Priority: 10,
 					Tags: map[string]string{"workload": "hot"},
 				},
 				dataBearing: true, primary: true, hasVolume: true,
-				source: SourceRef{ReplsetName: "rs0", InstanceName: "hot"},
+				replset: "rs0",
 			}},
 		},
 		"hidden is forced to priority 0": {
@@ -379,28 +375,26 @@ func TestResolveInstances(t *testing.T) {
 			rs: instanceRS("rs0", inst("an", 1, &api.MemberConfigSpec{
 				Hidden: new(true), Priority: new(int32(5)), Votes: new(int32(1)),
 			})),
-			wantPolicy: PolicyExplicit,
 			want: []wantGroup{{
 				name: "an", component: "an",
 				stsName: "cluster1-rs0-an", container: naming.ContainerMongod,
 				configName: "cluster1-rs0-an", replicas: 1,
-				member:      MemberConfig{Hidden: true, Votes: 1, Priority: 0, Tags: emptyTags},
+				member:      api.MemberSettings{Hidden: true, Votes: 1, Priority: 0},
 				dataBearing: true, primary: false, hasVolume: true,
-				source: SourceRef{ReplsetName: "rs0", InstanceName: "an"},
+				replset: "rs0",
 			}},
 		},
 		"votes 0 forces priority 0": {
 			rs: instanceRS("rs0", inst("ro", 1, &api.MemberConfigSpec{
 				Votes: new(int32(0)), Priority: new(int32(9)),
 			})),
-			wantPolicy: PolicyExplicit,
 			want: []wantGroup{{
 				name: "ro", component: "ro",
 				stsName: "cluster1-rs0-ro", container: naming.ContainerMongod,
 				configName: "cluster1-rs0-ro", replicas: 1,
-				member:      MemberConfig{Votes: 0, Priority: 0, Tags: emptyTags},
+				member:      api.MemberSettings{Votes: 0, Priority: 0},
 				dataBearing: true, primary: false, hasVolume: true,
-				source: SourceRef{ReplsetName: "rs0", InstanceName: "ro"},
+				replset: "rs0",
 			}},
 		},
 		"an arbiter loses its volume and its tags": {
@@ -413,29 +407,27 @@ func TestResolveInstances(t *testing.T) {
 					Tags: map[string]string{"workload": "ignored"},
 				},
 			}),
-			wantPolicy: PolicyExplicit,
 			want: []wantGroup{{
 				name: "arb", component: "arb",
 				stsName: "cluster1-rs0-arb", container: naming.ContainerArbiter,
 				configName: "cluster1-rs0-arb", replicas: 1,
-				member:      MemberConfig{ArbiterOnly: true, Votes: 1, Priority: 0},
+				member:      api.MemberSettings{ArbiterOnly: true, Votes: 1, Priority: 0},
 				dataBearing: false, primary: false, hasVolume: false,
-				source: SourceRef{ReplsetName: "rs0", InstanceName: "arb"},
+				replset: "rs0",
 			}},
 		},
 		"a scaled-to-zero group stays declared": {
 			// Replicas 0 is a live topology, not a removal: the group keeps its
 			// identity so its workload is reconciled to zero rather than
 			// retired. GetPrimaryEligible filters it out separately.
-			rs:         instanceRS("rs0", inst("hot", 0, &api.MemberConfigSpec{Priority: new(int32(5))})),
-			wantPolicy: PolicyExplicit,
+			rs: instanceRS("rs0", inst("hot", 0, &api.MemberConfigSpec{Priority: new(int32(5))})),
 			want: []wantGroup{{
 				name: "hot", component: "hot",
 				stsName: "cluster1-rs0-hot", container: naming.ContainerMongod,
 				configName: "cluster1-rs0-hot", replicas: 0,
-				member:      MemberConfig{Votes: 1, Priority: 5, Tags: emptyTags},
+				member:      api.MemberSettings{Votes: 1, Priority: 5},
 				dataBearing: true, primary: true, hasVolume: true,
-				source: SourceRef{ReplsetName: "rs0", InstanceName: "hot"},
+				replset: "rs0",
 			}},
 		},
 		"reserved names with no rsConfig keep the implicit policy": {
@@ -445,26 +437,26 @@ func TestResolveInstances(t *testing.T) {
 				implicitInst(api.ReservedGroupMongod, 3),
 				implicitInst(api.ReservedGroupNonVoting, 1),
 			),
-			wantPolicy: PolicyImplicit,
+			wantImplicit: true,
 			want: []wantGroup{
 				{
-					name: naming.GroupMongod, component: naming.ComponentMongod,
+					name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 					stsName: "cluster1-rs0", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-mongod", replicas: 3,
-					member:      MemberConfig{Votes: 1, Priority: 2},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupMongod},
+					replset: "rs0",
 				},
 				{
-					name: naming.GroupNonVoting, component: naming.ComponentNonVoting,
+					name: api.ReservedGroupNonVoting, component: naming.ComponentNonVoting,
 					stsName: "cluster1-rs0-nv", container: naming.ContainerNonVoting,
 					configName: "cluster1-rs0-nv", replicas: 1,
-					member: MemberConfig{
+					member: api.MemberSettings{
 						Votes: 0, Priority: 0,
 						Tags: map[string]string{naming.ComponentNonVoting: "true"},
 					},
 					dataBearing: true, primary: false, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupNonVoting},
+					replset: "rs0",
 				},
 			},
 		},
@@ -477,26 +469,25 @@ func TestResolveInstances(t *testing.T) {
 				inst(api.ReservedGroupMongod, 3, nil),
 				implicitInst(api.ReservedGroupNonVoting, 1),
 			),
-			wantPolicy: PolicyExplicit,
 			want: []wantGroup{
 				{
-					name: naming.GroupMongod, component: naming.ComponentMongod,
+					name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 					stsName: "cluster1-rs0", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-mongod", replicas: 3,
-					member:      MemberConfig{Votes: 1, Priority: 2, Tags: emptyTags},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupMongod},
+					replset: "rs0",
 				},
 				{
-					name: naming.GroupNonVoting, component: naming.ComponentNonVoting,
+					name: api.ReservedGroupNonVoting, component: naming.ComponentNonVoting,
 					stsName: "cluster1-rs0-nv", container: naming.ContainerNonVoting,
 					configName: "cluster1-rs0-nv", replicas: 1,
-					member: MemberConfig{
+					member: api.MemberSettings{
 						Votes: 0, Priority: 0,
 						Tags: map[string]string{naming.ComponentNonVoting: "true"},
 					},
 					dataBearing: true, primary: false, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupNonVoting},
+					replset: "rs0",
 				},
 			},
 		},
@@ -508,25 +499,24 @@ func TestResolveInstances(t *testing.T) {
 				inst(api.ReservedGroupMongod, 3, nil),
 				inst(api.ReservedGroupNonVoting, 1, nil),
 			),
-			wantPolicy: PolicyExplicit,
 			want: []wantGroup{
 				{
-					name: naming.GroupMongod, component: naming.ComponentMongod,
+					name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 					stsName: "cluster1-rs0", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-mongod", replicas: 3,
-					member:      MemberConfig{Votes: 1, Priority: 2, Tags: emptyTags},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupMongod},
+					replset: "rs0",
 				},
 				{
-					name: naming.GroupNonVoting, component: naming.ComponentNonVoting,
+					name: api.ReservedGroupNonVoting, component: naming.ComponentNonVoting,
 					stsName: "cluster1-rs0-nv", container: naming.ContainerNonVoting,
 					configName: "cluster1-rs0-nv", replicas: 1,
 					// Votes 1, priority 2 and no role tag: nothing about the
 					// name is special any more.
-					member:      MemberConfig{Votes: 1, Priority: 2, Tags: emptyTags},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupNonVoting},
+					replset: "rs0",
 				},
 			},
 		},
@@ -538,23 +528,22 @@ func TestResolveInstances(t *testing.T) {
 				implicitInst(api.ReservedGroupMongod, 3),
 				inst("hot", 1, &api.MemberConfigSpec{Priority: new(int32(10))}),
 			),
-			wantPolicy: PolicyExplicit,
 			want: []wantGroup{
 				{
 					name: "hot", component: "hot",
 					stsName: "cluster1-rs0-hot", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-hot", replicas: 1,
-					member:      MemberConfig{Votes: 1, Priority: 10, Tags: emptyTags},
+					member:      api.MemberSettings{Votes: 1, Priority: 10},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: "hot"},
+					replset: "rs0",
 				},
 				{
-					name: naming.GroupMongod, component: naming.ComponentMongod,
+					name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 					stsName: "cluster1-rs0", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-mongod", replicas: 3,
-					member:      MemberConfig{Votes: 1, Priority: 2},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupMongod},
+					replset: "rs0",
 				},
 			},
 		},
@@ -565,23 +554,23 @@ func TestResolveInstances(t *testing.T) {
 				implicitInst(api.ReservedGroupMongod, 3),
 				api.InstanceSpec{Name: api.ReservedGroupArbiter, Replicas: 1},
 			),
-			wantPolicy: PolicyImplicit,
+			wantImplicit: true,
 			want: []wantGroup{
 				{
-					name: naming.GroupArbiter, component: naming.ComponentArbiter,
+					name: api.ReservedGroupArbiter, component: naming.ComponentArbiter,
 					stsName: "cluster1-rs0-arbiter", container: naming.ContainerArbiter,
 					configName: "cluster1-rs0-mongod", replicas: 1,
-					member:      MemberConfig{ArbiterOnly: true, Votes: 1, Priority: 0},
+					member:      api.MemberSettings{ArbiterOnly: true, Votes: 1, Priority: 0},
 					dataBearing: false, primary: false, hasVolume: false,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupArbiter},
+					replset: "rs0",
 				},
 				{
-					name: naming.GroupMongod, component: naming.ComponentMongod,
+					name: api.ReservedGroupMongod, component: naming.ComponentMongod,
 					stsName: "cluster1-rs0", container: naming.ContainerMongod,
 					configName: "cluster1-rs0-mongod", replicas: 3,
-					member:      MemberConfig{Votes: 1, Priority: 2},
+					member:      api.MemberSettings{Votes: 1, Priority: 2},
 					dataBearing: true, primary: true, hasVolume: true,
-					source: SourceRef{ReplsetName: "rs0", InstanceName: naming.GroupMongod},
+					replset: "rs0",
 				},
 			},
 		},
@@ -592,8 +581,8 @@ func TestResolveInstances(t *testing.T) {
 			set, err := Resolve(testCR(), tt.rs)
 			require.NoError(t, err)
 
-			assert.Equal(t, tt.wantPolicy, set.GetPolicy(), "vote policy")
-			assertGroups(t, tt.want, set.GetAll())
+			assert.Equal(t, tt.wantImplicit, set.ImplicitVotes(), "implicit votes")
+			assertGroups(t, tt.want, set.All())
 		})
 	}
 }
@@ -618,9 +607,9 @@ func TestResolveInstancesOwnTheirPodConfig(t *testing.T) {
 	set, err := Resolve(testCR(), rs)
 	require.NoError(t, err)
 
-	hot, ok := set.GetByName("hot")
+	hot, ok := set.ByName("hot")
 	require.True(t, ok)
-	cold, ok := set.GetByName("cold")
+	cold, ok := set.ByName("cold")
 	require.True(t, ok)
 
 	assert.Equal(t, "100Gi", hot.VolumeSpec.PersistentVolumeClaim.Resources.Requests.Storage().String())
@@ -633,9 +622,9 @@ func TestResolveInstancesOwnTheirPodConfig(t *testing.T) {
 		"Resolve does not apply the replica-set fallback; SetDefaults does")
 
 	// Only hot can be elected: cold votes but has priority 0.
-	assert.True(t, hot.PrimaryEligible)
-	assert.False(t, cold.PrimaryEligible)
-	assert.Equal(t, []string{"hot"}, groupNames(set.GetPrimaryEligible()))
+	assert.True(t, hot.PrimaryEligible())
+	assert.False(t, cold.PrimaryEligible())
+	assert.Equal(t, []string{"hot"}, groupNames(set.PrimaryEligible()))
 }
 
 // TestResolveIdentity pins the derived names for every group shape. These feed
@@ -652,7 +641,7 @@ func TestResolveIdentity(t *testing.T) {
 		wantHookCM    string
 	}{
 		"base mongod": {
-			rs: legacyRS("rs0", 3), group: naming.GroupMongod,
+			rs: legacyRS("rs0", 3), group: api.ReservedGroupMongod,
 			wantSTS: "cluster1-rs0", wantConfig: "cluster1-rs0-mongod",
 			wantComponent: "mongod", wantContainer: "mongod",
 			wantHookCM: "cluster1-rs0-mongod-hookscript",
@@ -662,7 +651,7 @@ func TestResolveIdentity(t *testing.T) {
 				rs := legacyRS("rs0", 3)
 				rs.NonVoting = api.NonVotingSpec{Enabled: true, Size: 1, VolumeSpec: vol("1Gi")}
 				return rs
-			}(), group: naming.GroupNonVoting,
+			}(), group: api.ReservedGroupNonVoting,
 			wantSTS: "cluster1-rs0-nv", wantConfig: "cluster1-rs0-nv",
 			wantComponent: "nonVoting", wantContainer: "mongod-nv",
 			wantHookCM: "cluster1-rs0-nonvoting-hookscript",
@@ -686,7 +675,7 @@ func TestResolveIdentity(t *testing.T) {
 				rs := legacyRS(api.ConfigReplSetName, 3)
 				rs.ClusterRole = api.ClusterRoleConfigSvr
 				return rs
-			}(), group: naming.GroupMongod,
+			}(), group: api.ReservedGroupMongod,
 			wantSTS: "cluster1-cfg", wantConfig: "cluster1-cfg-mongod",
 			wantComponent: "cfg", wantContainer: "mongod",
 			wantHookCM: "cluster1-cfg-cfg-hookscript",
@@ -700,23 +689,23 @@ func TestResolveIdentity(t *testing.T) {
 			set, err := Resolve(cr, tt.rs)
 			require.NoError(t, err)
 
-			g, ok := set.GetByName(tt.group)
-			require.Truef(t, ok, "group %q not resolved (have %v)", tt.group, set.GetNames())
+			g, ok := set.ByName(tt.group)
+			require.Truef(t, ok, "group %q not resolved (have %v)", tt.group, set.StatefulSetNames())
 
 			assert.Equal(t, tt.wantSTS, g.STSName)
 			assert.Equal(t, tt.wantConfig, g.ConfigName)
 			assert.Equal(t, tt.wantComponent, g.Component)
 			assert.Equal(t, tt.wantContainer, g.ContainerName)
 			assert.Equal(t, tt.wantHookCM,
-				naming.GroupHookScriptConfigMapName(cr, tt.rs, g.Component))
+				naming.HookScriptConfigMapName(cr, tt.rs, g.Component))
 
 			// Lookup by component must find the same group: every controller
 			// path that starts from a pod or StatefulSet label uses this.
-			byComponent, ok := set.GetByComponent(tt.wantComponent)
+			byComponent, ok := set.ByComponent(tt.wantComponent)
 			require.True(t, ok)
 			assert.Equal(t, g.Name, byComponent.Name)
 
-			byLabels, ok := set.GetByLabels(g.Labels)
+			byLabels, ok := set.ByLabels(g.Labels)
 			require.True(t, ok)
 			assert.Equal(t, g.Name, byLabels.Name)
 		})
@@ -733,11 +722,11 @@ func TestResolveEmptyReplsetIsNotAnError(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Equal(t, 1, set.Len())
-		assert.Equal(t, int32(0), set.GetTotalMemberCount())
-		assert.Empty(t, set.GetPrimaryEligible(),
+		assert.Equal(t, int32(0), set.MemberCount())
+		assert.Empty(t, set.PrimaryEligible(),
 			"a group with no members cannot hold the primary")
 
-		g, ok := set.GetByName(naming.GroupMongod)
+		g, ok := set.ByName(api.ReservedGroupMongod)
 		require.True(t, ok)
 		assert.Equal(t, "cluster1-rs0", g.STSName,
 			"identity survives a scale to zero so the workload can still be found")
@@ -749,9 +738,9 @@ func TestResolveEmptyReplsetIsNotAnError(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, 2, set.Len())
-		assert.Equal(t, int32(0), set.GetTotalMemberCount())
-		assert.Equal(t, int32(0), set.GetVoterCount())
-		assert.Empty(t, set.GetPrimaryEligible())
+		assert.Equal(t, int32(0), set.MemberCount())
+		assert.Equal(t, int32(0), voterCount(set))
+		assert.Empty(t, set.PrimaryEligible())
 	})
 }
 
@@ -774,12 +763,12 @@ func TestResolveVoterCountUnderMixedInstanceConfig(t *testing.T) {
 	set, err := Resolve(testCR(), rs)
 	require.NoError(t, err)
 
-	assert.Equal(t, PolicyExplicit, set.GetPolicy())
-	assert.Equal(t, int32(4), set.GetTotalMemberCount())
-	assert.Equal(t, int32(3), set.GetVoterCount(),
+	assert.False(t, set.ImplicitVotes())
+	assert.Equal(t, int32(4), set.MemberCount())
+	assert.Equal(t, int32(3), voterCount(set),
 		"nonVoting declares no rsConfig, so it keeps the legacy zero-vote meaning")
-	assert.Equal(t, int32(3), set.GetDataBearingVoterCount())
-	assert.Equal(t, int32(1), set.GetNonVotingMemberCount())
+	assert.Equal(t, int32(3), set.DataBearingVoterCount())
+	assert.Equal(t, int32(1), set.nonVotingMemberCount())
 }
 
 // TestReservedNamesReproduceLegacyConfiguration tests that a legacy replica
@@ -828,10 +817,10 @@ func TestReservedNamesReproduceLegacyConfiguration(t *testing.T) {
 			rewrittenSet, err := Resolve(testCR(), rewritten)
 			require.NoError(t, err)
 
-			require.ElementsMatch(t, groupNames(legacySet.GetAll()), groupNames(rewrittenSet.GetAll()))
+			require.ElementsMatch(t, groupNames(legacySet.All()), groupNames(rewrittenSet.All()))
 
-			for _, want := range legacySet.GetAll() {
-				got, ok := rewrittenSet.GetByName(want.Name)
+			for _, want := range legacySet.All() {
+				got, ok := rewrittenSet.ByName(want.Name)
 				require.Truef(t, ok, "group %s missing from the rewritten replica set", want.Name)
 
 				assert.Equalf(t, want.ConfigName, got.ConfigName,
@@ -862,7 +851,7 @@ func TestArbiterConfigurationWithoutMongodGroup(t *testing.T) {
 	set, err := Resolve(testCR(), rs)
 	require.NoError(t, err)
 
-	arbiter, ok := set.GetByName("arbiter")
+	arbiter, ok := set.ByName("arbiter")
 	require.True(t, ok)
 
 	assert.Equal(t, "cluster1-rs0-arbiter", arbiter.ConfigName,
@@ -891,9 +880,9 @@ func TestArbiterFollowsMongodGroupConfiguration(t *testing.T) {
 	set, err := Resolve(testCR(), rs)
 	require.NoError(t, err)
 
-	mongod, ok := set.GetByName(api.ReservedGroupMongod)
+	mongod, ok := set.ByName(api.ReservedGroupMongod)
 	require.True(t, ok)
-	arbiter, ok := set.GetByName(api.ReservedGroupArbiter)
+	arbiter, ok := set.ByName(api.ReservedGroupArbiter)
 	require.True(t, ok)
 
 	assert.Equal(t, mongod.ConfigName, arbiter.ConfigName, "the arbiter shares the mongod group's ConfigMap")
@@ -916,14 +905,14 @@ func TestResolveCarriesVPA(t *testing.T) {
 		require.NoError(t, err)
 
 		for name, want := range map[string]string{
-			naming.GroupMongod: "rs", naming.GroupNonVoting: "nv", naming.GroupHidden: "hidden",
+			api.ReservedGroupMongod: "rs", api.ReservedGroupNonVoting: "nv", api.ReservedGroupHidden: "hidden",
 		} {
-			g, ok := set.GetByName(name)
+			g, ok := set.ByName(name)
 			require.True(t, ok, name)
 			require.NotNil(t, g.VPA, name)
 			assert.Equal(t, want, g.VPA.ObjectName, name)
 		}
-		arb, ok := set.GetByName(naming.GroupArbiter)
+		arb, ok := set.ByName(api.ReservedGroupArbiter)
 		require.True(t, ok)
 		assert.Nil(t, arb.VPA)
 	})
@@ -937,13 +926,13 @@ func TestResolveCarriesVPA(t *testing.T) {
 		set, err := Resolve(testCR(), instanceRS("rs0", hot, arb))
 		require.NoError(t, err)
 
-		g, ok := set.GetByName("hot")
+		g, ok := set.ByName("hot")
 		require.True(t, ok)
 		require.NotNil(t, g.VPA)
 		assert.Equal(t, "hot", g.VPA.ObjectName)
 		assert.NotSame(t, hot.VPA, g.VPA, "resolved vpa must be a copy")
 
-		a, ok := set.GetByName("arb")
+		a, ok := set.ByName("arb")
 		require.True(t, ok)
 		assert.Nil(t, a.VPA)
 	})
@@ -962,9 +951,9 @@ func TestResolveCarriesStartupProbe(t *testing.T) {
 		set, err := Resolve(testCR(), rs)
 		require.NoError(t, err)
 		for name, want := range map[string]int32{
-			naming.GroupMongod: 1, naming.GroupArbiter: 1, naming.GroupNonVoting: 2, naming.GroupHidden: 3,
+			api.ReservedGroupMongod: 1, api.ReservedGroupArbiter: 1, api.ReservedGroupNonVoting: 2, api.ReservedGroupHidden: 3,
 		} {
-			g, ok := set.GetByName(name)
+			g, ok := set.ByName(name)
 			require.True(t, ok, name)
 			require.NotNil(t, g.StartupProbe, name)
 			assert.Equal(t, want, g.StartupProbe.PeriodSeconds, name)
@@ -980,12 +969,12 @@ func TestResolveCarriesStartupProbe(t *testing.T) {
 		set, err := Resolve(testCR(), instanceRS("rs0", hot, arb))
 		require.NoError(t, err)
 		for name, want := range map[string]int32{"hot": 7, "arb": 8} {
-			g, ok := set.GetByName(name)
+			g, ok := set.ByName(name)
 			require.True(t, ok, name)
 			require.NotNil(t, g.StartupProbe, name)
 			assert.Equal(t, want, g.StartupProbe.PeriodSeconds, name)
 		}
-		g, _ := set.GetByName("hot")
+		g, _ := set.ByName("hot")
 		assert.NotSame(t, hot.StartupProbe, g.StartupProbe, "resolved probe must be a copy")
 	})
 }
@@ -1006,13 +995,13 @@ func TestResolveInstanceLogAndJournalStorage(t *testing.T) {
 	set, err := Resolve(cr, instanceRS("rs0", hot, arb))
 	require.NoError(t, err)
 
-	g, ok := set.GetByName("hot")
+	g, ok := set.ByName("hot")
 	require.True(t, ok)
 	require.NotNil(t, g.LogStorage)
 	require.NotNil(t, g.JournalStorage)
 	assert.NotSame(t, hot.LogStorage.PersistentVolumeClaim, g.LogStorage, "resolved storage must be a copy")
 
-	a, ok := set.GetByName("arb")
+	a, ok := set.ByName("arb")
 	require.True(t, ok)
 	assert.Nil(t, a.LogStorage)
 	assert.Nil(t, a.JournalStorage)
@@ -1020,7 +1009,7 @@ func TestResolveInstanceLogAndJournalStorage(t *testing.T) {
 	cr.Spec.LogCollector.Enabled = false
 	set, err = Resolve(cr, instanceRS("rs0", hot, arb))
 	require.NoError(t, err)
-	g, _ = set.GetByName("hot")
+	g, _ = set.ByName("hot")
 	assert.Nil(t, g.LogStorage, "log storage follows the log collector")
 	assert.NotNil(t, g.JournalStorage)
 }
