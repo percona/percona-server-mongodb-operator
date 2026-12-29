@@ -598,6 +598,111 @@ func TestCheckStatefulSetForPhysicalRestore(t *testing.T) {
 	}
 }
 
+// TestCheckIfStatefulSetsAreReadyForPhysicalRestore covers which groups a
+// physical restore waits for: every group that holds data, and no arbiter,
+// which is scaled down for the restore and never becomes ready.
+func TestCheckIfStatefulSetsAreReadyForPhysicalRestore(t *testing.T) {
+	t.Parallel()
+
+	newCluster := func(rs *psmdbv1.ReplsetSpec) *psmdbv1.PerconaServerMongoDB {
+		return &psmdbv1.PerconaServerMongoDB{
+			Name:      "my-cluster",
+			Namespace: "default",
+			Spec: psmdbv1.PerconaServerMongoDBSpec{
+				CRVersion: version.Version(),
+				Replsets:  []*psmdbv1.ReplsetSpec{rs},
+			},
+		}
+	}
+	legacy := newCluster(&psmdbv1.ReplsetSpec{
+		Name:      "rs0",
+		Size:      new(int32(2)),
+		Arbiter:   psmdbv1.Arbiter{Enabled: true, Size: 1},
+		NonVoting: psmdbv1.NonVotingSpec{Enabled: true, Size: 1},
+		Hidden:    psmdbv1.HiddenSpec{Enabled: true, Size: 1},
+	})
+	instances := newCluster(&psmdbv1.ReplsetSpec{
+		Name: "rs0",
+		Instances: []psmdbv1.InstanceSpec{
+			{Name: "hot", Replicas: 2},
+			{Name: "analytics", Replicas: 1, RSConfig: &psmdbv1.MemberConfigSpec{Votes: new(int32(0)), Priority: new(int32(0))}},
+			{Name: "arb", Replicas: 1, RSConfig: &psmdbv1.MemberConfigSpec{ArbiterOnly: new(true)}},
+		},
+	})
+
+	tests := map[string]struct {
+		cluster *psmdbv1.PerconaServerMongoDB
+		// notReady is the group whose statefulset has no ready pod
+		notReady  string
+		wantReady bool
+	}{
+		"legacy, every group ready":         {cluster: legacy, wantReady: true},
+		"legacy, arbiter not ready":         {cluster: legacy, notReady: psmdbv1.ReservedGroupArbiter, wantReady: true},
+		"legacy, mongod not ready":          {cluster: legacy, notReady: psmdbv1.ReservedGroupMongod},
+		"legacy, non-voting not ready":      {cluster: legacy, notReady: psmdbv1.ReservedGroupNonVoting},
+		"legacy, hidden not ready":          {cluster: legacy, notReady: psmdbv1.ReservedGroupHidden},
+		"instances, every group ready":      {cluster: instances, wantReady: true},
+		"instances, arbiter not ready":      {cluster: instances, notReady: "arb", wantReady: true},
+		"instances, first group not ready":  {cluster: instances, notReady: "hot"},
+		"instances, second group not ready": {cluster: instances, notReady: "analytics"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			set, err := membergroup.Resolve(tt.cluster, tt.cluster.Spec.Replsets[0])
+			require.NoError(t, err)
+			if tt.notReady != "" {
+				_, ok := set.ByName(tt.notReady)
+				require.True(t, ok, "no group %s", tt.notReady)
+			}
+
+			var objs []client.Object
+			for _, group := range set.All() {
+				sts := &appsv1.StatefulSet{
+					Name:        group.STSName,
+					Namespace:   tt.cluster.Namespace,
+					Annotations: map[string]string{psmdbv1.AnnotationRestoreInProgress: "true"},
+					Spec: appsv1.StatefulSetSpec{
+						Replicas: new(group.Replicas),
+						Selector: &metav1.LabelSelector{MatchLabels: group.Labels},
+					},
+					Status: appsv1.StatefulSetStatus{
+						Replicas:       group.Replicas,
+						ReadyReplicas:  group.Replicas,
+						UpdateRevision: "rev-1",
+					},
+				}
+				ready := corev1.ConditionTrue
+				if group.Name == tt.notReady {
+					sts.Status.ReadyReplicas = 0
+					ready = corev1.ConditionFalse
+				}
+				objs = append(objs, sts)
+
+				for _, podName := range group.DesiredPodNames(tt.cluster, tt.cluster.Spec.Replsets[0]) {
+					labels := maps.Clone(group.Labels)
+					labels["controller-revision-hash"] = "rev-1"
+					objs = append(objs, &corev1.Pod{
+						Name:      podName,
+						Namespace: tt.cluster.Namespace,
+						Labels:    labels,
+						Status: corev1.PodStatus{
+							Phase:      corev1.PodRunning,
+							Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: ready}},
+						},
+					})
+				}
+			}
+
+			ready, err := fakeReconciler(objs...).checkIfStatefulSetsAreReadyForPhysicalRestore(t.Context(), tt.cluster)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantReady, ready)
+		})
+	}
+}
+
 func TestTerminateStatefulSetPods(t *testing.T) {
 	t.Parallel()
 
