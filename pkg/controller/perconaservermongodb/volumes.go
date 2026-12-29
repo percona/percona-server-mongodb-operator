@@ -1772,8 +1772,10 @@ func groupExtraStorage(rs *psmdbv1.ReplsetSpec, group string, claimName string, 
 		return pick(rs.Hidden.JournalStorage, rs.Hidden.LogStorage), nil
 	case psmdbv1.ReservedGroupArbiter:
 		return nil, errors.Errorf("replset %s arbiter has no %s", rs.Name, claimName)
-	default:
+	case psmdbv1.ReservedGroupMongod:
 		return pick(rs.JournalStorage, rs.LogStorage), nil
+	default:
+		return nil, errors.Errorf("group %s not found in replset %s", group, rs.Name)
 	}
 }
 
@@ -1816,10 +1818,12 @@ func groupStorageTarget(rs *psmdbv1.ReplsetSpec, group string) (*psmdbv1.VolumeS
 		return ownCopy(&rs.Hidden.VolumeSpec)
 	case psmdbv1.ReservedGroupArbiter:
 		return nil, errors.Errorf("replset %s arbiter has no data volume", rs.Name)
-	default:
+	case psmdbv1.ReservedGroupMongod:
 		if rs.VolumeSpec == nil {
 			return nil, errors.Errorf("replset %s has no volume spec", rs.Name)
 		}
 		return rs.VolumeSpec, nil
+	default:
+		return nil, errors.Errorf("group %s not found in replset %s", group, rs.Name)
 	}
 }

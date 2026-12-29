@@ -784,6 +784,11 @@ func TestGroupStorageTarget(t *testing.T) {
 			group:   api.ReservedGroupMongod,
 			wantErr: "instance mongod not found",
 		},
+		{
+			name: "an instance group of a replica set moved back to legacy", rs: legacy,
+			group:   "hot",
+			wantErr: "group hot not found in replset rs0",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := groupStorageTarget(tt.rs, tt.group)
@@ -795,6 +800,33 @@ func TestGroupStorageTarget(t *testing.T) {
 			require.NoError(t, err)
 			assert.Same(t, tt.want, got,
 				"the caller mutates this, so it has to be the spec's own VolumeSpec")
+		})
+	}
+}
+
+func TestGroupClaimTargetRetiredInstanceGroup(t *testing.T) {
+	sized := func(size string) *api.StorageSpec {
+		return &api.StorageSpec{PersistentVolumeClaim: &sizedVol(size).PersistentVolumeClaim}
+	}
+	legacy := &api.ReplsetSpec{
+		Name:           "rs0",
+		VolumeSpec:     sizedVol("1Gi"),
+		LogStorage:     sized("2Gi"),
+		JournalStorage: sized("3Gi"),
+	}
+
+	for _, claimName := range []string{
+		config.MongodDataVolClaimName,
+		config.MongodLogVolClaimName,
+		config.MongodJournalVolClaimName,
+	} {
+		t.Run(claimName, func(t *testing.T) {
+			_, err := groupClaimTarget(legacy, "hot", claimName, storageGrow)
+			require.EqualError(t, err, "group hot not found in replset rs0")
+
+			got, err := groupClaimTarget(legacy, api.ReservedGroupMongod, claimName, storageGrow)
+			require.NoError(t, err)
+			assert.NotNil(t, got)
 		})
 	}
 }
