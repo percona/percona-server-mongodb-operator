@@ -2,6 +2,9 @@ import json
 import logging
 import os
 import re
+import tempfile
+import urllib.request
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +15,9 @@ from .kubectl import kubectl_bin, wait_pod
 from .utils import retry
 
 logger = logging.getLogger(__name__)
+
+OPERATOR_NAME = "percona-server-mongodb-operator"
+RELEASE_MANIFESTS = "https://raw.githubusercontent.com/percona/percona-server-mongodb-operator"
 
 
 def _resource_kind(crd_doc: dict[str, Any]) -> str:
@@ -44,8 +50,13 @@ def _remove_instance_finalizers(resource_kind: str) -> None:
 
 
 @step("Deploy the operator")
-def deploy_operator(test_dir: str, src_dir: str, watch_namespace: str = "") -> None:
-    """Deploy the operator. watch_namespace is the test namespace, used with SHARED_CLUSTER=1."""
+def deploy_operator(
+    test_dir: str, src_dir: str, watch_namespace: str = "", image: str = ""
+) -> None:
+    """Deploy the operator. watch_namespace is the test namespace, used with SHARED_CLUSTER=1.
+
+    image defaults to IMAGE, the operator under test.
+    """
     logger.info("Start PSMDB operator")
     prefix = "cw-" if os.environ.get("OPERATOR_NS") else ""
 
@@ -63,7 +74,7 @@ def deploy_operator(test_dir: str, src_dir: str, watch_namespace: str = "") -> N
         data = yaml.safe_load(f)
 
     for container in data["spec"]["template"]["spec"]["containers"]:
-        container["image"] = os.environ.get("IMAGE")
+        container["image"] = image or os.environ.get("IMAGE")
         if "env" in container:
             env_vars = {env["name"]: env for env in container["env"]}
             if "DISABLE_TELEMETRY" in env_vars:
@@ -84,6 +95,70 @@ def deploy_operator(test_dir: str, src_dir: str, watch_namespace: str = "") -> N
         logger.info(f"Operator startup: {startup_logs[0]}")
     else:
         logger.warning("No 'Manager starting up' message found in logs")
+
+
+def released_operator_image(version: str) -> str:
+    """The image of a released operator, in the repository of IMAGE.
+
+    The operator derives the init image of an older crVersion from its own repository
+    (replaceImageTag in pkg/psmdb/init/image.go), so a release from another repository
+    would restart every pod when the operator is upgraded.
+    """
+    repository = os.environ["IMAGE"].split("@")[0]
+    if ":" in repository.rsplit("/", 1)[-1]:
+        repository = repository.rsplit(":", 1)[0]
+    return f"{repository}:{version}"
+
+
+def deploy_released_operator(test_dir: str, version: str, watch_namespace: str = "") -> None:
+    """Deploy a released operator with the CRD, RBAC and Deployment of that release."""
+    prefix = "cw-" if os.environ.get("OPERATOR_NS") else ""
+    with tempfile.TemporaryDirectory() as release_dir:
+        deploy_dir = Path(release_dir) / "deploy"
+        deploy_dir.mkdir()
+        for name in ("crd.yaml", f"{prefix}rbac.yaml", f"{prefix}operator.yaml"):
+            download = partial(_download, f"{RELEASE_MANIFESTS}/v{version}/deploy/{name}")
+            (deploy_dir / name).write_text(str(retry(download, delay=5)))
+        deploy_operator(test_dir, release_dir, watch_namespace, released_operator_image(version))
+
+
+def _download(url: str) -> str:
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return str(response.read().decode())
+
+
+@step("Upgrade the operator to the version under test")
+def upgrade_operator(src_dir: str) -> None:
+    """Upgrade a released operator the documented way: new CRD, RBAC and operator image."""
+    operator_ns = os.environ.get("OPERATOR_NS")
+    ns_flag = ["-n", operator_ns] if operator_ns else []
+    image = os.environ["IMAGE"]
+    logger.info(f"Upgrading the operator from {get_operator_image()} to {image}")
+
+    kubectl_bin("apply", "--server-side", "--force-conflicts", "-f", f"{src_dir}/deploy/crd.yaml")
+    apply_rbac(src_dir, "cw-rbac" if operator_ns else "rbac")
+
+    old_pod = get_operator_pod()
+    kubectl_bin(
+        "set", "image", f"deployment/{OPERATOR_NAME}", f"{OPERATOR_NAME}={image}", *ns_flag
+    )
+    kubectl_bin("rollout", "status", f"deployment/{OPERATOR_NAME}", "--timeout=300s", *ns_flag)
+    # The old pod can still hold the lease and reconcile while it terminates. get_operator_pod
+    # retries until only one pod is left.
+    assert get_operator_pod() != old_pod, f"the operator still runs in {old_pod}"
+
+
+def get_operator_image() -> str:
+    """The image the running operator pod was started with."""
+    operator_ns = os.environ.get("OPERATOR_NS")
+    return kubectl_bin(
+        "get",
+        "pod",
+        get_operator_pod(),
+        *(["-n", operator_ns] if operator_ns else []),
+        "-o",
+        f'jsonpath={{.spec.containers[?(@.name=="{OPERATOR_NAME}")].image}}',
+    ).strip()
 
 
 def get_operator_pod() -> str:

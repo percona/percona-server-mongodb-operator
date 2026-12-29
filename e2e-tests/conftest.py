@@ -23,7 +23,12 @@ from lib.kubectl import (
     wait_pod,
 )
 from lib.mongo import MongoManager
-from lib.operator import check_crd_for_deletion, delete_crd_rbac, deploy_operator
+from lib.operator import (
+    check_crd_for_deletion,
+    delete_crd_rbac,
+    deploy_operator,
+    deploy_released_operator,
+)
 from lib.secrets import get_cloud_secret_default
 from lib.utils import (
     K8sHighlighter,
@@ -466,13 +471,23 @@ def _cleanup_infra(test_paths: Paths, namespaces: list[str]) -> None:
 @pytest.fixture(scope="class")
 def create_infra(
     test_paths: Paths, create_namespace: Callable[[str], str]
-) -> Generator[Callable[[str], str]]:
+) -> Generator[Callable[..., str]]:
     global _current_namespace
     created_namespaces: list[str] = []
 
+    def _deploy_operator(version: str, watch_namespace: str = "") -> None:
+        if version:
+            deploy_released_operator(test_paths["test_dir"], version, watch_namespace)
+        else:
+            deploy_operator(test_paths["test_dir"], test_paths["src_dir"], watch_namespace)
+
     @step("Create test infrastructure for {test_name}")
-    def _create_infra(test_name: str) -> str:
-        """Create the necessary infrastructure for the tests."""
+    def _create_infra(test_name: str, operator_version: str = "") -> str:
+        """Create the necessary infrastructure for the tests.
+
+        With operator_version (for example 1.24.0) the cluster starts with that released
+        operator instead of the one under test. Such a test needs its own cluster.
+        """
         global _current_namespace
         logger.info("Creating test environment")
         _delete_cert_manager()
@@ -486,11 +501,11 @@ def create_infra(
         # Namespaced: operator lives in the test namespace, which must exist first.
         if operator_ns:
             create_namespace(operator_ns)
-            deploy_operator(test_paths["test_dir"], test_paths["src_dir"], namespace)
+            _deploy_operator(operator_version, namespace)
             create_namespace(namespace)
         else:
             create_namespace(namespace)
-            deploy_operator(test_paths["test_dir"], test_paths["src_dir"])
+            _deploy_operator(operator_version)
 
         # Track created namespace for cleanup and failure collection
         created_namespaces.append(namespace)
