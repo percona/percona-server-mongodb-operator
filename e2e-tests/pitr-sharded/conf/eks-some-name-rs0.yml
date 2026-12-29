@@ -61,13 +61,15 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     runtimeClassName: container-rc
-    size: 3
     configuration: |
       operationProfiling:
         mode: slowOp
@@ -99,12 +101,14 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     configuration: |
       operationProfiling:
         mode: slowOp
@@ -136,12 +140,14 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     configuration: |
       operationProfiling:
         mode: slowOp

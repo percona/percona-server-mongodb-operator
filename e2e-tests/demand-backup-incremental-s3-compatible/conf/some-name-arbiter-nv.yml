@@ -32,15 +32,44 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 3Gi
+    instances:
+    - name: mongod
+      replicas: 4
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
+    - name: arbiter
+      replicas: 1
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        limits:
+          cpu: "300m"
+          memory: "0.5G"
+        requests:
+          cpu: "300m"
+          memory: "0.5G"
+    - name: nonVoting
+      replicas: 1
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        limits:
+          cpu: "300m"
+          memory: "0.5G"
+        requests:
+          cpu: "300m"
+          memory: "0.5G"
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     expose:
       enabled: false
       type: ClusterIP
-    size: 4
     configuration: |
       operationProfiling:
         mode: slowOp
@@ -62,34 +91,5 @@ spec:
             journalCompressor: snappy
           indexConfig:
             prefixCompression: true
-    nonvoting:
-      enabled: true
-      size: 1
-      affinity:
-        antiAffinityTopologyKey: none
-      resources:
-        limits:
-          cpu: "300m"
-          memory: "0.5G"
-        requests:
-          cpu: "300m"
-          memory: "0.5G"
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 1Gi
-    arbiter:
-      enabled: true
-      size: 1
-      affinity:
-        antiAffinityTopologyKey: none
-      resources:
-        limits:
-          cpu: "300m"
-          memory: "0.5G"
-        requests:
-          cpu: "300m"
-          memory: "0.5G"
   secrets:
     users: some-users
