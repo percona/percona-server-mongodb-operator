@@ -916,6 +916,12 @@ var _ = Describe("instances[] CRD validation", func() {
 			},
 			"instance name is reserved by the operator"),
 
+		Entry("two instances with the same name",
+			func(cr *psmdbv1.PerconaServerMongoDB) {
+				instanceMode(cr, dataInstance("hot", 3), dataInstance("hot", 1))
+			},
+			"spec.replsets[0].instances[1]: Duplicate value"),
+
 		// --- member configuration coherence -------------------------------
 		Entry("an arbiter that is also hidden",
 			func(cr *psmdbv1.PerconaServerMongoDB) {
