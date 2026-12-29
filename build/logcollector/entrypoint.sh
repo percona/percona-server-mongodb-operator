@@ -79,9 +79,50 @@ run_logrotate() {
 	run_cron "$LOGROTATE_SCHEDULE" "$logrotate_cmd"
 }
 
+# fluent-bit exits on every start if it can't use its database.
+remove_unusable_fluentbit_dbs() {
+	local db file usable
+	for db in "$FLB_DB_DIR"/flb_*_"$FLB_DB_VER".db; do
+		[[ -s $db ]] || continue
+		usable=true
+		[[ $(head -c 15 "$db" 2>/dev/null) == "SQLite format 3" ]] || usable=false
+		for file in "$db" "$db-wal" "$db-shm"; do
+			[[ ! -e $file || -w $file ]] || usable=false
+		done
+		if [[ $usable == false ]]; then
+			echo "WARNING: $db is not usable, removing it" >&2
+			rm -f "$db" "$db-wal" "$db-shm" || true
+		fi
+	done
+}
+
+# The operator sets FLB_DB_DIR from crVersion 1.26.0.
+set_fluentbit_db_env() {
+	# Major version only, so that minor updates keep the log positions.
+	FLB_DB_VER="$(fluent-bit --version 2>/dev/null | grep -oE 'v[0-9]+' | head -1)" || true
+	FLB_DB_VER="${FLB_DB_VER:-v0}"
+
+	if [[ -n ${FLB_DB_DIR:-} ]]; then
+		# This can create the log directory before mongod does, and mongod may run
+		# as another UID, so keep it group writable.
+		(umask 002 && mkdir -p "$FLB_DB_DIR") || true
+		remove_unusable_fluentbit_dbs
+
+		if ! head -c 65536 /dev/zero 2>/dev/null >"$FLB_DB_DIR/.write-test"; then
+			echo "WARNING: can't write to $FLB_DB_DIR, log positions will be lost on restart" >&2
+			rm -f "$FLB_DB_DIR/.write-test" || true
+			FLB_DB_DIR=/tmp
+		else
+			rm -f "$FLB_DB_DIR/.write-test"
+		fi
+	fi
+	export FLB_DB_DIR="${FLB_DB_DIR:-/tmp}" FLB_DB_VER
+}
+
 run_fluentbit() {
 	local fluentbit_opt=(-c /opt/percona/logcollector/fluentbit/fluentbit.conf)
 	mkdir -p /tmp/fluentbit/custom
+	set_fluentbit_db_env
 	set +e
 	local fluentbit_conf_dir="/opt/percona/logcollector/fluentbit/custom"
 	for conf_file in $fluentbit_conf_dir/*.conf; do
