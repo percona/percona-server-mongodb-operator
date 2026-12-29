@@ -10,7 +10,7 @@ import pytest
 import yaml
 from lib import instances, members
 from lib.config import render_cluster_config
-from lib.kubectl import kubectl_bin, wait_cluster_observed
+from lib.kubectl import kubectl_bin, wait_cluster_observed, wait_for_delete
 from lib.members import Replset
 from lib.mongo import MongoManager
 from lib.utils import Paths, qualify_image
@@ -62,7 +62,8 @@ def pvc_names() -> set[str]:
 
 
 class TestHeterogeneousInstanceLifecycle:
-    """Update, remove, add, scale and rename groups while a client writes with w:majority"""
+    """Update, remove, add, scale and rename groups while a client writes with w:majority,
+    then delete the cluster"""
 
     @pytest.mark.dependency()
     def test_create_cluster(
@@ -253,3 +254,59 @@ class TestHeterogeneousInstanceLifecycle:
         replset.wait_primary_in(mongod.pods)
         writer.wait_for_writes()
         writer.check_no_write_lost()
+
+    @pytest.mark.dependency(depends=["TestHeterogeneousInstanceLifecycle::test_rename_group"])
+    def test_delete_cluster_in_order(self, replset: Replset) -> None:
+        """delete-psmdb-pods-in-order: the group that holds the primary is scaled down last"""
+        # The operator works through the groups by name. The primary moves to a group that is not
+        # the last one by name, and not `mongod`, so only the primary can explain the order.
+        instances.add_instance(
+            PSMDB,
+            {
+                "name": "failover",
+                "replicas": 2,
+                "rsConfig": {"votes": 1, "priority": 10},
+                "volumeSpec": {
+                    "persistentVolumeClaim": {"resources": {"requests": {"storage": "1Gi"}}}
+                },
+            },
+        )
+        instances.wait_for_instances_running(PSMDB)
+        wait_cluster_observed(PSMDB)
+        groups = replset.groups()
+        assert sorted(groups) == ["analytics", "failover", "mongod"]
+        replset.wait_members(replset.data_pods())
+        failover = groups["failover"]
+        primary = replset.wait_primary_in(failover.pods, timeout=300)
+        finalizers = instances.read_cr(PSMDB)["metadata"].get("finalizers", [])
+        assert finalizers == ["percona.com/delete-psmdb-pods-in-order"], finalizers
+
+        with instances.recorded_replicas(PSMDB) as recorded:
+            logger.info(f"deleting the cluster, the primary is {primary}")
+            kubectl_bin("delete", "psmdb", PSMDB, "--wait=false")
+            wait_for_delete(f"psmdb/{PSMDB}", timeout=600)
+            # The finalizer holds the CR until every pod is gone. Pods left here mean that the
+            # garbage collector removes them, in no order.
+            left = sorted(members.snapshot(PSMDB).pods)
+            sizes = recorded()
+
+        logger.info(f"statefulset sizes as (position, replicas): {sizes}")
+        assert not left, f"the CR was deleted before its pods: {left}"
+        for group in groups.values():
+            steps = [replicas for _, replicas in sizes[group.statefulset]]
+            assert steps == list(range(len(group.pods), -1, -1)), (
+                f"{group.statefulset} was not scaled down one member at a time: {steps}"
+            )
+
+        # [0] is the size before the delete, [1] the first step down, [-1] the step to 0.
+        primary_starts = sizes[failover.statefulset][1][0]
+        for name in ("analytics", "mongod"):
+            stopped = sizes[groups[name].statefulset][-1][0]
+            assert stopped < primary_starts, (
+                f"{failover.statefulset} holds the primary and was scaled down before {name} "
+                f"was at 0: {sizes}"
+            )
+
+        # Without percona.com/delete-psmdb-pvc the data stays.
+        pvcs = {pvc for group in groups.values() for pvc in group.pvcs}
+        assert pvcs <= pvc_names(), f"the delete removed PVCs: {sorted(pvcs - pvc_names())}"

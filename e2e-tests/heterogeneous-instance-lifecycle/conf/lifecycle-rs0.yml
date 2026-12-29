@@ -2,6 +2,8 @@ apiVersion: psmdb.percona.com/v1
 kind: PerconaServerMongoDB
 metadata:
   name: lifecycle
+  finalizers:
+  - percona.com/delete-psmdb-pods-in-order
 spec:
   image:
   imagePullPolicy: Always

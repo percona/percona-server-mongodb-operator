@@ -10,9 +10,13 @@ to be read back from the CR rather than assumed.
 
 import json
 import logging
+import subprocess
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .kubectl import kubectl_bin, wait_pod
@@ -391,3 +395,41 @@ def wait_spec_observed(cluster: str, timeout: int = 300) -> None:
         return bool(generation == seen)
 
     wait_until(f"the operator to observe the spec of {cluster}", observed, timeout=timeout)
+
+
+@contextmanager
+def recorded_replicas(
+    cluster: str, rs: str = "rs0"
+) -> Generator[Callable[[], dict[str, list[tuple[int, int]]]]]:
+    """Record every change of spec.replicas of the replica set's StatefulSets.
+
+    Yields a function that returns, by StatefulSet, its sizes in order, each with the position
+    of the change among all changes. It uses a watch: polling can miss a short step.
+    """
+    selector = f"{LABEL_INSTANCE}={cluster},{LABEL_REPLSET}={rs}"
+    output = "jsonpath={.metadata.name} {.spec.replicas}{'\\n'}"
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "replicas"
+        with log.open("w") as out:
+            watch = subprocess.Popen(
+                ["kubectl", "get", "sts", "-l", selector, "--watch", "-o", output], stdout=out
+            )
+
+        def read() -> dict[str, list[tuple[int, int]]]:
+            assert watch.poll() is None, "the watch on the statefulsets ended, changes are missing"
+            sizes: dict[str, list[tuple[int, int]]] = {}
+            # The last item is empty, or a line that is not complete yet.
+            for position, line in enumerate(log.read_text().split("\n")[:-1]):
+                name, replicas = line.split()
+                seen = sizes.setdefault(name, [])
+                if not seen or seen[-1][1] != int(replicas):
+                    seen.append((position, int(replicas)))
+            return sizes
+
+        try:
+            names = statefulset_names(cluster, rs)
+            wait_until("the watch to list every statefulset", lambda: set(read()) == names, 60, 1)
+            yield read
+        finally:
+            watch.terminate()
+            watch.wait()
