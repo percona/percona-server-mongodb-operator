@@ -126,12 +126,27 @@ spec:
         securityContext:
           runAsNonRoot: true
           runAsUser: 1001
+        startupProbe:
+          exec:
+            command:
+            - /opt/percona/mongodb-healthcheck
+            - k8s
+            - startup
+            - --component
+            - mongod
+            - --ssl
+            - --sslInsecure
+            - --sslCAFile
+            - /etc/mongodb-ssl/ca.crt
+            - --sslPEMKeyFile
+            - /tmp/tls.pem
+          failureThreshold: 8640
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 10
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
-        - mountPath: /etc/mongodb-secrets
-          name: some-name-mongodb-keyfile
-          readOnly: true
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -164,8 +179,6 @@ spec:
             cpu: 100m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
         - mountPath: /opt/percona
           name: bin
       restartPolicy: Always
@@ -174,11 +187,6 @@ spec:
       serviceAccountName: default
       terminationGracePeriodSeconds: 60
       volumes:
-      - name: some-name-mongodb-keyfile
-        secret:
-          defaultMode: 288
-          optional: false
-          secretName: some-name-mongodb-keyfile
       - emptyDir: {}
         name: bin
       - emptyDir: {}

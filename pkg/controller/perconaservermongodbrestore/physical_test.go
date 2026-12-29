@@ -1,12 +1,15 @@
 package perconaservermongodbrestore
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,6 +22,7 @@ import (
 	psmdbv1 "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -212,8 +216,12 @@ func TestUpdateStatefulSetForPhysicalRestore(t *testing.T) {
 				Name:      sts.Name,
 				Namespace: sts.Namespace,
 			}
+			group := membergroup.Group{
+				STSName:       sts.Name,
+				ContainerName: naming.ContainerMongod,
+			}
 
-			err = r.updateStatefulSetForPhysicalRestore(ctx, cluster, namespacedName, 27018)
+			err = r.updateStatefulSetForPhysicalRestore(ctx, cluster, namespacedName, group, 27018)
 			assert.NoError(t, err)
 
 			updatedSTS := &appsv1.StatefulSet{}
@@ -343,7 +351,7 @@ func TestPrepareStatefulSetsForPhysicalRestore(t *testing.T) {
 					Secrets:   &psmdbv1.SecretsSpec{Users: "users-secret"},
 					Replsets: []*psmdbv1.ReplsetSpec{{
 						Name:      "rs0",
-						Size:      3,
+						Size:      new(int32(3)),
 						NonVoting: psmdbv1.NonVotingSpec{Enabled: true, Size: 1},
 						Arbiter:   psmdbv1.Arbiter{Enabled: true, Size: 1},
 					}},
@@ -352,8 +360,18 @@ func TestPrepareStatefulSetsForPhysicalRestore(t *testing.T) {
 			if tt.sharded {
 				cluster.Spec.Sharding = psmdbv1.Sharding{
 					Enabled:          true,
-					ConfigsvrReplSet: &psmdbv1.ReplsetSpec{Name: psmdbv1.ConfigReplSetName, Size: 3},
+					ConfigsvrReplSet: &psmdbv1.ReplsetSpec{Name: psmdbv1.ConfigReplSetName, Size: new(int32(3))},
 				}
+			}
+
+			container := func(sts string) string {
+				switch {
+				case strings.HasSuffix(sts, "-nv"):
+					return naming.ContainerNonVoting
+				case strings.HasSuffix(sts, "-arbiter"):
+					return naming.ContainerArbiter
+				}
+				return naming.ContainerMongod
 			}
 
 			objs := []client.Object{cluster}
@@ -367,7 +385,7 @@ func TestPrepareStatefulSetsForPhysicalRestore(t *testing.T) {
 						Template: corev1.PodTemplateSpec{
 							Spec: corev1.PodSpec{
 								Containers: []corev1.Container{
-									{Name: naming.ContainerMongod},
+									{Name: container(name)},
 									{Name: naming.ContainerBackupAgent},
 								},
 							},
@@ -397,7 +415,7 @@ func TestPrepareStatefulSetsForPhysicalRestore(t *testing.T) {
 			for _, name := range tt.wantPrepared {
 				sts := get(name)
 				assert.Equal(t, "true", sts.Annotations[psmdbv1.AnnotationRestoreInProgress], name)
-				assert.Equal(t, []string{naming.ContainerMongod}, containerNames(sts), name)
+				assert.Equal(t, []string{container(name)}, containerNames(sts), name)
 				assert.Equal(t, int32(3), *sts.Spec.Replicas, name)
 			}
 			for _, name := range tt.wantShutdown {
@@ -770,7 +788,7 @@ func TestCheckStatefulSetForPhysicalRestore(t *testing.T) {
 			}
 			r := fakeReconciler(objs...)
 
-			ready, err := r.checkStatefulSetForPhysicalRestore(t.Context(), cluster, rs, naming.ComponentMongod)
+			ready, err := r.checkStatefulSetForPhysicalRestore(t.Context(), cluster, rs, membergroup.Group{STSName: naming.MongodStatefulSetName(cluster, rs), ContainerName: naming.ContainerMongod})
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantReady, ready)
 		})
@@ -822,6 +840,215 @@ func TestTerminateStatefulSetPods(t *testing.T) {
 			pods := &corev1.PodList{}
 			require.NoError(t, r.client.List(t.Context(), pods))
 			assert.Equal(t, tt.wantTerminated, len(pods.Items) == 0)
+		})
+	}
+}
+
+func TestStatefulSetsPreparedForRestore(t *testing.T) {
+	t.Parallel()
+
+	annotated := func(name string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{
+			Name:        name,
+			Namespace:   "default",
+			Annotations: map[string]string{psmdbv1.AnnotationRestoreInProgress: "true"},
+		}
+	}
+	plain := func(name string) *appsv1.StatefulSet {
+		return &appsv1.StatefulSet{Name: name, Namespace: "default"}
+	}
+
+	legacy := &psmdbv1.PerconaServerMongoDB{
+		Name:      "my-cluster",
+		Namespace: "default",
+		Spec: psmdbv1.PerconaServerMongoDBSpec{
+			CRVersion: version.Version(),
+			Replsets:  []*psmdbv1.ReplsetSpec{{Name: "rs0", Size: new(int32(3))}},
+		},
+	}
+
+	// No group is named mongod, so there is no my-cluster-rs0 statefulset at all.
+	instances := &psmdbv1.PerconaServerMongoDB{
+		Name:      "my-cluster",
+		Namespace: "default",
+		Spec: psmdbv1.PerconaServerMongoDBSpec{
+			CRVersion: version.Version(),
+			Replsets: []*psmdbv1.ReplsetSpec{{
+				Name: "rs0",
+				Instances: []psmdbv1.InstanceSpec{
+					{Name: "hot", Replicas: 3},
+					{Name: "arb", Replicas: 1, RSConfig: &psmdbv1.MemberConfigSpec{ArbiterOnly: new(true)}},
+				},
+			}},
+		},
+	}
+	rs := instances.Spec.Replsets[0]
+	hot := naming.GroupStatefulSetName(instances, rs, "hot")
+	arb := naming.GroupStatefulSetName(instances, rs, "arb")
+
+	tests := map[string]struct {
+		cluster *psmdbv1.PerconaServerMongoDB
+		objs    []client.Object
+		want    bool
+	}{
+		"legacy, not prepared": {
+			cluster: legacy,
+			objs:    []client.Object{plain("my-cluster-rs0")},
+		},
+		"legacy, prepared": {
+			cluster: legacy,
+			objs:    []client.Object{annotated("my-cluster-rs0")},
+			want:    true,
+		},
+		"instances, no statefulset yet": {
+			cluster: instances,
+		},
+		"instances, not prepared": {
+			cluster: instances,
+			objs:    []client.Object{plain(hot), plain(arb)},
+		},
+		"instances, data group prepared": {
+			cluster: instances,
+			objs:    []client.Object{annotated(hot), plain(arb)},
+			want:    true,
+		},
+		"instances, only the arbiter shut down so far": {
+			cluster: instances,
+			objs:    []client.Object{plain(hot), annotated(arb)},
+			want:    true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := fakeReconciler(tt.objs...)
+
+			got, err := r.statefulSetsPreparedForRestore(t.Context(), tt.cluster)
+			require.NoError(t, err, "a missing <cluster>-<rs> statefulset must not fail a Waiting restore")
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestRestorePod(t *testing.T) {
+	t.Parallel()
+
+	cluster := &psmdbv1.PerconaServerMongoDB{
+		Name:      "my-cluster",
+		Namespace: "default",
+		Spec: psmdbv1.PerconaServerMongoDBSpec{
+			CRVersion: version.Version(),
+			Replsets: []*psmdbv1.ReplsetSpec{{
+				Name:      "rs0",
+				Size:      new(int32(2)),
+				NonVoting: psmdbv1.NonVotingSpec{Enabled: true, Size: 1},
+			}},
+		},
+	}
+	rs := cluster.Spec.Replsets[0]
+
+	groupPod := func(stsName, container string, ls map[string]string, ordinal string, running, ready bool) *corev1.Pod {
+		p := &corev1.Pod{
+			Name:      stsName + "-" + ordinal,
+			Namespace: "default",
+			Labels:    ls,
+		}
+		p.Labels[appsv1.PodIndexLabel] = ordinal
+		p.Status.Phase = corev1.PodRunning
+		state := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+		if running {
+			state = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		}
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: container, State: state, Ready: ready}}
+		if ready {
+			p.Status.Conditions = []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}}
+		}
+		return p
+	}
+	pod := func(ordinal string, running, ready bool) *corev1.Pod {
+		return groupPod("my-cluster-rs0", naming.ContainerMongod, naming.MongodLabels(cluster, rs), ordinal, running, ready)
+	}
+	nvPod := func(running, ready bool) *corev1.Pod {
+		return groupPod("my-cluster-rs0-nv", naming.ContainerNonVoting, naming.NonVotingLabels(cluster, rs), "0", running, ready)
+	}
+	terminating := func(p *corev1.Pod) *corev1.Pod {
+		p.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+		p.Finalizers = []string{"test/keep"}
+		return p
+	}
+
+	withBackupAgent := func(p *corev1.Pod, running bool) *corev1.Pod {
+		p.Spec.Containers = []corev1.Container{{Name: naming.ContainerMongod}, {Name: naming.ContainerBackupAgent}}
+		status := corev1.ContainerStatus{Name: naming.ContainerBackupAgent}
+		if running {
+			status.State.Running = &corev1.ContainerStateRunning{}
+		}
+		p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, status)
+		return p
+	}
+
+	tests := map[string]struct {
+		pods          []client.Object
+		want          string
+		wantContainer string // mongod if empty
+	}{
+		"first ready pod": {
+			pods: []client.Object{pod("0", true, true), pod("1", true, true)},
+			want: "my-cluster-rs0-0",
+		},
+		"a ready pod is preferred over a running one": {
+			pods: []client.Object{pod("0", true, false), pod("1", true, true)},
+			want: "my-cluster-rs0-1",
+		},
+		// PBM stops mongod during a restore, which fails a custom readiness probe
+		"no pod is ready, first running container": {
+			pods: []client.Object{pod("0", false, false), pod("1", true, false)},
+			want: "my-cluster-rs0-1",
+		},
+		"no pod is ready, lowest ordinal of the running ones": {
+			pods: []client.Object{pod("0", true, false), pod("1", true, false)},
+			want: "my-cluster-rs0-0",
+		},
+		"a ready pod of a later group is preferred over a running one": {
+			pods:          []client.Object{pod("0", true, false), nvPod(true, true)},
+			want:          "my-cluster-rs0-nv-0",
+			wantContainer: naming.ContainerNonVoting,
+		},
+		"only a later group has a running container": {
+			pods:          []client.Object{pod("0", false, false), nvPod(true, false)},
+			want:          "my-cluster-rs0-nv-0",
+			wantContainer: naming.ContainerNonVoting,
+		},
+		// before the statefulsets are prepared, PBM commands run in the backup agent
+		"no pod is ready, first running backup agent": {
+			pods: []client.Object{
+				withBackupAgent(pod("0", true, false), false),
+				withBackupAgent(pod("1", true, false), true),
+			},
+			want: "my-cluster-rs0-1",
+		},
+		"terminating pod is not used": {
+			pods: []client.Object{terminating(pod("0", true, false))},
+		},
+		"no running container": {
+			pods: []client.Object{pod("0", false, false)},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			got, group, err := fakeReconciler(tt.pods...).restorePod(t.Context(), cluster, rs)
+			if tt.want == "" {
+				require.ErrorIs(t, err, errNoRunningDataBearingPod)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.Name)
+			assert.Equal(t, cmp.Or(tt.wantContainer, naming.ContainerMongod), group.ContainerName)
 		})
 	}
 }

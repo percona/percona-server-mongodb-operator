@@ -47,7 +47,7 @@ func TestReconcilePMMSidecar(t *testing.T) {
 			cr.Spec.PMM.Enabled = true
 			require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
 			// mongos is reconciled only once every cfg pod exists
-			cr.Spec.Sharding.ConfigsvrReplSet.Size = 0
+			cr.Spec.Sharding.ConfigsvrReplSet.Size = new(int32(0))
 
 			caCert, tlsCert, tlsKey, err := tls.Issue(tls.GetCertificateSans(cr))
 			require.NoError(t, err)
@@ -70,7 +70,7 @@ func TestReconcilePMMSidecar(t *testing.T) {
 			}
 
 			for _, rs := range []*api.ReplsetSpec{cr.Spec.Replsets[0], cr.Spec.Sharding.ConfigsvrReplSet} {
-				sts, err := r.reconcileStatefulSet(ctx, cr, rs, naming.MongodLabels(cr, rs))
+				sts, err := r.reconcileStatefulSet(ctx, cr, rs, resolveGroup(t, cr, rs, naming.GroupMongod))
 				require.NoError(t, err)
 				assert.Equal(t, tt.want, hasPMM(sts), rs.Name)
 			}

@@ -33,9 +33,9 @@ Every review skill follows these steps.
 5. **Output.** A summary of two or three sentences with a verdict: ready, or
    needs work. Findings numbered, highest severity first. Positives: what the
    change does well. Action items: a checklist, Critical and Major first.
-   When the report goes on a pull request, post it as one comment (for
+   When the report goes on a pull request, post it as one review (for
    example `gh pr review <number> --comment --body-file <report>`), after the
-   user has read it:
+   user has read it (the `ai-review` workflow posts without a reader):
    - severity markers: 🔴 Critical, 🟠 Major, 🔵 Minor, ⚪ Suggestion;
    - a heading with the skill and the verdict, a table with the count of
      findings by severity, and the summary in a GitHub alert

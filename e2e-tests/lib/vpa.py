@@ -20,8 +20,11 @@ Components map to the StatefulSet that carries them:
     hidden     -> <cluster>-rs0-hidden   container mongod-hidden
 """
 
+import json
 import logging
 import math
+
+import pytest
 
 from lib.kubectl import kubectl_bin
 from lib.utils import retry
@@ -366,6 +369,15 @@ def wait_for_new_apply(
 # it happened is that the pod's identity is unchanged: same uid, same container
 # restart count. A recreate changes both.
 # ---------------------------------------------------------------------------
+
+
+def require_inplace_supported() -> None:
+    """In-place resize needs Kubernetes 1.33+; skip rather than fail below that."""
+    version = kubectl_bin("version", "-o", "json")
+    minor = json.loads(version)["serverVersion"]["minor"]
+    if int("".join(c for c in minor if c.isdigit())) < 33:
+        pytest.skip(f"in-place resize needs Kubernetes 1.33+, server is 1.{minor}")
+
 
 # floor(ratio * (limit - 1GiB)) / 1GiB, floored at MinWiredTigerCacheSizeGB.
 # Mirrors getWiredTigerCacheSizeGB in pkg/psmdb/container.go.

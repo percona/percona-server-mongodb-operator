@@ -31,29 +31,25 @@ import (
 func TestUpgradeConsistency(t *testing.T) {
 	t.Parallel()
 
-	// the keyfile secret created at the oldest crVersion stays after upgrades
-	keyfile := []client.Object{&corev1.Secret{Name: "some-name-mongodb-keyfile", Namespace: "upgrade"}}
-
 	tests := []struct {
 		name        string
 		cr          string
 		crVersion   string
 		certManager bool
-		objects     []client.Object
 	}{
-		{name: "1220", cr: "cr.yml", crVersion: "1.22.0"},
-		{name: "1231", cr: "cr.yml", crVersion: "1.23.1", objects: keyfile},
-		{name: "1240", cr: "cr.yml", crVersion: "1.24.0", objects: keyfile},
-		{name: "sharded-tls-1220", cr: "cr-sharded-tls.yml", crVersion: "1.22.0", certManager: true},
-		{name: "sharded-tls-1231", cr: "cr-sharded-tls.yml", crVersion: "1.23.1", certManager: true, objects: keyfile},
-		{name: "sharded-tls-1240", cr: "cr-sharded-tls.yml", crVersion: "1.24.0", certManager: true, objects: keyfile},
+		{name: "1231", cr: "cr.yml", crVersion: "1.23.1"},
+		{name: "1240", cr: "cr.yml", crVersion: "1.24.0"},
+		{name: "1250", cr: "cr.yml", crVersion: "1.25.0"},
+		{name: "sharded-tls-1231", cr: "cr-sharded-tls.yml", crVersion: "1.23.1", certManager: true},
+		{name: "sharded-tls-1240", cr: "cr-sharded-tls.yml", crVersion: "1.24.0", certManager: true},
+		{name: "sharded-tls-1250", cr: "cr-sharded-tls.yml", crVersion: "1.25.0", certManager: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := renderUpgradedCluster(t, tt.cr, tt.crVersion, tt.certManager, tt.objects)
+			got := renderUpgradedCluster(t, tt.cr, tt.crVersion, tt.certManager)
 			file := filepath.Join("testdata", "upgrade-consistency", tt.name+".yaml")
 
 			if os.Getenv("UPDATE_COMPARE_FILES") == "1" {
@@ -69,7 +65,7 @@ func TestUpgradeConsistency(t *testing.T) {
 	}
 }
 
-func renderUpgradedCluster(t *testing.T, crFile, crVersion string, certManager bool, seed []client.Object) []byte {
+func renderUpgradedCluster(t *testing.T, crFile, crVersion string, certManager bool) []byte {
 	t.Helper()
 
 	ctx := t.Context()
@@ -95,9 +91,6 @@ func renderUpgradedCluster(t *testing.T, crFile, crVersion string, certManager b
 	objs := []client.Object{cr}
 	for _, rs := range repls {
 		objs = append(objs, fakePodsForRS(cr, rs)...)
-	}
-	for _, obj := range seed {
-		objs = append(objs, obj.DeepCopyObject().(client.Object))
 	}
 	r := buildFakeClient(objs...)
 

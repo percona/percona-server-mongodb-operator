@@ -136,12 +136,27 @@ spec:
         securityContext:
           runAsNonRoot: true
           runAsUser: 1001
+        startupProbe:
+          exec:
+            command:
+            - /opt/percona/mongodb-healthcheck
+            - k8s
+            - startup
+            - --component
+            - mongod
+            - --ssl
+            - --sslInsecure
+            - --sslCAFile
+            - /etc/mongodb-ssl/ca.crt
+            - --sslPEMKeyFile
+            - /tmp/tls.pem
+          failureThreshold: 8640
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 10
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
-        - mountPath: /etc/mongodb-secrets
-          name: some-name-mongodb-keyfile
-          readOnly: true
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -172,8 +187,6 @@ spec:
             cpu: 300m
             memory: 500M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
         - mountPath: /opt/percona
           name: bin
       restartPolicy: Always
@@ -182,11 +195,6 @@ spec:
       serviceAccountName: default
       terminationGracePeriodSeconds: 60
       volumes:
-      - name: some-name-mongodb-keyfile
-        secret:
-          defaultMode: 288
-          optional: false
-          secretName: some-name-mongodb-keyfile
       - emptyDir: {}
         name: bin
       - emptyDir: {}
@@ -356,9 +364,6 @@ spec:
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
-        - mountPath: /etc/mongodb-secrets
-          name: some-name-mongodb-keyfile
-          readOnly: true
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -385,8 +390,6 @@ spec:
             cpu: 300m
             memory: 500M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
         - mountPath: /opt/percona
           name: bin
       restartPolicy: Always
@@ -395,11 +398,6 @@ spec:
       serviceAccountName: default
       terminationGracePeriodSeconds: 60
       volumes:
-      - name: some-name-mongodb-keyfile
-        secret:
-          defaultMode: 288
-          optional: false
-          secretName: some-name-mongodb-keyfile
       - name: ssl
         secret:
           defaultMode: 288
@@ -563,12 +561,27 @@ spec:
         securityContext:
           runAsNonRoot: true
           runAsUser: 1001
+        startupProbe:
+          exec:
+            command:
+            - /opt/percona/mongodb-healthcheck
+            - k8s
+            - startup
+            - --component
+            - mongod
+            - --ssl
+            - --sslInsecure
+            - --sslCAFile
+            - /etc/mongodb-ssl/ca.crt
+            - --sslPEMKeyFile
+            - /tmp/tls.pem
+          failureThreshold: 8640
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 10
         volumeMounts:
         - mountPath: /data/db
           name: mongod-data
-        - mountPath: /etc/mongodb-secrets
-          name: some-name-mongodb-keyfile
-          readOnly: true
         - mountPath: /etc/mongodb-ssl
           name: ssl
           readOnly: true
@@ -601,8 +614,6 @@ spec:
             cpu: 100m
             memory: 100M
         volumeMounts:
-        - mountPath: /data/db
-          name: mongod-data
         - mountPath: /opt/percona
           name: bin
       restartPolicy: Always
@@ -611,11 +622,6 @@ spec:
       serviceAccountName: default
       terminationGracePeriodSeconds: 60
       volumes:
-      - name: some-name-mongodb-keyfile
-        secret:
-          defaultMode: 288
-          optional: false
-          secretName: some-name-mongodb-keyfile
       - emptyDir: {}
         name: bin
       - emptyDir: {}
@@ -1080,8 +1086,11 @@ spec:
   duration: 8760h0m0s
   isCA: true
   issuerRef:
+    group: cert-manager.io
     kind: Issuer
     name: some-name-psmdb-ca-issuer
+  privateKey:
+    rotationPolicy: Never
   renewBefore: 730h0m0s
   secretName: some-name-ca-cert
 status: {}
@@ -1132,8 +1141,21 @@ spec:
   - '*.some-name-mongos.upgrade.svc.clusterset.local'
   - some-name-cfg.upgrade.svc.clusterset.local
   - '*.some-name-cfg.upgrade.svc.clusterset.local'
+  - some-name-mongos-0
+  - some-name-mongos-0.upgrade
+  - some-name-mongos-0.upgrade.svc.cluster.local
+  - some-name-mongos-0.upgrade.svc.clusterset.local
+  - some-name-mongos-1
+  - some-name-mongos-1.upgrade
+  - some-name-mongos-1.upgrade.svc.cluster.local
+  - some-name-mongos-1.upgrade.svc.clusterset.local
+  - some-name-mongos-2
+  - some-name-mongos-2.upgrade
+  - some-name-mongos-2.upgrade.svc.cluster.local
+  - some-name-mongos-2.upgrade.svc.clusterset.local
   duration: 2160h0m0s
   issuerRef:
+    group: cert-manager.io
     kind: Issuer
     name: some-name-psmdb-issuer
   secretName: some-name-ssl
@@ -1188,8 +1210,21 @@ spec:
   - '*.some-name-mongos.upgrade.svc.clusterset.local'
   - some-name-cfg.upgrade.svc.clusterset.local
   - '*.some-name-cfg.upgrade.svc.clusterset.local'
+  - some-name-mongos-0
+  - some-name-mongos-0.upgrade
+  - some-name-mongos-0.upgrade.svc.cluster.local
+  - some-name-mongos-0.upgrade.svc.clusterset.local
+  - some-name-mongos-1
+  - some-name-mongos-1.upgrade
+  - some-name-mongos-1.upgrade.svc.cluster.local
+  - some-name-mongos-1.upgrade.svc.clusterset.local
+  - some-name-mongos-2
+  - some-name-mongos-2.upgrade
+  - some-name-mongos-2.upgrade.svc.cluster.local
+  - some-name-mongos-2.upgrade.svc.clusterset.local
   duration: 2160h0m0s
   issuerRef:
+    group: cert-manager.io
     kind: Issuer
     name: some-name-psmdb-issuer
   secretName: some-name-ssl-internal

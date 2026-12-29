@@ -159,6 +159,8 @@ Labels:
 
 A test that failed on a PR keeps the Jenkins check failed until it passes, also after new pushes and when a later `/run` of other tests passes. The test report comment lists these tests with a `/run` command to rerun them. Failures of tests that are no longer in the PR suite (renamed or removed) are ignored. The report also says when a build ran selected tests only.
 
+The PR has one test report comment. Each build replaces it with a new one at the bottom of the PR. The report lists failed and errored tests; passed tests and tests that did not run in the build are in a collapsed table. A collapsed "Earlier runs on this PR" list keeps one line per earlier build (time, commit, trigger, passed count, tests that did not pass, job duration and total test time, links), newest first, up to 20 builds.
+
 ## Python development setup
 
 The e2e tests are being migrated to pytest. This section covers setting up the Python environment.
@@ -289,7 +291,7 @@ You can use environment variables to override the default images used for testin
 * `IMAGE_PMM_CLIENT` - PMM client, `perconalab/pmm-client:3-dev-latest` by default
 * `IMAGE_PMM_SERVER` - PMM server, `perconalab/pmm-server:3-dev-latest` by default
 * `IMAGE_LOGCOLLECTOR` - log collector, `perconalab/fluentbit:main-logcollector` by default
-* `IMAGE_CLUSTERSYNC` - cluster sync, `percona/percona-clustersync-mongodb:1.0.0` by default
+* `IMAGE_CLUSTERSYNC` - cluster sync, `perconalab/percona-clustersync-mongodb:latest` by default
 
 `REGISTRY_NAME` changes the registry prefix for `percona/*` and `perconalab/*`
 images. It defaults to `docker.io`.

@@ -14,7 +14,7 @@ main() {
 	desc 'create secrets and start client'
 	kubectl_bin apply -f "${conf_dir}/client.yml" -f "${conf_dir}/secrets.yml"
 
-	desc "create first PSMDB cluster 1.22.0 $CLUSTER"
+	desc "create first PSMDB cluster 1.23.1 $CLUSTER"
 	apply_cluster "$test_dir/conf/${CLUSTER}-rs0.yml"
 
 	desc 'check if Pod started'
@@ -22,9 +22,9 @@ main() {
 
 	compare_generation "1" "statefulset" "${CLUSTER}-rs0"
 
-	desc 'test 1.23.1'
+	desc 'test 1.24.0'
 	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{
-        "spec": {"crVersion":"1.23.1"}
+        "spec": {"crVersion":"1.24.0"}
     }'
 	# Wait for at least one reconciliation
 	sleep 10
@@ -33,9 +33,9 @@ main() {
 
 	compare_generation "2" "statefulset" "${CLUSTER}-rs0"
 
-	desc 'test 1.24.0'
+	desc 'test 1.25.0'
 	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{
-        "spec": {"crVersion":"1.24.0"}
+        "spec": {"crVersion":"1.25.0"}
     }'
 	# Wait for at least one reconciliation
 	sleep 10

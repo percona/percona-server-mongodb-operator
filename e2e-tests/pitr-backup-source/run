@@ -1,0 +1,8 @@
+#!/bin/bash
+
+# The backupSource restores of pitr, split off so that each part runs in under 25 minutes. The
+# steps, conf and compare files are in ../pitr.
+set -o errexit
+
+export E2E_TEST_PART=backup-source
+exec "$(dirname "$0")/../pitr/run"

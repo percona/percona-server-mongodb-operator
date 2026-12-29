@@ -197,7 +197,6 @@ release: manifests
 		-e "/^  logcollector:/,/^    image:/{s#image: .*#image: $(IMAGE_LOGCOLLECTOR)#}" \
 		-e "/^#  search:/,/^    image:/{s#image: .*#image: $(IMAGE_SEARCH)#}" \
 		-e "/^  pmm:/,/^    image:/{s#image: .*#image: $(IMAGE_PMM_CLIENT)#}" deploy/cr.yaml
-	$(SED) -i "s|perconalab/percona-server-mongodb-operator:main-mongod8.3|$(IMAGE_MONGOD83)|g" pkg/psmdb/mongos_test.go
 	$(SED) -i "s|image: .*percona-clustersync-mongodb.*|image: $(IMAGE_CLUSTERSYNC)|g" deploy/clustersync.yaml
 
 # Prepare main branch after release
@@ -217,7 +216,6 @@ after-release: update-version after-release-versions manifests update-upgrade-co
 		-e "/^  logcollector:/,/^    image:/{s#image: .*#image: perconalab/fluentbit:main-logcollector#}" \
 		-e "/^#  search:/,/^    image:/{s#image: .*#image: perconalab/percona-server-mongodb-operator:main-mongot#}" \
 		-e "/^  pmm:/,/^    image:/{s#image: .*#image: perconalab/pmm-client:3-dev-latest#}" deploy/cr.yaml
-	$(SED) -i "s|$(IMAGE_MONGOD83)|perconalab/percona-server-mongodb-operator:main-mongod8.3|g" pkg/psmdb/mongos_test.go
 	$(SED) -i "s|image: .*percona-clustersync-mongodb.*|image: perconalab/percona-clustersync-mongodb:latest|g" deploy/clustersync.yaml
 
 after-release-versions:
@@ -250,7 +248,7 @@ update-upgrade-consistency-test:
 	s2="$${v2//./}"; \
 	s3="$${v3//./}"; \
 	next_suffix="$${next//./}"; \
-	files=$$(find e2e-tests/upgrade-consistency e2e-tests/upgrade-consistency-sharded-tls \
+	files=$$(find e2e-tests/upgrade-consistency e2e-tests/upgrade-consistency-sharded \
 		-type f \( -name run -o -path '*/conf/*.yml' \)); \
 	files="$$files pkg/controller/perconaservermongodb/upgrade_consistency_test.go"; \
 	if [[ "$${v3%.*}" == "$${next%.*}" ]]; then \
@@ -277,6 +275,11 @@ update-upgrade-consistency-test:
 	fi; \
 	for f in $$files; do rm -f "$$f.bak"; done; \
 	rm -f pkg/controller/perconaservermongodb/testdata/upgrade-consistency/*.yaml; \
+	minor_conf=e2e-tests/upgrade-minor-sharded-tls/conf/some-name.yml; \
+	previous=$$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' e2e-tests/upgrade-consistency-sharded/run | awk '!seen[$$0]++' | sed -n 2p); \
+	echo "Updating $$minor_conf: crVersion $$previous"; \
+	sed -i.bak -E "s/^(  crVersion: ).*/\1$$previous/" "$$minor_conf"; \
+	rm -f "$$minor_conf.bak"; \
 	UPDATE_COMPARE_FILES=1 go test -count=1 -run TestUpgradeConsistency ./pkg/controller/perconaservermongodb/
 
 VS_BRANCH ?= main

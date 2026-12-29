@@ -18,6 +18,7 @@ import (
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/tls"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -1028,7 +1029,7 @@ func TestLogStorageVersionGate(t *testing.T) {
 				},
 			}
 
-			assert.Equal(t, tt.want, (&api.ReplsetSpec{LogStorage: tt.storage}).LogPVC(cr, naming.ComponentMongod) != nil)
+			assert.Equal(t, tt.want, api.LogPVC(cr, tt.storage) != nil)
 		})
 	}
 }
@@ -1047,7 +1048,7 @@ func TestExtraPVC(t *testing.T) {
 		},
 	}
 
-	pvc := extraPVC(cr, config.MongodLogVolClaimName, (&api.ReplsetSpec{LogStorage: logStorageSpec("2Gi")}).LogPVC(cr, naming.ComponentMongod))
+	pvc := extraPVC(cr, config.MongodLogVolClaimName, api.LogPVC(cr, logStorageSpec("2Gi")))
 
 	assert.Equal(t, config.MongodLogVolClaimName, pvc.Name)
 	assert.Equal(t, "test-ns", pvc.Namespace)
@@ -1151,13 +1152,6 @@ func TestStatefulSpecLogStoragePerComponent(t *testing.T) {
 		},
 	}
 
-	labels := map[string]func(*api.PerconaServerMongoDB, *api.ReplsetSpec) map[string]string{
-		naming.ComponentMongod:    naming.MongodLabels,
-		naming.ComponentNonVoting: naming.NonVotingLabels,
-		naming.ComponentHidden:    naming.HiddenLabels,
-		naming.ComponentArbiter:   naming.ArbiterLabels,
-	}
-
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1176,8 +1170,13 @@ func TestStatefulSpecLogStoragePerComponent(t *testing.T) {
 			tt.setStorage(rs)
 			require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
 
-			for component, ls := range labels {
-				spec, err := StatefulSpec(t.Context(), cr, rs, ls(cr, rs), cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+			require.Len(t, set.GetAll(), 4, "mongod, arbiter, nonVoting and hidden")
+
+			for _, group := range set.GetAll() {
+				component := group.Component
+				spec, err := StatefulSpec(t.Context(), cr, rs, group, cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
 				require.NoError(t, err, component)
 
 				idx := slices.IndexFunc(spec.VolumeClaimTemplates, func(pvc corev1.PersistentVolumeClaim) bool {
@@ -1233,7 +1232,7 @@ func TestStatefulSpecMongod(t *testing.T) {
 	tests := map[string]struct {
 		platform version.Platform
 		rs       string
-		labels   func(*api.PerconaServerMongoDB, *api.ReplsetSpec) map[string]string
+		group    string
 		modify   func(cr *api.PerconaServerMongoDB)
 		check    func(t *testing.T, cr *api.PerconaServerMongoDB, spec appsv1.StatefulSetSpec)
 	}{
@@ -1281,7 +1280,7 @@ func TestStatefulSpecMongod(t *testing.T) {
 			},
 		},
 		"nonvoting uses its own resources": {
-			labels: naming.NonVotingLabels,
+			group: naming.GroupNonVoting,
 			modify: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.Replsets[0].NonVoting.Enabled = true
 				cr.Spec.Replsets[0].NonVoting.Resources = corev1.ResourceRequirements{Limits: quantities("300m", "4Gi")}
@@ -1292,7 +1291,7 @@ func TestStatefulSpecMongod(t *testing.T) {
 			},
 		},
 		"hidden uses its own resources": {
-			labels: naming.HiddenLabels,
+			group: naming.GroupHidden,
 			modify: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.Replsets[0].Hidden.Enabled = true
 				cr.Spec.Replsets[0].Hidden.Resources = corev1.ResourceRequirements{Limits: quantities("300m", "4Gi")}
@@ -1302,11 +1301,11 @@ func TestStatefulSpecMongod(t *testing.T) {
 			},
 		},
 		"arbiter uses its own resources": {
-			labels: naming.ArbiterLabels,
+			group: naming.GroupArbiter,
 			modify: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.Replsets[0].Arbiter.Enabled = true
 				cr.Spec.Replsets[0].Arbiter.Size = 1
-				cr.Spec.Replsets[0].Size = 4
+				cr.Spec.Replsets[0].Size = new(int32(4))
 				cr.Spec.Replsets[0].Arbiter.Resources = corev1.ResourceRequirements{Limits: quantities("300m", "300M")}
 			},
 			check: func(t *testing.T, cr *api.PerconaServerMongoDB, spec appsv1.StatefulSetSpec) {
@@ -1367,7 +1366,7 @@ func TestStatefulSpecMongod(t *testing.T) {
 			},
 		},
 		"nonvoting user liveness probe": {
-			labels: naming.NonVotingLabels,
+			group: naming.GroupNonVoting,
 			modify: func(cr *api.PerconaServerMongoDB) {
 				cr.Spec.Replsets[0].NonVoting.Enabled = true
 				cr.Spec.Replsets[0].NonVoting.LivenessProbe = &api.LivenessProbeExtended{
@@ -1539,12 +1538,12 @@ func TestStatefulSpecMongod(t *testing.T) {
 			require.NoError(t, cr.CheckNSetDefaults(t.Context(), cmp.Or(tt.platform, version.PlatformKubernetes)))
 
 			rs := cr.Spec.Replset(cmp.Or(tt.rs, "rs0"))
-			labels := naming.MongodLabels
-			if tt.labels != nil {
-				labels = tt.labels
-			}
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+			group, ok := set.GetByName(cmp.Or(tt.group, naming.GroupMongod))
+			require.True(t, ok)
 			secrets := StatefulSpecSecretParams{SSLSecret: new(corev1.Secret), UsersSecret: new(corev1.Secret)}
-			spec, err := StatefulSpec(t.Context(), cr, rs, labels(cr, rs), cr.Spec.InitImage, StatefulConfigParams{}, secrets)
+			spec, err := StatefulSpec(t.Context(), cr, rs, group, cr.Spec.InitImage, StatefulConfigParams{}, secrets)
 			require.NoError(t, err)
 
 			tt.check(t, cr, spec)
@@ -1779,7 +1778,11 @@ func TestStatefulSpecBackupAgent(t *testing.T) {
 			}
 			require.NoError(t, cr.CheckNSetDefaults(t.Context(), cmp.Or(tt.platform, version.PlatformKubernetes)))
 
-			spec, err := StatefulSpec(t.Context(), cr, rs, naming.MongodLabels(cr, rs), cr.Spec.InitImage,
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+			group, ok := set.GetByName(naming.GroupMongod)
+			require.True(t, ok)
+			spec, err := StatefulSpec(t.Context(), cr, rs, group, cr.Spec.InitImage,
 				StatefulConfigParams{}, StatefulSpecSecretParams{SSLSecret: &corev1.Secret{}})
 			require.NoError(t, err)
 
