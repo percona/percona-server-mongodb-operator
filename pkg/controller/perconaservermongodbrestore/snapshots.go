@@ -28,6 +28,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/config"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 )
 
 func (r *ReconcilePerconaServerMongoDBRestore) reconcileExternalSnapshotRestore(
@@ -552,30 +553,21 @@ func (r *ReconcilePerconaServerMongoDBRestore) rolloutRestoredPVCs(
 			pod    func(int) string
 			labels map[string]string
 		}
-		labels := naming.PVCLabels(naming.ComponentMongod, rs.Name, cluster.Name)
-		if rs.ClusterRole == psmdbv1.ClusterRoleConfigSvr {
-			labels = naming.PVCLabels(psmdbv1.ConfigReplSetName, psmdbv1.ConfigReplSetName, cluster.Name)
+
+		set, err := membergroup.Resolve(cluster, rs)
+		if err != nil {
+			return false, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
 		}
-		components := []component{{
-			sts:    naming.MongodStatefulSetName(cluster, rs),
-			size:   rs.Size,
-			pod:    func(i int) string { return rs.PodName(cluster, i) },
-			labels: labels,
-		}}
-		if rs.NonVoting.Enabled {
+
+		// Every data-bearing group has its own data PVCs. For a legacy replset
+		// these are the mongod (or cfg), nonVoting and hidden statefulsets.
+		components := make([]component, 0, len(set.GetDataBearing()))
+		for _, g := range set.GetDataBearing() {
 			components = append(components, component{
-				sts:    naming.NonVotingStatefulSetName(cluster, rs),
-				size:   rs.NonVoting.Size,
-				pod:    func(i int) string { return naming.NonVotingPodName(cluster, rs, i) },
-				labels: naming.PVCLabels(naming.ComponentNonVoting, rs.Name, cluster.Name),
-			})
-		}
-		if rs.Hidden.Enabled {
-			components = append(components, component{
-				sts:    naming.HiddenStatefulSetName(cluster, rs),
-				size:   rs.Hidden.Size,
-				pod:    func(i int) string { return naming.HiddenPodName(cluster, rs, i) },
-				labels: naming.PVCLabels(naming.ComponentHidden, rs.Name, cluster.Name),
+				sts:    g.STSName,
+				size:   g.Replicas,
+				pod:    func(i int) string { return naming.GroupPodName(cluster, rs, g.Name, i) },
+				labels: naming.PVCLabels(g.Component, rs.Name, cluster.Name),
 			})
 		}
 
@@ -701,7 +693,7 @@ func (r *ReconcilePerconaServerMongoDBRestore) scaleUpStatefulSetsForSnapshotRes
 	// Collect all statefulsets that need to be scaled up.
 	sfsInfos := make(map[types.NamespacedName]int32)
 	for _, rs := range replsets {
-		sfsInfos[types.NamespacedName{Namespace: cluster.Namespace, Name: naming.MongodStatefulSetName(cluster, rs)}] = rs.Size
+		sfsInfos[types.NamespacedName{Namespace: cluster.Namespace, Name: naming.MongodStatefulSetName(cluster, rs)}] = rs.GetMongodSize()
 		if rs.NonVoting.Enabled {
 			sfsInfos[types.NamespacedName{Namespace: cluster.Namespace, Name: naming.NonVotingStatefulSetName(cluster, rs)}] = rs.NonVoting.Size
 		}

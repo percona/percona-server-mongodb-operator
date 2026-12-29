@@ -51,6 +51,19 @@ func IsPodReady(pod corev1.Pod) bool {
 	return false
 }
 
+// IsContainerAndPodRunning reports whether pod and its container containerName are running.
+func IsContainerAndPodRunning(pod corev1.Pod, containerName string) bool {
+	if pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	for _, container := range pod.Status.ContainerStatuses {
+		if container.Name == containerName && container.State.Running != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func DeleteIfExists(ctx context.Context, c client.Client, obj client.Object) error {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); k8serrors.IsNotFound(err) {
 		return nil

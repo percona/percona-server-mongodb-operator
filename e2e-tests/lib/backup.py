@@ -1,8 +1,12 @@
+"""Helpers for PerconaServerMongoDBBackup / PerconaServerMongoDBRestore objects."""
+
 import json
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -19,6 +23,7 @@ S3_ENDPOINT = "http://s3-storage-all-in-one:8333"
 S3_SECRET = "s3-secret"
 
 _AGENT_READY_MARKER = "listening for the commands"
+
 
 # PLATFORM -> manifest under e2e-tests/conf (mirrors deploy_volume_snapshot_class in functions)
 _SNAPSHOT_CLASS_FILES = {
@@ -97,7 +102,10 @@ def get_backup_snapshots(backup_name: str) -> list[dict[str, str]]:
 
 
 def wait_backup_agent(pod: str, timeout: int = 1800) -> None:
-    """Wait until the pbm-agent sidecar of a pod is listening for commands."""
+    """Wait until the pbm-agent sidecar of a pod is listening for commands.
+
+    Only data-bearing pods have the sidecar; an arbiter never gets one.
+    """
     logger.info(f"Waiting for pbm-agent in {pod}")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -170,6 +178,13 @@ def run_backup(
     return name
 
 
+def backup_field(name: str, path: str) -> str:
+    """Read a jsonpath of a psmdb-backup, "" when it cannot be read."""
+    return kubectl_bin(
+        "get", "psmdb-backup", name, "-o", f"jsonpath={{{path}}}", check=False
+    ).strip()
+
+
 @step("Wait for backup {backup_name} to be {target_state}")
 def wait_backup(backup_name: str, target_state: str = "ready", timeout: int = 600) -> None:
     """Wait for a psmdb-backup to reach `target_state`, failing fast on error."""
@@ -177,16 +192,12 @@ def wait_backup(backup_name: str, target_state: str = "ready", timeout: int = 60
     deadline = time.monotonic() + timeout
     state = ""
     while time.monotonic() < deadline:
-        state = kubectl_bin(
-            "get", "psmdb-backup", backup_name, "-o", "jsonpath={.status.state}", check=False
-        ).strip()
+        state = backup_field(backup_name, ".status.state")
         if state == target_state:
             logger.info(f"psmdb-backup/{backup_name} is {target_state}")
             return
         if state == "error":
-            error = kubectl_bin(
-                "get", "psmdb-backup", backup_name, "-o", "jsonpath={.status.error}", check=False
-            ).strip()
+            error = backup_field(backup_name, ".status.error")
             raise AssertionError(f"psmdb-backup/{backup_name} is in error state: {error}")
         time.sleep(1)
 
@@ -202,8 +213,15 @@ def run_restore(
     backup_name: str,
     cluster_name: str = "",
     restore_name: str = "",
+    pitr_type: str = "",
+    pitr_date: str = "",
 ) -> str:
-    """Start a restore of `backup_name` from the test's conf/restore.yml and return its name."""
+    """Start a restore of `backup_name` from the test's conf/restore.yml and return its name.
+
+    With `pitr_type` the restore recovers to a point in time; `pitr_date` is the
+    target for type "date" (see format_pitr_date). Whether it runs logically or
+    physically is not set here: the operator takes it from the backup.
+    """
     name = restore_name or f"restore-{backup_name}"
     manifest = Path(test_dir) / "conf" / "restore.yml"
 
@@ -212,10 +230,22 @@ def run_restore(
     doc["spec"]["backupName"] = backup_name
     if cluster_name:
         doc["spec"]["clusterName"] = cluster_name
+    if pitr_type:
+        pitr = {"type": pitr_type}
+        if pitr_date:
+            pitr["date"] = pitr_date
+        doc["spec"]["pitr"] = pitr
 
     logger.info(f"Running restore {name}")
     kubectl_bin("apply", "-f", "-", input_data=yaml.dump(doc))
     return name
+
+
+def restore_field(name: str, path: str) -> str:
+    """Read a jsonpath of a psmdb-restore, "" when it cannot be read."""
+    return kubectl_bin(
+        "get", "psmdb-restore", name, "-o", f"jsonpath={{{path}}}", check=False
+    ).strip()
 
 
 @step("Wait for restore {restore_name} to be {target_state}")
@@ -234,16 +264,12 @@ def wait_restore(
     deadline = time.monotonic() + timeout
     state = ""
     while time.monotonic() < deadline:
-        state = kubectl_bin(
-            "get", "psmdb-restore", restore_name, "-o", "jsonpath={.status.state}", check=False
-        ).strip()
+        state = restore_field(restore_name, ".status.state")
         if state == target_state:
             logger.info(f"psmdb-restore/{restore_name} is {target_state}")
             break
         if state == "error":
-            error = kubectl_bin(
-                "get", "psmdb-restore", restore_name, "-o", "jsonpath={.status.error}", check=False
-            ).strip()
+            error = restore_field(restore_name, ".status.error")
             raise AssertionError(f"psmdb-restore/{restore_name} is in error state: {error}")
         time.sleep(5)
     else:
@@ -256,26 +282,63 @@ def wait_restore(
         wait_cluster_consistency(cluster_name)
 
 
+def pbm_status(pod: str, *extra_args: str, check: bool = True) -> str:
+    """Run `pbm status -o json` in a pod's backup-agent container and return the raw output."""
+    return kubectl_bin(
+        "exec",
+        pod,
+        "-c",
+        "backup-agent",
+        "--",
+        "pbm",
+        "status",
+        "-o",
+        "json",
+        *extra_args,
+        check=check,
+    )
+
+
+def pbm_agent_pod(cluster_name: str, timeout: int = 300) -> str:
+    """Return a pod of the cluster that runs a backup-agent container.
+
+    Any data-bearing pod has one; arbiters, mongos and vector-search pods do not.
+    Looked up by label rather than by name, so it works whatever the replica set
+    topology is (instances[] has no `<cluster>-rs0-0` unless a group is named mongod).
+    """
+    deadline = time.monotonic() + timeout
+    listing = ""
+    while time.monotonic() < deadline:
+        listing = kubectl_bin(
+            "get",
+            "pods",
+            "-l",
+            f"app.kubernetes.io/instance={cluster_name}",
+            "-o",
+            'jsonpath={range .items[*]}{.metadata.name}{" "}{.spec.containers[*].name}{"\\n"}{end}',
+            check=False,
+        )
+        for line in listing.splitlines():
+            pod, *containers = line.split()
+            if "backup-agent" in containers:
+                return pod
+        time.sleep(5)
+
+    raise TimeoutError(
+        f"No pod of {cluster_name} runs a backup-agent container after {timeout}s. "
+        f"Last listing: {listing.strip() or 'empty'}"
+    )
+
+
 @step("Wait for PBM operations on {cluster_name} to finish")
 def wait_for_pbm_operations(cluster_name: str, timeout: int = 2700) -> None:
     """Wait until no PBM operation is running on the cluster."""
-    logger.info(f"Waiting for PBM operations on {cluster_name} to finish")
+    pod = pbm_agent_pod(cluster_name)
+    logger.info(f"Waiting for PBM operations on {cluster_name} to finish (via {pod})")
     deadline = time.monotonic() + timeout
+    running: dict[str, Any] = {}
     while time.monotonic() < deadline:
-        out = kubectl_bin(
-            "exec",
-            f"{cluster_name}-rs0-0",
-            "-c",
-            "backup-agent",
-            "--",
-            "pbm",
-            "status",
-            "-o",
-            "json",
-            "-s",
-            "running",
-            check=False,
-        )
+        out = pbm_status(pod, "-s", "running", check=False)
         try:
             running = json.loads(out).get("running") or {}
         except json.JSONDecodeError:
@@ -285,7 +348,55 @@ def wait_for_pbm_operations(cluster_name: str, timeout: int = 2700) -> None:
             return
         time.sleep(5)
 
-    raise TimeoutError(f"Timeout waiting for PBM operations on {cluster_name} to finish")
+    raise TimeoutError(
+        f"Timeout waiting for PBM operations on {cluster_name} to finish. Last running: {running}"
+    )
+
+
+def latest_oplog_chunk_ts(pod: str) -> int:
+    """End of the newest uploaded PITR oplog chunk, as a unix timestamp.
+
+    0 when PITR has not produced a chunk yet, so callers can poll on it without
+    special-casing the empty state.
+    """
+    status: dict[str, Any] = json.loads(pbm_status(pod))
+    chunks = ((status.get("backups") or {}).get("pitrChunks") or {}).get("pitrChunks") or []
+    if not chunks:
+        return 0
+    return int(((chunks[-1].get("range") or {}).get("end")) or 0)
+
+
+@step("Wait for oplog chunks in {pod} to pass {target_ts}")
+def wait_for_oplog_past(pod: str, target_ts: int, timeout: int = 900) -> None:
+    """Wait until an uploaded oplog chunk covers target_ts.
+
+    A PITR restore to a target the chunks do not reach yet is rejected by the
+    operator (GetPITRChunkContains), so every date restore has to wait here
+    first rather than assume the agent has caught up.
+    """
+    target = format_pitr_date(target_ts)
+    deadline = time.monotonic() + timeout
+    latest = 0
+    while time.monotonic() < deadline:
+        latest = latest_oplog_chunk_ts(pod)
+        logger.info(f"latest oplog chunk {format_pitr_date(latest)} vs target {target}")
+        if latest > target_ts:
+            return
+        time.sleep(5)
+
+    raise TimeoutError(
+        f"Timeout after {timeout}s waiting for oplog chunks to cover {target}. "
+        f"Last chunk ends at {format_pitr_date(latest)}"
+    )
+
+
+def format_pitr_date(ts: float) -> str:
+    """Format a unix timestamp the way spec.pitr.date is parsed ("2006-01-02 15:04:05" UTC)."""
+    return datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def now_ts() -> int:
+    return int(time.time())
 
 
 def _psmdb(cluster_name: str) -> tuple[str, set[str], str]:
