@@ -227,6 +227,12 @@ func (r *ReconcilePerconaServerMongoDB) createBackup(ctx context.Context, cr *ap
 	return nil
 }
 
+// cronTickTolerance absorbs a creationTimestamp set slightly before the tick
+// the backup was created for: it comes from the API server, whose clock may be
+// behind the operator's. It must stay below one minute, the cron resolution, so
+// that it can't hide the tick following a backup created on time.
+const cronTickTolerance = 30 * time.Second
+
 // missedCronTick reports whether schedule should have fired after last and
 // before now. A zero last time returns false so a cluster with no prior
 // backups does not immediately create one on operator start.
@@ -238,7 +244,7 @@ func missedCronTick(schedule string, last, now time.Time) (bool, error) {
 	if err != nil {
 		return false, errors.Wrap(err, "parse cron schedule")
 	}
-	next := sched.Next(last)
+	next := sched.Next(last.Add(cronTickTolerance))
 	return !next.IsZero() && next.Before(now), nil
 }
 
