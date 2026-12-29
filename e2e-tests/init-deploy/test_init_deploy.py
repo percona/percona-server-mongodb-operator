@@ -64,7 +64,7 @@ class TestInitDeploy:
     @pytest.mark.dependency()
     def test_create_first_cluster(self, config: InitDeployConfig, test_paths: Paths) -> None:
         """Create first PSMDB cluster"""
-        apply_cluster(f"{test_paths['test_dir']}/../conf/{config.cluster}.yml")
+        apply_cluster(f"{test_paths['test_dir']}/conf/{config.cluster}.yml")
         wait_for_running(config.cluster, 3)
 
         compare_kubectl(test_paths["test_dir"], f"statefulset/{config.cluster}", config.namespace)
