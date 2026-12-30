@@ -1288,7 +1288,7 @@ func TestStatefulSpecLegacyRoleFields(t *testing.T) {
 	t.Parallel()
 
 	probe := func(delay int32) *api.LivenessProbeExtended {
-		return &api.LivenessProbeExtended{Probe: corev1.Probe{InitialDelaySeconds: delay}}
+		return &api.LivenessProbeExtended{InitialDelaySeconds: delay}
 	}
 
 	cr, err := readDefaultCR("test-cr", "test-ns")
