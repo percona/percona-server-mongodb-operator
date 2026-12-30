@@ -72,26 +72,16 @@ upgrade_to() {
 	wait_generation "${generation}"
 }
 
-check_config() {
-	local version=$1
-	local generation=$2
-	local suffix="-${version//./}"
+check_no_late_change() {
+	local generation=$1
 
-	desc 'check if service and statefulset created with expected config'
-	compare_kubectl service/${CLUSTER}-rs0 "${suffix}"
-	compare_kubectl service/${CLUSTER}-cfg "${suffix}"
-	# compare_generation checks the generation, so the compare files leave it out.
-	compare_kubectl statefulset/${CLUSTER}-rs0 "${suffix}" 1
-	compare_kubectl statefulset/${CLUSTER}-cfg "${suffix}" 1
-
-	# No late change after the last step.
 	sleep 20
 	compare_generation "${generation}" "statefulset" "${CLUSTER}-rs0"
 	compare_generation "${generation}" "statefulset" "${CLUSTER}-cfg"
 }
 
-# The cluster is created at the oldest version and upgraded to the middle and the newest one, with
-# the config compared at each version. The upgrade from the middle to the newest version does not
+# The cluster is created at the oldest version and upgraded to the middle and the newest one.
+# TestUpgradeConsistency compares the rendered config at each version. The upgrade from the middle to the newest version does not
 # change the StatefulSets, so it keeps the generation. upgrade-minor-sharded-tls covers the upgrade
 # to the newest version with certificate renewal.
 main() {
@@ -103,11 +93,11 @@ main() {
 	kubectl_bin apply -f "$conf_dir/client_with_tls.yml"
 
 	start_cluster "${VERSIONS[0]}"
-	check_config "${VERSIONS[0]}" 1
+	check_no_late_change 1
 	upgrade_to "${VERSIONS[1]}" 2
-	check_config "${VERSIONS[1]}" 2
+	check_no_late_change 2
 	upgrade_to "${VERSIONS[2]}" 2
-	check_config "${VERSIONS[2]}" 2
+	check_no_late_change 2
 
 	destroy "$namespace"
 

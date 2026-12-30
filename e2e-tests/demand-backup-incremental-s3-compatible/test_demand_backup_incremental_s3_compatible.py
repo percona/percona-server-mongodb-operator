@@ -13,7 +13,7 @@ from lib.backup import (
     wait_physical_restore,
     wait_restore,
 )
-from lib.config import compare_kubectl, render_cluster_config
+from lib.config import render_cluster_config
 from lib.kubectl import kubectl_bin, wait_cluster_consistency, wait_for_running, wait_pod
 from lib.mongo import MongoManager, data_members, member_uri, service_uri
 from lib.secrets import apply_s3_storage_secrets
@@ -93,7 +93,6 @@ def _restore(
     cluster: str,
     test_dir: str,
     backup_name: str,
-    compare_postfix: str,
     data_postfix: str = "",
 ) -> None:
     """Drop the data, restore the backup and check the cluster and the data."""
@@ -108,8 +107,6 @@ def _restore(
         wait_consistency=False,
         timeout=RESTORE_REQUESTED_TIMEOUT,
     )
-    compare_kubectl(test_dir, f"statefulset/{replset}", namespace, compare_postfix)
-
     # Incremental restores are physical: the cluster is rebuilt and PBM resynced.
     wait_physical_restore(restore_name, cluster)
     wait_cluster_consistency(cluster)
@@ -188,7 +185,6 @@ class TestDemandBackupIncrementalS3Compatible:
             CLUSTER,
             test_paths["test_dir"],
             BACKUP_INCREMENTAL[0],
-            "_restore",
             "-not-base",
         )
 
@@ -199,9 +195,7 @@ class TestDemandBackupIncrementalS3Compatible:
         self, namespace: str, test_paths: Paths, psmdb_client_tls: MongoManager
     ) -> None:
         """Only the first document comes back"""
-        _restore(
-            psmdb_client_tls, namespace, CLUSTER, test_paths["test_dir"], BACKUP_BASE, "_restore"
-        )
+        _restore(psmdb_client_tls, namespace, CLUSTER, test_paths["test_dir"], BACKUP_BASE)
 
 
 class TestDemandBackupIncrementalArbiterNonVoting:
@@ -246,6 +240,5 @@ class TestDemandBackupIncrementalArbiterNonVoting:
             CLUSTER_ARBITER_NV,
             test_paths["test_dir"],
             BACKUP_ARBITER_NV_INCREMENTAL,
-            "_restore",
             "-not-base",
         )

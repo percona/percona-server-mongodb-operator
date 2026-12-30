@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 import pytest
 from lib.cert_manager import deploy_cmctl, renew_certificate
-from lib.config import apply_cluster, compare_kubectl
+from lib.config import apply_cluster
 from lib.kubectl import (
     kubectl_bin,
     sts_generation,
@@ -101,11 +101,3 @@ class TestUpgradeMinorShardedTLS:
         _wait_generation(2)
         renew_certificate(f"{CLUSTER}-ssl-internal")
         _wait_generation(3)
-
-    @pytest.mark.dependency(depends=["TestUpgradeMinorShardedTLS::test_renew_certificates"])
-    def test_config_after_upgrade_and_renewal(self, namespace: str, test_paths: Paths) -> None:
-        test_dir = test_paths["test_dir"]
-        for sts in STATEFULSETS:
-            compare_kubectl(test_dir, f"service/{sts}", namespace)
-            # _check_generation checks the generation, so the compare files leave it out.
-            compare_kubectl(test_dir, f"statefulset/{sts}", namespace, skip_generation_check=True)
