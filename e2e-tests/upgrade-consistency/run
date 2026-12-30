@@ -37,12 +37,12 @@ main() {
 	kubectl_bin patch psmdb "${CLUSTER}" --type=merge --patch '{
         "spec": {"crVersion":"1.25.0"}
     }'
-	# Wait for at least one reconciliation
-	sleep 10
+	# 1.25.0 does not change the StatefulSet: wait for reconciles and check the generation stays
+	sleep 20
 	desc 'check if Pod started'
 	wait_for_running "${CLUSTER}-rs0" "3" "true"
 
-	compare_generation "3" "statefulset" "${CLUSTER}-rs0"
+	compare_generation "2" "statefulset" "${CLUSTER}-rs0"
 
 	destroy $namespace
 

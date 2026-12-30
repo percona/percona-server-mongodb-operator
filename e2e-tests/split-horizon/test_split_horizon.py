@@ -141,9 +141,7 @@ def _assert_writable_primary(config: SplitHorizonConfig) -> None:
 
 
 def _cert_sans(name: str) -> list[str]:
-    cert = base64.b64decode(
-        kubectl_bin("get", "secret", name, "-o", "jsonpath={.data.tls\\.crt}")
-    )
+    cert = base64.b64decode(kubectl_bin("get", "secret", name, "-o", "jsonpath={.data.tls\\.crt}"))
     text = subprocess.run(
         ["openssl", "x509", "-noout", "-text"], input=cert, capture_output=True, check=True
     ).stdout.decode()

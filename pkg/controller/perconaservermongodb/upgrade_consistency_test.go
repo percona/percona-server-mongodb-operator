@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	cm "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -24,75 +25,110 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
 
-// TestUpgradeConsistency renders the objects of a cluster created at the oldest supported crVersion
-// and upgraded through the later ones, and compares them with testdata/upgrade-consistency/<name>.yaml.
-// Run with UPDATE_COMPARE_FILES=1 to regenerate the files; `make update-upgrade-consistency-test`
-// rotates the versions.
+// TestUpgradeConsistency creates a cluster at the oldest supported crVersion, upgrades it through
+// the later ones on the same client, and compares the objects after each step with
+// testdata/upgrade-consistency/<prefix><version>.yaml. Run with UPDATE_COMPARE_FILES=1 to regenerate
+// the files; `make update-upgrade-consistency-test` rotates the versions.
 func TestUpgradeConsistency(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name        string
+	versions := []string{"1.23.1", "1.24.0", "1.25.0"}
+
+	tests := map[string]struct {
+		prefix      string
 		cr          string
-		crVersion   string
 		certManager bool
+		platform    version.Platform
 	}{
-		{name: "1231", cr: "cr.yml", crVersion: "1.23.1"},
-		{name: "1240", cr: "cr.yml", crVersion: "1.24.0"},
-		{name: "1250", cr: "cr.yml", crVersion: "1.25.0"},
-		{name: "sharded-tls-1231", cr: "cr-sharded-tls.yml", crVersion: "1.23.1", certManager: true},
-		{name: "sharded-tls-1240", cr: "cr-sharded-tls.yml", crVersion: "1.24.0", certManager: true},
-		{name: "sharded-tls-1250", cr: "cr-sharded-tls.yml", crVersion: "1.25.0", certManager: true},
+		"replset": {
+			cr:       "cr.yml",
+			platform: version.PlatformKubernetes,
+		},
+		"sharded with cert-manager": {
+			prefix:      "sharded-tls-",
+			cr:          "cr-sharded-tls.yml",
+			certManager: true,
+			platform:    version.PlatformKubernetes,
+		},
+		"sharded with cert-manager on openshift": {
+			prefix:      "sharded-tls-oc-",
+			cr:          "cr-sharded-tls.yml",
+			certManager: true,
+			platform:    version.PlatformOpenshift,
+		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			got := renderUpgradedCluster(t, tt.cr, tt.crVersion, tt.certManager)
-			file := filepath.Join("testdata", "upgrade-consistency", tt.name+".yaml")
+			var r *ReconcilePerconaServerMongoDB
+			for _, v := range versions {
+				ok := t.Run(v, func(t *testing.T) {
+					cr := upgradeConsistencyCR(t, tt.cr, v, tt.platform)
+					if r == nil {
+						r = buildFakeClient(upgradeConsistencyObjects(cr)...)
+					}
 
-			if os.Getenv("UPDATE_COMPARE_FILES") == "1" {
-				require.NoError(t, os.WriteFile(file, got, 0o644))
-			}
+					got := reconcileUpgradedCluster(t, r, cr, tt.certManager)
+					file := filepath.Join("testdata", "upgrade-consistency", tt.prefix+strings.ReplaceAll(v, ".", "")+".yaml")
 
-			want, err := os.ReadFile(file)
-			require.NoError(t, err)
-			if diff := cmp.Diff(string(want), string(got)); diff != "" {
-				t.Fatalf("rendered objects differ from %s (-want +got):\n%s", file, diff)
+					if os.Getenv("UPDATE_COMPARE_FILES") == "1" {
+						require.NoError(t, os.WriteFile(file, got, 0o644))
+					}
+
+					want, err := os.ReadFile(file)
+					require.NoError(t, err)
+					if diff := cmp.Diff(string(want), string(got)); diff != "" {
+						t.Fatalf("objects after the upgrade to %s differ from %s (-want +got):\n%s", v, file, diff)
+					}
+				})
+				if !ok {
+					return
+				}
 			}
 		})
 	}
 }
 
-func renderUpgradedCluster(t *testing.T, crFile, crVersion string, certManager bool) []byte {
+func upgradeConsistencyCR(t *testing.T, crFile, crVersion string, platform version.Platform) *api.PerconaServerMongoDB {
 	t.Helper()
-
-	ctx := t.Context()
-	const ns = "upgrade"
 
 	data, err := os.ReadFile(filepath.Join("testdata", "upgrade-consistency", crFile))
 	require.NoError(t, err)
 	cr := new(api.PerconaServerMongoDB)
 	require.NoError(t, yaml.Unmarshal(data, cr))
-	cr.Namespace = ns
+	cr.Namespace = "upgrade"
 	cr.Spec.CRVersion = crVersion
 	cr.Spec.Image = "percona/percona-server-mongodb:sometag"
 	cr.Spec.InitImage = "percona/percona-server-mongodb-operator:sometag"
 	cr.Spec.Backup.Image = "percona/percona-backup-mongodb:sometag"
 	cr.Spec.UpgradeOptions.Apply = "Never"
-	require.NoError(t, cr.CheckNSetDefaults(ctx, version.PlatformKubernetes))
+	require.NoError(t, cr.CheckNSetDefaults(t.Context(), platform))
+	return cr
+}
 
+func upgradeConsistencyObjects(cr *api.PerconaServerMongoDB) []client.Object {
+	objs := []client.Object{cr}
+	for _, rs := range upgradeConsistencyReplsets(cr) {
+		objs = append(objs, fakePodsForRS(cr, rs)...)
+	}
+	return objs
+}
+
+func upgradeConsistencyReplsets(cr *api.PerconaServerMongoDB) []*api.ReplsetSpec {
 	repls := slices.Clone(cr.Spec.Replsets)
 	if cr.Spec.Sharding.Enabled {
 		repls = append([]*api.ReplsetSpec{cr.Spec.Sharding.ConfigsvrReplSet}, repls...)
 	}
+	return repls
+}
 
-	objs := []client.Object{cr}
-	for _, rs := range repls {
-		objs = append(objs, fakePodsForRS(cr, rs)...)
-	}
-	r := buildFakeClient(objs...)
+func reconcileUpgradedCluster(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB, certManager bool) []byte {
+	t.Helper()
+
+	ctx := t.Context()
+	repls := upgradeConsistencyReplsets(cr)
 
 	require.NoError(t, r.reconcileUsersSecret(ctx, cr))
 	require.NoError(t, r.reconcileMongodConfigMaps(ctx, cr, repls))
@@ -107,7 +143,7 @@ func renderUpgradedCluster(t *testing.T, crFile, crVersion string, certManager b
 		for _, cert := range []tls.Certificate{tls.CertificateTLS(cr, false), tls.CertificateTLS(cr, true)} {
 			err := r.client.Create(ctx, &corev1.Secret{
 				Name:      cert.SecretName(),
-				Namespace: ns,
+				Namespace: cr.Namespace,
 				Data:      map[string][]byte{"ca.crt": nil, "tls.crt": nil, "tls.key": nil},
 			})
 			require.NoError(t, client.IgnoreAlreadyExists(err))

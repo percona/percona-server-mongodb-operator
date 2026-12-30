@@ -134,7 +134,7 @@ var _ = Describe("Reconcile stability", func() {
 			namespace := &corev1.Namespace{Name: name, Namespace: name}
 			Expect(k8sClient.Create(ctx, namespace)).To(Succeed())
 			DeferCleanup(func(ctx SpecContext) {
-				_ = k8sClient.Delete(ctx, namespace)
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, namespace))).To(Succeed())
 			})
 
 			cr, err := readDefaultCR(name, name)
