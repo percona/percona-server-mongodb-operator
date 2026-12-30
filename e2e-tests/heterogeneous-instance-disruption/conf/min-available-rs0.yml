@@ -1,0 +1,33 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: min-available
+spec:
+  image:
+  imagePullPolicy: Always
+  replsets:
+  - name: rs0
+    affinity:
+      antiAffinityTopologyKey: none
+    podDisruptionBudget:
+      minAvailable: 2
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    # Reserved groups do not inherit the affinity of the replset.
+    - name: nonVoting
+      replicas: 3
+      affinity:
+        antiAffinityTopologyKey: none
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+  secrets:
+    users: some-users

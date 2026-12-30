@@ -57,8 +57,8 @@ HIDDEN = Component(
     sts=f"{CLUSTER}-{RS}-hidden",
     size=1,
     container="mongod-hidden",
-    patch_path="/spec/replsets/0/hidden",
-    jsonpath=".spec.replsets[0].hidden",
+    patch_path="/spec/replsets/0/instances/1",  # the order in conf/some-name.yml
+    jsonpath='.spec.replsets[0].instances[?(@.name=="hidden")]',
 )
 
 

@@ -67,7 +67,15 @@ spec:
               storage: 1Gi
   replsets:
   - name: rs0
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          storageClassName: gp2-resizable
+          resources:
+            requests:
+              storage: 1Gi
     affinity:
       antiAffinityTopologyKey: none
     resources:
@@ -77,11 +85,5 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        storageClassName: gp2-resizable
-        resources:
-          requests:
-            storage: 1Gi
   secrets:
     users: some-users

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+from typing import Any
 
 import pytest
 
@@ -162,14 +163,31 @@ def wait_sts_claims(expected: list[str], max_attempts: int = 60, delay: int = 5)
         pytest.fail(f"Statefulset claim templates are {sts_claims()}, expected {expected}")
 
 
+def _journal_storage_specs() -> dict[str, dict[str, Any]]:
+    """Every journalStorage of the mongod members by JSON patch path, the one in effect first.
+
+    An instance inherits journalStorage from its replset until autoscaling grows it: the
+    operator then writes the new size on the instance, and that value wins.
+    """
+    replset = json.loads(kubectl_bin("get", "psmdb", CLUSTER, "-o", "json"))["spec"]["replsets"][0]
+    owners = {
+        f"/spec/replsets/0/instances/{i}": instance
+        for i, instance in enumerate(replset.get("instances") or [])
+        if instance["name"] == "mongod"
+    }
+    owners["/spec/replsets/0"] = replset
+    return {
+        f"{path}/journalStorage": owner["journalStorage"]
+        for path, owner in owners.items()
+        if owner.get("journalStorage")
+    }
+
+
 def journal_storage_request() -> str:
-    return kubectl_bin(
-        "get",
-        "psmdb",
-        CLUSTER,
-        "-o",
-        "jsonpath={.spec.replsets[0].journalStorage.persistentVolumeClaim.resources.requests.storage}",
-    ).strip()
+    """Journal size the mongod members use, '' when journalStorage is not set."""
+    for spec in _journal_storage_specs().values():
+        return str(spec["persistentVolumeClaim"]["resources"]["requests"]["storage"])
+    return ""
 
 
 def patch_journal_storage(size: str) -> None:
@@ -198,7 +216,7 @@ def remove_journal_storage() -> None:
         CLUSTER,
         "--type=json",
         "-p",
-        json.dumps([{"op": "remove", "path": "/spec/replsets/0/journalStorage"}]),
+        json.dumps([{"op": "remove", "path": path} for path in _journal_storage_specs()]),
     )
 
 

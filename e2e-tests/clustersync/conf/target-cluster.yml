@@ -59,7 +59,14 @@ spec:
           memory: 0.1G
   replsets:
     - name: rs0
-      size: 1
+      instances:
+      - name: mongod
+        replicas: 1
+        volumeSpec:
+          persistentVolumeClaim:
+            resources:
+              requests:
+                storage: 1Gi
       affinity:
         antiAffinityTopologyKey: none
       resources:
@@ -69,13 +76,15 @@ spec:
         requests:
           cpu: 100m
           memory: 0.1G
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 1Gi
     - name: rs1
-      size: 1
+      instances:
+      - name: mongod
+        replicas: 1
+        volumeSpec:
+          persistentVolumeClaim:
+            resources:
+              requests:
+                storage: 1Gi
       affinity:
         antiAffinityTopologyKey: none
       resources:
@@ -85,8 +94,3 @@ spec:
         requests:
           cpu: 100m
           memory: 0.1G
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 1Gi

@@ -172,7 +172,7 @@ def _scale(cluster: str, size: int) -> None:
         cluster,
         "--type=json",
         "-p",
-        f'[{{"op": "replace", "path": "/spec/replsets/0/size", "value": {size}}}]',
+        f'[{{"op": "replace", "path": "/spec/replsets/0/instances/0/replicas", "value": {size}}}]',
     )
 
 

@@ -1,0 +1,25 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: arbiter-down
+spec:
+  image:
+  imagePullPolicy: Always
+  unsafeFlags:
+    replsetSize: true
+  replsets:
+  - name: rs0
+    affinity:
+      antiAffinityTopologyKey: none
+    instances:
+    - name: mongod
+      replicas: 2
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: arbiter
+      replicas: 1
+  secrets:
+    users: some-users

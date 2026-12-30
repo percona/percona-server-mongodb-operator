@@ -47,7 +47,7 @@ def _wait_pvc_size(pvc: str, expected: str, max_attempts: int = 120, delay: int 
 
 
 def _cr_storage(replset: str) -> str:
-    jsonpath = f'{{.spec.replsets[?(@.name=="{replset}")].volumeSpec.persistentVolumeClaim.resources.requests.storage}}'
+    jsonpath = f'{{.spec.replsets[?(@.name=="{replset}")].instances[?(@.name=="mongod")].volumeSpec.persistentVolumeClaim.resources.requests.storage}}'
     return kubectl_bin("get", "psmdb", CLUSTER, "-o", f"jsonpath={jsonpath}").strip()
 
 
@@ -83,6 +83,10 @@ def _replset_index(replset: str) -> int:
     return names.index(replset)
 
 
+# The patches below use the order of instances[] in conf/some-name.yml:
+# mongod, arbiter, nonVoting, hidden.
+
+
 def _patch_replset_storage(replset: str, size: str) -> None:
     idx = _replset_index(replset)
     kubectl_bin(
@@ -95,7 +99,7 @@ def _patch_replset_storage(replset: str, size: str) -> None:
             [
                 {
                     "op": "replace",
-                    "path": f"/spec/replsets/{idx}/volumeSpec/persistentVolumeClaim/resources/requests/storage",
+                    "path": f"/spec/replsets/{idx}/instances/0/volumeSpec/persistentVolumeClaim/resources/requests/storage",
                     "value": size,
                 }
             ]
@@ -115,7 +119,7 @@ def _patch_nonvoting_storage(replset: str, size: str) -> None:
             [
                 {
                     "op": "replace",
-                    "path": f"/spec/replsets/{idx}/nonvoting/volumeSpec/persistentVolumeClaim/resources/requests/storage",
+                    "path": f"/spec/replsets/{idx}/instances/2/volumeSpec/persistentVolumeClaim/resources/requests/storage",
                     "value": size,
                 }
             ]
@@ -135,7 +139,7 @@ def _patch_hidden_storage(replset: str, size: str) -> None:
             [
                 {
                     "op": "replace",
-                    "path": f"/spec/replsets/{idx}/hidden/volumeSpec/persistentVolumeClaim/resources/requests/storage",
+                    "path": f"/spec/replsets/{idx}/instances/3/volumeSpec/persistentVolumeClaim/resources/requests/storage",
                     "value": size,
                 }
             ]

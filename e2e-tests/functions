@@ -219,6 +219,12 @@ add_arch_to_psmdb() {
 			.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
 			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
 		) |
+		(select(.kind == "PerconaServerMongoDB").spec.replsets[]? | select(has("instances")) | .instances[] | select(has("nodeSelector") or (.name | test("^(nonVoting|hidden|arbiter)$")))) |= (
+			.nodeSelector."kubernetes.io/arch" = strenv(ARCH)
+		) |
+		(select(.kind == "PerconaServerMongoDB").spec.replsets[]? | select(has("instances")) | .instances[] | select(has("tolerations") or (.name | test("^(nonVoting|hidden|arbiter)$")))) |= (
+			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
+		) |
 		(select(.kind == "PerconaServerMongoDB").spec.replsets[]?.arbiter | select(. != null)) |= (
 			.nodeSelector."kubernetes.io/arch" = strenv(ARCH) |
 			.tolerations = ((.tolerations // []) + [{"key": "kubernetes.io/arch", "operator": "Equal", "value": strenv(ARCH), "effect": "NoSchedule"}] | unique_by(.key + "|" + .operator + "|" + (.value // "") + "|" + .effect))
@@ -1079,6 +1085,21 @@ retry() {
 	done
 }
 
+# Number of members of a side role, declared in its own block or as a reserved instance.
+get_side_role_size() {
+	local cluster_name="$1"
+	local rs_name="$2"
+	local block="$3"
+	local instance="$4"
+	local rs_path='.spec.replsets[?(@.name=="'${rs_name}'")]'
+
+	if [[ $(kubectl_bin get psmdb ${cluster_name} -o jsonpath="{${rs_path}.${block}.enabled}") == "true" ]]; then
+		kubectl_bin get psmdb ${cluster_name} -o jsonpath="{${rs_path}.${block}.size}"
+	else
+		kubectl_bin get psmdb ${cluster_name} -o jsonpath="{${rs_path}.instances[?(@.name==\"${instance}\")].replicas}"
+	fi
+}
+
 wait_for_running() {
 	local name="$1"
 	let last_pod="$(($2 - 1))" || :
@@ -1087,25 +1108,23 @@ wait_for_running() {
 	set_debug
 	local rs_name=${name/*-/}
 	local cluster_name=${name/-$rs_name/}
+	local arbiters
+	arbiters=$(get_side_role_size "${cluster_name}" "${rs_name}" arbiter arbiter)
 	for i in $(seq 0 $last_pod); do
-		if [[ $i -eq $last_pod && $(kubectl_bin get psmdb ${cluster_name} -o jsonpath='{.spec.replsets[?(@.name=="'${rs_name}'")].arbiter.enabled}') == "true" ]]; then
+		if [[ $i -eq $last_pod && ${arbiters:-0} -gt 0 ]]; then
 			wait_pod ${name}-arbiter-0
 		else
 			wait_pod ${name}-${i}
 		fi
 	done
-	if [[ $(kubectl_bin get psmdb ${cluster_name} -o jsonpath='{.spec.replsets[?(@.name=="'${rs_name}'")].nonvoting.enabled}') == "true" ]]; then
-		last_pod=$(($(kubectl_bin get psmdb ${cluster_name} -o jsonpath='{.spec.replsets[?(@.name=="'${rs_name}'")].nonvoting.size}') - 1))
-		for i in $(seq 0 $last_pod); do
-			wait_pod ${name}-nv-${i}
+	local role suffix block instance members
+	for role in "nv nonvoting nonVoting" "hidden hidden hidden"; do
+		read -r suffix block instance <<<"${role}"
+		members=$(get_side_role_size "${cluster_name}" "${rs_name}" "${block}" "${instance}")
+		for ((i = 0; i < ${members:-0}; i++)); do
+			wait_pod ${name}-${suffix}-${i}
 		done
-	fi
-	if [[ $(kubectl_bin get psmdb ${cluster_name} -o jsonpath='{.spec.replsets[?(@.name=="'${rs_name}'")].hidden.enabled}') == "true" ]]; then
-		last_pod=$(($(kubectl_bin get psmdb ${cluster_name} -o jsonpath='{.spec.replsets[?(@.name=="'${rs_name}'")].hidden.size}') - 1))
-		for i in $(seq 0 $last_pod); do
-			wait_pod ${name}-hidden-${i}
-		done
-	fi
+	done
 	sleep 10
 	if [[ ${check_cluster_readiness} == "true" ]]; then
 		set +x

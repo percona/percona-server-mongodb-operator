@@ -10,9 +10,13 @@ to be read back from the CR rather than assumed.
 
 import json
 import logging
+import subprocess
+import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .kubectl import kubectl_bin, wait_pod
@@ -90,7 +94,11 @@ def read_instance_groups(cluster: str, rs: str = "rs0") -> list[InstanceGroup]:
     groups = []
     for inst in instances:
         name = inst["name"]
-        arbiter_only = bool((inst.get("rsConfig") or {}).get("arbiterOnly", False))
+        rs_config = inst.get("rsConfig")
+        # A reserved name without rsConfig keeps its old role, so this one is an arbiter.
+        arbiter_only = (
+            name == "arbiter" if rs_config is None else bool(rs_config.get("arbiterOnly", False))
+        )
         component, container = _RESERVED.get(
             name, (name, "mongod-arbiter" if arbiter_only else "mongod")
         )
@@ -344,3 +352,84 @@ def member_config(mongosh_output: str) -> dict[str, dict[str, Any]]:
     """
     members = json.loads(mongosh_output)
     return {str(member["host"]).split(".")[0]: member for member in members}
+
+
+def add_instance(cluster: str, spec: dict[str, Any], rs: str = "rs0") -> None:
+    """Append a group to instances[]."""
+    logger.info(f"Adding instance {spec['name']} to {cluster}")
+    names = [replset["name"] for replset in read_cr(cluster)["spec"]["replsets"]]
+    patch = [{"op": "add", "path": f"/spec/replsets/{names.index(rs)}/instances/-", "value": spec}]
+    kubectl_bin("patch", "psmdb", cluster, "--type=json", "-p", json.dumps(patch))
+
+
+def set_instance_field(
+    cluster: str, instance: str, sub_path: str, value: Any, rs: str = "rs0"
+) -> None:
+    """Set one field of a group, for example sub_path="/nodeSelector"."""
+    logger.info(f"Setting {sub_path} of instance {instance} of {cluster} to {value}")
+    _patch_instance(cluster, instance, rs, "add", sub_path, value=value)
+
+
+def set_replset_annotations(cluster: str, annotations: dict[str, str], rs: str = "rs0") -> None:
+    """Replace replsets[].annotations, which changes the pod template of every group that
+    inherits them: all groups except the reserved nonVoting, arbiter and hidden."""
+    logger.info(f"Setting annotations of replset {rs} of {cluster} to {annotations}")
+    names = [replset["name"] for replset in read_cr(cluster)["spec"]["replsets"]]
+    path = f"/spec/replsets/{names.index(rs)}/annotations"
+    patch = [{"op": "add", "path": path, "value": annotations}]
+    kubectl_bin("patch", "psmdb", cluster, "--type=json", "-p", json.dumps(patch))
+
+
+def wait_spec_observed(cluster: str, timeout: int = 300) -> None:
+    """Wait until the operator has reconciled the current spec, whatever the cluster state.
+
+    kubectl.wait_cluster_observed also needs the cluster to be ready, which a cluster with a
+    member down never is.
+    """
+
+    def observed() -> bool:
+        cr = read_cr(cluster)
+        generation = cr["metadata"]["generation"]
+        seen = cr.get("status", {}).get("observedGeneration")
+        logger.info(f"{cluster}: generation={generation} observedGeneration={seen}")
+        return bool(generation == seen)
+
+    wait_until(f"the operator to observe the spec of {cluster}", observed, timeout=timeout)
+
+
+@contextmanager
+def recorded_replicas(
+    cluster: str, rs: str = "rs0"
+) -> Generator[Callable[[], dict[str, list[tuple[int, int]]]]]:
+    """Record every change of spec.replicas of the replica set's StatefulSets.
+
+    Yields a function that returns, by StatefulSet, its sizes in order, each with the position
+    of the change among all changes. It uses a watch: polling can miss a short step.
+    """
+    selector = f"{LABEL_INSTANCE}={cluster},{LABEL_REPLSET}={rs}"
+    output = "jsonpath={.metadata.name} {.spec.replicas}{'\\n'}"
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "replicas"
+        with log.open("w") as out:
+            watch = subprocess.Popen(
+                ["kubectl", "get", "sts", "-l", selector, "--watch", "-o", output], stdout=out
+            )
+
+        def read() -> dict[str, list[tuple[int, int]]]:
+            assert watch.poll() is None, "the watch on the statefulsets ended, changes are missing"
+            sizes: dict[str, list[tuple[int, int]]] = {}
+            # The last item is empty, or a line that is not complete yet.
+            for position, line in enumerate(log.read_text().split("\n")[:-1]):
+                name, replicas = line.split()
+                seen = sizes.setdefault(name, [])
+                if not seen or seen[-1][1] != int(replicas):
+                    seen.append((position, int(replicas)))
+            return sizes
+
+        try:
+            names = statefulset_names(cluster, rs)
+            wait_until("the watch to list every statefulset", lambda: set(read()) == names, 60, 1)
+            yield read
+        finally:
+            watch.terminate()
+            watch.wait()

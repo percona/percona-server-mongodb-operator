@@ -79,12 +79,14 @@ spec:
             journalCompressor: snappy
           indexConfig:
             prefixCompression: true
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 10Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 10Gi
   - name: rs1
     affinity:
       antiAffinityTopologyKey: none
@@ -116,11 +118,13 @@ spec:
             journalCompressor: snappy
           indexConfig:
             prefixCompression: true
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 10Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 10Gi
   secrets:
     users: some-users

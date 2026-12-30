@@ -20,7 +20,14 @@ spec:
   replsets:
 
   - name: rs0
-    size: 1
+    instances:
+    - name: mongod
+      replicas: 1
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
     externalNodes:
     - host: mydb-rs0-0.mydb-rs0.external.svc.cluster.local
       port: 27017
@@ -44,39 +51,9 @@ spec:
       requests:
         cpu: "300m"
         memory: "0.5G"
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 3Gi
-    nonvoting:
-      enabled: false
-      size: 3
-      affinity:
-        antiAffinityTopologyKey: none
-      podDisruptionBudget:
-        maxUnavailable: 1
-      resources:
-        limits:
-          cpu: "300m"
-          memory: "1G"
-        requests:
-          cpu: "300m"
-          memory: "0.5G"
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 3Gi
     configuration: |
       operationProfiling:
         mode: slowOp
-    arbiter:
-      enabled: false
-      size: 1
-      affinity:
-        antiAffinityTopologyKey: none
-
   sharding:
     enabled: false
     configsvrReplSet:

@@ -1,0 +1,41 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: lifecycle
+  finalizers:
+  - percona.com/delete-psmdb-pods-in-order
+spec:
+  image:
+  imagePullPolicy: Always
+  replsets:
+  - name: rs0
+    affinity:
+      antiAffinityTopologyKey: none
+    # The operator also uses this as the time limit for a restarted pod. After it, a voter of the
+    # other group can be restarted while the first one is still down. With the default of 60
+    # seconds a slow image pull is enough, and the test checks that only one voter is down.
+    livenessProbe:
+      initialDelaySeconds: 240
+    instances:
+    - name: mongod
+      replicas: 3
+      rsConfig:
+        votes: 1
+        priority: 2
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: cold
+      replicas: 2
+      rsConfig:
+        votes: 1
+        priority: 1
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+  secrets:
+    users: some-users

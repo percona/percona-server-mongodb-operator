@@ -29,9 +29,16 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    hidden:
-      enabled: true
-      size: 1
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: nonVoting
+      replicas: 1
       affinity:
         antiAffinityTopologyKey: none
       resources:
@@ -46,9 +53,8 @@ spec:
           resources:
             requests:
               storage: 1Gi
-    nonvoting:
-      enabled: true
-      size: 1
+    - name: hidden
+      replicas: 1
       affinity:
         antiAffinityTopologyKey: none
       resources:
@@ -63,11 +69,5 @@ spec:
           resources:
             requests:
               storage: 1Gi
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
   secrets:
     users: some-users

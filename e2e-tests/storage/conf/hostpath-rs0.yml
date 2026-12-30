@@ -9,10 +9,12 @@ spec:
     configuration: |
       security:
         enableEncryption: true
-    volumeSpec:
-      hostPath:
-        path: /run/data-dir
-        type: Directory
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        hostPath:
+          path: /run/data-dir
+          type: Directory
   secrets:
     users: some-users

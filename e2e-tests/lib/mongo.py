@@ -8,6 +8,7 @@ from typing import Any
 from deepdiff import DeepDiff
 
 from .allure_support import step
+from .instances import read_instance_groups
 from .kubectl import kubectl_bin
 from .utils import render_yaml_diff, retry
 
@@ -46,12 +47,21 @@ def data_members(cluster: str, replset: str = "rs0") -> list[str]:
     """Pod suffixes of the data-bearing members of a replset, read from the live CR.
 
     Regular members are "0", "1", ...; non-voting and hidden ones are "nv-0" and
-    "hidden-0". The arbiter holds no data, so it is left out. Pass each suffix to
-    member_uri.
+    "hidden-0", and a custom instances[] group "hot" has "hot-0". The arbiter holds no
+    data, so it is left out. Pass each suffix to member_uri.
     """
     cr = json.loads(kubectl_bin("get", "psmdb", cluster, "-o", "json"))
     rs = next((r for r in cr["spec"]["replsets"] if r["name"] == replset), None)
     assert rs, f"psmdb/{cluster} has no replset {replset}"
+
+    if rs.get("instances"):
+        prefix = f"{cluster}-{replset}-"
+        return [
+            pod.removeprefix(prefix)
+            for group in read_instance_groups(cluster, replset)
+            if group.data_bearing
+            for pod in group.pods
+        ]
 
     members = [str(i) for i in range(rs["size"])]
     for kind, prefix in (("nonvoting", "nv"), ("hidden", "hidden")):
