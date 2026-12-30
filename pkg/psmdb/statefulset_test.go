@@ -1192,3 +1192,153 @@ func TestStatefulSpecLogStoragePerComponent(t *testing.T) {
 		})
 	}
 }
+
+// TestStatefulSpecVPAResources covers what each group is sized from: a group
+// that holds data takes the resources applied from its VPA recommendation, an
+// arbiter keeps the declared ones even when status has an entry under its name.
+func TestStatefulSpecVPAResources(t *testing.T) {
+	t.Parallel()
+
+	resources := func(cpu, memory string) corev1.ResourceRequirements {
+		return corev1.ResourceRequirements{Requests: corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse(cpu),
+			corev1.ResourceMemory: resource.MustParse(memory),
+		}}
+	}
+	declared := resources("300m", "500M")
+	applied := resources("2", "4Gi")
+
+	tests := map[string]struct {
+		topology func(rs *api.ReplsetSpec)
+		// want maps the status key of every group to the resources it must get
+		want map[string]corev1.ResourceRequirements
+	}{
+		"legacy": {
+			topology: func(rs *api.ReplsetSpec) {
+				rs.Size = new(int32(2))
+				rs.Resources = declared
+				rs.Arbiter.Enabled = true
+				rs.Arbiter.Size = 1
+				rs.Arbiter.Resources = declared
+			},
+			want: map[string]corev1.ResourceRequirements{
+				"rs0":         applied,
+				"rs0-arbiter": declared,
+			},
+		},
+		"instances": {
+			topology: func(rs *api.ReplsetSpec) {
+				vol := rs.VolumeSpec
+				rs.Size, rs.VolumeSpec = nil, nil
+				rs.Instances = []api.InstanceSpec{
+					{Name: "hot", Replicas: 2, VolumeSpec: vol, Resources: declared},
+					{Name: "arb", Replicas: 1, Resources: declared,
+						RSConfig: &api.MemberConfigSpec{ArbiterOnly: new(true)}},
+				}
+			},
+			want: map[string]corev1.ResourceRequirements{
+				"rs0-hot": applied,
+				"rs0-arb": declared,
+			},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr, err := readDefaultCR("test-cr", "test-ns")
+			require.NoError(t, err)
+			cr.Spec.Unsafe.ReplsetSize = true
+			cr.Spec.Backup.Enabled = false
+			cr.Spec.VPA = &api.VPASpec{Enabled: true, UpdateMode: api.VPAUpdateModeAuto}
+
+			rs := cr.Spec.Replsets[0]
+			tt.topology(rs)
+			require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+			cr.Status.VPAStatus = map[string]api.VPAComponentStatus{}
+			for key := range tt.want {
+				cr.Status.VPAStatus[key] = api.VPAComponentStatus{Applied: applied.DeepCopy()}
+			}
+
+			set, err := membergroup.Resolve(cr, rs)
+			require.NoError(t, err)
+			require.Equal(t, len(tt.want), set.Len())
+
+			for _, group := range set.All() {
+				want, ok := tt.want[naming.GroupVPAStatusKey(cr, group.STSName)]
+				require.True(t, ok, "no expectation for statefulset %s", group.STSName)
+
+				spec, err := StatefulSpec(t.Context(), cr, rs, group, cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
+				require.NoError(t, err)
+
+				idx := slices.IndexFunc(spec.Template.Spec.Containers, func(c corev1.Container) bool { return c.Name == group.ContainerName })
+				require.NotEqual(t, -1, idx, "no container %s", group.ContainerName)
+				assert.Equal(t, want, spec.Template.Spec.Containers[idx].Resources, "statefulset %s", group.STSName)
+			}
+		})
+	}
+}
+
+// TestStatefulSpecLegacyRoleFields covers the fields that a legacy non-voting
+// or hidden role sets for itself. The arbiter has no such fields and takes the
+// ones of the replset.
+func TestStatefulSpecLegacyRoleFields(t *testing.T) {
+	t.Parallel()
+
+	probe := func(delay int32) *api.LivenessProbeExtended {
+		return &api.LivenessProbeExtended{InitialDelaySeconds: delay}
+	}
+
+	cr, err := readDefaultCR("test-cr", "test-ns")
+	require.NoError(t, err)
+	cr.Spec.Unsafe.ReplsetSize = true
+	cr.Spec.Backup.Enabled = false
+
+	rs := cr.Spec.Replsets[0]
+	rs.Arbiter = api.Arbiter{Enabled: true, Size: 1}
+	rs.NonVoting.Enabled, rs.NonVoting.Size = true, 1
+	rs.Hidden.Enabled, rs.Hidden.Size = true, 1
+
+	rs.LivenessProbe = probe(101)
+	rs.NonVoting.LivenessProbe = probe(102)
+	rs.Hidden.LivenessProbe = probe(103)
+	rs.PodSecurityContext = &corev1.PodSecurityContext{RunAsUser: new(int64(201))}
+	rs.NonVoting.PodSecurityContext = &corev1.PodSecurityContext{RunAsUser: new(int64(202))}
+	rs.Hidden.PodSecurityContext = &corev1.PodSecurityContext{RunAsUser: new(int64(203))}
+	rs.ContainerSecurityContext = &corev1.SecurityContext{RunAsUser: new(int64(301))}
+	rs.NonVoting.ContainerSecurityContext = &corev1.SecurityContext{RunAsUser: new(int64(302))}
+	rs.Hidden.ContainerSecurityContext = &corev1.SecurityContext{RunAsUser: new(int64(303))}
+	require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
+
+	set, err := membergroup.Resolve(cr, rs)
+	require.NoError(t, err)
+
+	for role, want := range map[string]struct {
+		livenessDelay int32
+		podUser       int64
+		containerUser int64
+	}{
+		api.ReservedGroupMongod:    {101, 201, 301},
+		api.ReservedGroupArbiter:   {101, 201, 301},
+		api.ReservedGroupNonVoting: {102, 202, 302},
+		api.ReservedGroupHidden:    {103, 203, 303},
+	} {
+		t.Run(role, func(t *testing.T) {
+			group, ok := set.ByName(role)
+			require.True(t, ok)
+
+			spec, err := StatefulSpec(t.Context(), cr, rs, group, cr.Spec.InitImage, StatefulConfigParams{}, StatefulSpecSecretParams{})
+			require.NoError(t, err)
+
+			podSpec := spec.Template.Spec
+			idx := slices.IndexFunc(podSpec.Containers, func(c corev1.Container) bool { return c.Name == group.ContainerName })
+			require.NotEqual(t, -1, idx, "no container %s", group.ContainerName)
+
+			assert.Equal(t, want.livenessDelay, podSpec.Containers[idx].LivenessProbe.InitialDelaySeconds)
+			assert.Equal(t, want.podUser, *podSpec.SecurityContext.RunAsUser)
+			assert.Equal(t, want.containerUser, *podSpec.Containers[idx].SecurityContext.RunAsUser)
+		})
+	}
+}

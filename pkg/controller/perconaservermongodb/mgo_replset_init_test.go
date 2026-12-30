@@ -3,6 +3,7 @@ package perconaservermongodb
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os/exec"
 	"strings"
@@ -848,4 +849,33 @@ func setupMongosCert(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.Per
 		require.NoError(t, r.client.Create(t.Context(), obj))
 	}
 	return pod
+}
+
+func TestReconcileClusterWaitsForEveryGroup(t *testing.T) {
+	for name, cr := range everyGroupCRs(t, "wait", "wait") {
+		for _, missing := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%s, %d pods missing", name, missing), func(t *testing.T) {
+				rs := cr.Spec.Replsets[0]
+				objs := groupObjects(t, cr, rs)
+				objs = objs[:len(objs)-missing]
+
+				provider := &initMongoClientProvider{clusterAdminErr: errors.New("dial")}
+				r := buildFakeClient(append(objs, cr, internalUsersSecret(cr))...)
+				r.mongoClientProvider = provider
+				r.clientcmd = &replsetInitExecRecorder{}
+				cr := cr.DeepCopy()
+				cr.Status.Replsets = map[string]api.ReplsetStatus{rs.Name: {Initialized: true}}
+
+				state, _, err := r.reconcileCluster(t.Context(), cr, rs, nil)
+				if missing > 0 {
+					require.NoError(t, err)
+					assert.Equal(t, api.AppStateInit, state)
+					assert.Nil(t, provider.clusterAdminConf, "must not connect before every pod is there")
+					return
+				}
+				require.ErrorContains(t, err, "dial")
+				assert.NotNil(t, provider.clusterAdminConf)
+			})
+		}
+	}
 }

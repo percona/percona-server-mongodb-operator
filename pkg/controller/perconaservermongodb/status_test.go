@@ -1545,3 +1545,18 @@ func TestDeleteStatefulSetForResizeStaleCR(t *testing.T) {
 	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(sts), &appsv1.StatefulSet{}),
 		"statefulset must not be deleted without preserving restartedAt")
 }
+
+func TestRsStatusCountsEveryGroup(t *testing.T) {
+	for name, cr := range everyGroupCRs(t, "size", "size") {
+		t.Run(name, func(t *testing.T) {
+			rs := cr.Spec.Replsets[0]
+			r := buildFakeClient(append(groupObjects(t, cr, rs), cr)...)
+
+			status, err := r.rsStatus(t.Context(), cr, rs)
+			require.NoError(t, err)
+			assert.Equal(t, int32(6), status.Size)
+			assert.Equal(t, int32(6), status.Ready)
+			assert.Equal(t, api.AppStateReady, status.Status)
+		})
+	}
+}

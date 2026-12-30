@@ -8,6 +8,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
@@ -205,4 +206,52 @@ func mustStsGroup(t interface {
 	g, ok := stsGroup(cr, sts)
 	require.Truef(t, ok, "no member group runs statefulset %s", sts.Name)
 	return g
+}
+
+// everyGroupCRs returns the same six-member replset, with an arbiter, a
+// non-voting and a hidden group, in both formats.
+func everyGroupCRs(t *testing.T, name, ns string) map[string]*api.PerconaServerMongoDB {
+	t.Helper()
+
+	// the old format wants four mongod members next to an arbiter
+	legacy := legacyCR(t, name, ns, unsafeSize, func(cr *api.PerconaServerMongoDB) {
+		rs := cr.Spec.Replsets[0]
+		rs.Size = new(int32(3))
+		rs.VolumeSpec = memberVol()
+		rs.Arbiter = api.Arbiter{Enabled: true, Size: 1}
+		rs.NonVoting = api.NonVotingSpec{Enabled: true, Size: 1, VolumeSpec: memberVol()}
+		rs.Hidden = api.HiddenSpec{Enabled: true, Size: 1, VolumeSpec: memberVol()}
+	})
+
+	instances := instanceCR(t, name, ns, []api.InstanceSpec{
+		dataGroup("hot", 3, 5),
+		nonVotingInst("analytics", 1),
+		{
+			Name: "backup", Replicas: 1, VolumeSpec: memberVol(),
+			RSConfig: &api.MemberConfigSpec{Hidden: new(true), Votes: new(int32(1)), Priority: new(int32(0))},
+		},
+		{
+			Name: "arb", Replicas: 1,
+			RSConfig: &api.MemberConfigSpec{ArbiterOnly: new(true), Votes: new(int32(1)), Priority: new(int32(0))},
+		},
+	})
+
+	return map[string]*api.PerconaServerMongoDB{"legacy": legacy, "instances": instances}
+}
+
+// groupObjects returns the StatefulSet and the ready pods of every group of rs.
+func groupObjects(t *testing.T, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec) []client.Object {
+	t.Helper()
+
+	set, err := membergroup.Resolve(cr, rs)
+	require.NoError(t, err)
+
+	var objs []client.Object
+	for _, group := range set.All() {
+		objs = append(objs, groupSTS(cr, rs, group, group.Replicas, group.Replicas))
+		for i := range int(group.Replicas) {
+			objs = append(objs, groupPod(cr, rs, group, i))
+		}
+	}
+	return objs
 }
