@@ -36,12 +36,14 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
   - name: rs1
     affinity:
       antiAffinityTopologyKey: none
@@ -55,11 +57,13 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
   secrets:
     users: some-users

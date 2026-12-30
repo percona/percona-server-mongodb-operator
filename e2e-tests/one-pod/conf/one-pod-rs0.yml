@@ -16,7 +16,18 @@ spec:
     serverHost: monitoring-service
   replsets:
   - name: rs0
-    size: 1
+    instances:
+    - name: mongod
+      replicas: 1
+      volumeSpec:
+        persistentVolumeClaim:
+          annotations:
+            test: one-pod
+          labels:
+            test: one-pod
+          resources:
+            requests:
+              storage: 3Gi
     configuration: |
       systemLog:
         verbosity: 1
@@ -52,11 +63,6 @@ spec:
         test: one-pod
       annotations:
         test: one-pod
-    arbiter:
-      enabled: false
-      size: 1
-      affinity:
-       antiAffinityTopologyKey: "kubernetes.io/hostname"
     resources:
       limits:
         cpu: "300m"
@@ -64,15 +70,6 @@ spec:
       requests:
         cpu: "300m"
         memory: "0.5G"
-    volumeSpec:
-      persistentVolumeClaim:
-        annotations:
-          test: one-pod
-        labels:
-          test: one-pod
-        resources:
-          requests:
-            storage: 3Gi
   backup:
     enabled: true
     image: perconalab/percona-server-mongodb-operator:9.9.9-backup

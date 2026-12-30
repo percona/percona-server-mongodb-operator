@@ -28,7 +28,7 @@ setup_cluster() {
 		-f $conf_dir/client.yml
 
 	desc "create first PSMDB cluster $cluster"
-	apply_cluster $conf_dir/$cluster.yml
+	apply_cluster $test_dir/conf/$cluster.yml
 
 	wait_for_running "$cluster" 3
 
@@ -55,13 +55,13 @@ setup_cluster() {
 recreate() {
 	desc "delete PSMDB cluster $cluster"
 	kubectl_bin delete \
-		-f $conf_dir/$cluster.yml
+		-f $test_dir/conf/$cluster.yml
 	wait_for_delete pod/$cluster-2
 	wait_for_delete pod/$cluster-1
 	wait_for_delete pod/$cluster-0
 
 	desc "create PSMDB cluster $cluster"
-	apply_cluster $conf_dir/$cluster.yml
+	apply_cluster $test_dir/conf/$cluster.yml
 
 	wait_for_running "$cluster" 3
 	wait_cluster_consistency "${cluster/-rs0/}"

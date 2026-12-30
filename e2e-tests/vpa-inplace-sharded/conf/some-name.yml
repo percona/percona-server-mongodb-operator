@@ -65,7 +65,46 @@ spec:
               storage: 1Gi
   replsets:
   - name: rs0
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: nonVoting
+      replicas: 1
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        limits:
+          cpu: 600m
+          memory: 2Gi
+        requests:
+          cpu: 300m
+          memory: 1Gi
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
+    - name: hidden
+      replicas: 1
+      affinity:
+        antiAffinityTopologyKey: none
+      resources:
+        limits:
+          cpu: 600m
+          memory: 2Gi
+        requests:
+          cpu: 300m
+          memory: 1Gi
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     affinity:
       antiAffinityTopologyKey: none
     resources:
@@ -80,44 +119,5 @@ spec:
       wiredTiger:
         engineConfig:
           cacheSizeRatio: 0.5
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
-    nonvoting:
-      enabled: true
-      size: 1
-      affinity:
-        antiAffinityTopologyKey: none
-      resources:
-        limits:
-          cpu: 600m
-          memory: 2Gi
-        requests:
-          cpu: 300m
-          memory: 1Gi
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 1Gi
-    hidden:
-      enabled: true
-      size: 1
-      affinity:
-        antiAffinityTopologyKey: none
-      resources:
-        limits:
-          cpu: 600m
-          memory: 2Gi
-        requests:
-          cpu: 300m
-          memory: 1Gi
-      volumeSpec:
-        persistentVolumeClaim:
-          resources:
-            requests:
-              storage: 1Gi
   secrets:
     users: some-users

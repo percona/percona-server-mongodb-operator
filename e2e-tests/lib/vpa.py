@@ -166,21 +166,26 @@ def get_requests(component: str, resource: str, cluster: str, namespace: str | N
 def get_spec_requests(
     component: str, resource: str, cluster: str, namespace: str | None = None
 ) -> str:
-    """Read a resource request from the CR spec, which the operator must never write."""
+    """Read a resource request from the CR spec, which the operator must never write.
+
+    A side role sits in its own block or in instances[], never in both, so the
+    second path prints nothing.
+    """
     paths = {
-        "rs0": "replsets[0]",
-        "cfg": "sharding.configsvrReplSet",
-        "mongos": "sharding.mongos",
-        "nonvoting": "replsets[0].nonvoting",
-        "hidden": "replsets[0].hidden",
+        "rs0": ("replsets[0]",),
+        "cfg": ("sharding.configsvrReplSet",),
+        "mongos": ("sharding.mongos",),
+        "nonvoting": ("replsets[0].nonvoting", 'replsets[0].instances[?(@.name=="nonVoting")]'),
+        "hidden": ("replsets[0].hidden", 'replsets[0].instances[?(@.name=="hidden")]'),
     }
+    jsonpath = "".join(f"{{.spec.{p}.resources.requests.{resource}}}" for p in paths[component])
     return kubectl_bin(
         "get",
         *_ns_args(namespace),
         "psmdb",
         cluster,
         "-o",
-        f"jsonpath={{.spec.{paths[component]}.resources.requests.{resource}}}",
+        f"jsonpath={jsonpath}",
     ).strip()
 
 

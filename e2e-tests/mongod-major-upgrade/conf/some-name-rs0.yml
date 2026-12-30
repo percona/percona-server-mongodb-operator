@@ -42,15 +42,17 @@ spec:
       requests:
         cpu: 100m
         memory: 0.1G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 1Gi
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 1Gi
     expose:
       enabled: true
       type: ClusterIP
-    size: 3
     configuration: |
       operationProfiling:
         mode: slowOp

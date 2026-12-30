@@ -86,7 +86,7 @@ PLACEMENT_RULES = [
     ),
     _rule(
         "released-operator",
-        r"\bGIT_TAG\b",
+        r"\bGIT_TAG\b|\boperator_version=|\bdeploy_released_operator\b|\bupgrade_operator\b",
         OWN_CLUSTER,
         "deploys a released operator, with that release's CRD",
     ),

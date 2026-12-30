@@ -14,7 +14,7 @@ setup_cluster() {
 		-f $conf_dir/secrets.yml
 
 	desc "create first PSMDB cluster $cluster"
-	apply_cluster $conf_dir/$cluster.yml
+	apply_cluster $test_dir/conf/$cluster.yml
 
 	# check if all 3 Pods started
 	wait_for_running "$cluster" 3
@@ -35,7 +35,7 @@ fail_pod() {
 	desc 'check if operator works fine: scale down from 5 to 3'
 	kubectl_bin patch psmdb ${cluster%%-rs0} \
 		--type='json' \
-		-p='[{"op": "replace", "path": "/spec/replsets/0/size", "value": 3}]'
+		-p='[{"op": "replace", "path": "/spec/replsets/0/instances/0/replicas", "value": 3}]'
 	sleep 60 # operator is chaosed for 60 sec
 
 	local pod=$(get_operator_pod)
@@ -82,7 +82,7 @@ kill_pod() {
 	desc 'check if operator works fine: scale up from 3 to 5'
 	kubectl_bin patch psmdb ${cluster%%-rs0} \
 		--type='json' \
-		-p='[{"op": "replace", "path": "/spec/replsets/0/size", "value": 5}]'
+		-p='[{"op": "replace", "path": "/spec/replsets/0/instances/0/replicas", "value": 5}]'
 	sleep 10
 
 	# check scale up
@@ -103,7 +103,7 @@ network_loss() {
 	desc 'check if operator works fine: scale up from 3 to 5'
 	kubectl_bin patch psmdb ${cluster%%-rs0} \
 		--type='json' \
-		-p='[{"op": "replace", "path": "/spec/replsets/0/size", "value": 5}]'
+		-p='[{"op": "replace", "path": "/spec/replsets/0/instances/0/replicas", "value": 5}]'
 	sleep 10
 
 	# check scale up

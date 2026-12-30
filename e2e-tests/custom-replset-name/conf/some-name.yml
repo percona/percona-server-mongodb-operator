@@ -38,11 +38,14 @@ spec:
   replsets:
   - affinity:
       antiAffinityTopologyKey: none
-    arbiter:
-      affinity:
-        antiAffinityTopologyKey: none
-      enabled: false
-      size: 1
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 2Gi
     configuration: |
       storage:
         directoryPerDB: true
@@ -57,19 +60,16 @@ spec:
     name: shard1
     podDisruptionBudget:
       maxUnavailable: 1
-    size: 3
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 2Gi
   - affinity:
       antiAffinityTopologyKey: none
-    arbiter:
-      affinity:
-        antiAffinityTopologyKey: none
-      enabled: false
-      size: 1
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 2Gi
     configuration: |
       storage:
         directoryPerDB: true
@@ -84,19 +84,16 @@ spec:
     name: shard3
     podDisruptionBudget:
       maxUnavailable: 1
-    size: 3
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 2Gi
   - affinity:
       antiAffinityTopologyKey: none
-    arbiter:
-      affinity:
-        antiAffinityTopologyKey: none
-      enabled: false
-      size: 1
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 2Gi
     configuration: |
       storage:
         directoryPerDB: true
@@ -111,19 +108,16 @@ spec:
     name: shard5
     podDisruptionBudget:
       maxUnavailable: 1
-    size: 3
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 2Gi
   - affinity:
       antiAffinityTopologyKey: none
-    arbiter:
-      affinity:
-        antiAffinityTopologyKey: none
-      enabled: false
-      size: 1
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 2Gi
     configuration: |
       storage:
         directoryPerDB: true
@@ -138,12 +132,6 @@ spec:
     name: shard7
     podDisruptionBudget:
       maxUnavailable: 1
-    size: 3
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 2Gi
   secrets:
     users: some-users
   sharding:

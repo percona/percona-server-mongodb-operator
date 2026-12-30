@@ -78,7 +78,8 @@ check_pod_update "${initial_primary}"
 desc "wait for arbiter pod update"
 check_pod_update "smart-update-rs0-arbiter-0"
 
-restarted_pods=($(kubectl get pods -l app.kubernetes.io/name=percona-server-mongodb -o=name --sort-by=.status.startTime | sed 's/pod\///g'))
+# Instance groups are updated in name order, so the arbiter is not compared here.
+restarted_pods=($(kubectl get pods -l app.kubernetes.io/name=percona-server-mongodb -o=name --sort-by=.status.startTime | grep -v arbiter | sed 's/pod\///g'))
 pods+=("${initial_primary}")
 
 for i in "${!pods[@]}"; do

@@ -170,7 +170,7 @@ class TestVPAInPlaceResize:
         before_identity = pod_identity(POD)
 
         # A JSON patch targets the exact path. A merge patch would replace the
-        # whole replsets list and drop required fields such as volumeSpec.
+        # whole replsets list and drop required fields such as instances.
         kubectl_bin(
             "patch",
             "psmdb",

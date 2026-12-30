@@ -33,15 +33,23 @@ def _toleration(value: str) -> dict[str, str]:
     }
 
 
+def _add_node_selector(pod_spec: dict[str, Any], value: str) -> None:
+    pod_spec.setdefault("nodeSelector", {})[ARCH_NODE_SELECTOR_KEY] = value
+
+
+def _add_toleration(pod_spec: dict[str, Any], value: str) -> None:
+    tolerations = pod_spec.setdefault("tolerations", [])
+    if _toleration(value) not in tolerations:
+        tolerations.append(_toleration(value))
+
+
 def add_arch_scheduling(pod_spec: dict[str, Any]) -> None:
     """Pin a pod spec to the target architecture (nodeSelector + toleration)."""
     value = arch()
     if not value:
         return
-    pod_spec.setdefault("nodeSelector", {})[ARCH_NODE_SELECTOR_KEY] = value
-    tolerations = pod_spec.setdefault("tolerations", [])
-    if _toleration(value) not in tolerations:
-        tolerations.append(_toleration(value))
+    _add_node_selector(pod_spec, value)
+    _add_toleration(pod_spec, value)
 
 
 def _nested(node: Any, path: tuple[str, ...]) -> dict[str, Any] | None:
@@ -50,9 +58,27 @@ def _nested(node: Any, path: tuple[str, ...]) -> dict[str, Any] | None:
     return node if isinstance(node, dict) else None
 
 
+def _patch_instances(replset: dict[str, Any]) -> None:
+    """Pin the instances[] groups that do not inherit the scheduling of their replset.
+
+    nonVoting, hidden and arbiter never inherit it. Any other group inherits each field
+    that it does not declare.
+    """
+    value = arch()
+    if not value:
+        return
+    for instance in replset.get("instances") or []:
+        side_role = instance["name"] in ("nonVoting", "hidden", "arbiter")
+        if side_role or "nodeSelector" in instance:
+            _add_node_selector(instance, value)
+        if side_role or "tolerations" in instance:
+            _add_toleration(instance, value)
+
+
 def _patch_psmdb(spec: dict[str, Any]) -> None:
     for replset in spec.get("replsets") or []:
         add_arch_scheduling(replset)
+        _patch_instances(replset)
         for component in ("arbiter", "nonvoting", "hidden", "search"):
             if replset.get(component) is not None:
                 add_arch_scheduling(replset[component])
