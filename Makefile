@@ -241,7 +241,7 @@ update-upgrade-consistency-test:
 	@set -eu; \
 	for test in \
 		e2e-tests/upgrade-consistency \
-		e2e-tests/upgrade-consistency-sharded-tls; do \
+		e2e-tests/upgrade-consistency-sharded; do \
 		echo "Updating $$test..."; \
 		cd "$$test"; \
 		versions=($$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' run | awk '!seen[$$0]++')); \
@@ -300,7 +300,12 @@ update-upgrade-consistency-test:
 		fi; \
 		find . -name '*.bak' -delete; \
 		cd - >/dev/null; \
-	done
+	done; \
+	minor_conf=e2e-tests/upgrade-minor-sharded-tls/conf/some-name.yml; \
+	previous=$$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' e2e-tests/upgrade-consistency-sharded/run | awk '!seen[$$0]++' | sed -n 2p); \
+	echo "Updating $$minor_conf: crVersion $$previous"; \
+	sed -i.bak -E "s/^(  crVersion: ).*/\1$$previous/" "$$minor_conf"; \
+	rm -f "$$minor_conf.bak"
 
 VS_BRANCH ?= main
 VS_CLIENT_DIR = ./pkg/versionservice/client

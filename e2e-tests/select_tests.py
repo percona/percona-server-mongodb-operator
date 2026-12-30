@@ -147,6 +147,12 @@ PLACEMENT_RULES = [
         "priorityclass",
         "creates a cluster-scoped PriorityClass, which tests create and delete by the same name",
     ),
+    _rule(
+        "longhorn-backup-target",
+        r"deploy_volume_snapshot_class|setup_snapshot_tests",
+        "longhorn-backup-target",
+        "on Rancher points the cluster-wide Longhorn backup target at the test's bucket",
+    ),
 ]
 
 EXAMPLES = """\

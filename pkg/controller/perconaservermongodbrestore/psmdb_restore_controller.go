@@ -32,6 +32,7 @@ import (
 	"github.com/percona/percona-server-mongodb-operator/pkg/naming"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/backup"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/membergroup"
 	"github.com/percona/percona-server-mongodb-operator/pkg/util"
 	"github.com/percona/percona-server-mongodb-operator/pkg/version"
 )
@@ -647,4 +648,66 @@ func (r *ReconcilePerconaServerMongoDBRestore) resyncStorage(
 	}
 
 	return nil
+}
+
+// restoreGroups returns the member groups that participate in physical restore.
+func (r *ReconcilePerconaServerMongoDBRestore) restoreGroups(
+	ctx context.Context,
+	cluster *psmdbv1.PerconaServerMongoDB,
+	rs *psmdbv1.ReplsetSpec,
+) ([]membergroup.Group, error) {
+	set, err := membergroup.Resolve(cluster, rs)
+	if err != nil {
+		return nil, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
+	}
+
+	return set.GetDataBearing(), nil
+}
+
+var errNoRunningDataBearingPod = errors.New("no running data-bearing pod")
+
+// restorePod returns a pod to exec PBM commands in, along with the group it belongs to.
+// It prefers a ready pod, but a running container is enough: PBM stops mongod
+// during a restore, so custom readiness probes and sidecars can fail meanwhile.
+func (r *ReconcilePerconaServerMongoDBRestore) restorePod(
+	ctx context.Context,
+	cluster *psmdbv1.PerconaServerMongoDB,
+	rs *psmdbv1.ReplsetSpec,
+) (*corev1.Pod, *membergroup.Group, error) {
+	set, err := membergroup.Resolve(cluster, rs)
+	if err != nil {
+		return nil, nil, errors.Wrapf(err, "resolve member groups for replset %s", rs.Name)
+	}
+
+	var (
+		runningPod   *corev1.Pod
+		runningGroup *membergroup.Group
+	)
+
+	groups := set.GetDataBearing()
+	for groupIdx := range groups {
+		group := groups[groupIdx]
+		pods, err := psmdb.GetGroupPods(ctx, r.client, cluster, rs, group)
+		if err != nil {
+			return nil, nil, errors.Wrapf(err, "get pods of group %s", group.Name)
+		}
+
+		for podIdx := range pods.Items {
+			pod := &pods.Items[podIdx]
+			if k8s.IsPodReady(*pod) {
+				return pod, &groups[groupIdx], nil
+			}
+			container, _ := getPBMBinaryAndContainerForExec(pod, group.ContainerName)
+			if runningPod == nil && pod.DeletionTimestamp == nil &&
+				k8s.IsContainerAndPodRunning(*pod, container) {
+				runningPod, runningGroup = pod, &groups[groupIdx]
+			}
+		}
+	}
+
+	if runningPod != nil {
+		return runningPod, runningGroup, nil
+	}
+
+	return nil, nil, errors.Wrapf(errNoRunningDataBearingPod, "replset %s", rs.Name)
 }
