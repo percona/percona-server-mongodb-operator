@@ -36,9 +36,9 @@ Examples:
     community \
     docker.io/perconalab/percona-server-mongodb-operator
 
-  $0 apply \
+  CATALOG_ENV=prod $0 apply \
     certified \
-    docker.io/percona/percona-server-mongodb-operator
+    docker.io/perconalab/percona-server-mongodb-operator
   # -> CatalogSource name: certified-prod
 EOF
 }
