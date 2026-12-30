@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 _LOG = "/tmp/writer.log"
 
+# One long read through kubectl exec can be cut off, so the log is read in parts of this size.
+_READ_BYTES = 8192
+
 # Stops by itself, so a failed test leaves no writer behind when namespaces are kept.
 _MAX_MINUTES = 40
 
@@ -59,11 +62,23 @@ class ContinuousWriter:
 
     def __init__(self, replset: Replset) -> None:
         self.replset = replset
+        self._log = ""
 
     def _exec(self, *command: str, input_data: str = "") -> str:
+        stdin = ["-i"] if input_data else []
         return kubectl_bin(
-            "exec", "-i", self.replset.client.client, "--", *command, input_data=input_data
+            "exec", *stdin, self.replset.client.client, "--", *command, input_data=input_data
         )
+
+    def _read_log(self) -> str:
+        """Complete lines of the log. Only the part added since the last call is fetched."""
+        while True:
+            # tail and head count bytes, not characters.
+            start = len(self._log.encode()) + 1
+            part = self._exec("sh", "-c", f"tail -c +{start} {_LOG} | head -c {_READ_BYTES}")
+            self._log += part
+            if len(part.encode()) < _READ_BYTES:
+                return self._log[: self._log.rfind("\n") + 1]
 
     def start(self) -> None:
         uri = (
@@ -82,7 +97,7 @@ class ContinuousWriter:
 
     def read(self) -> WriterLog:
         acked, errors = [], []
-        for line in self._exec("cat", _LOG).splitlines():
+        for line in self._read_log().splitlines():
             kind, _, rest = line.partition(" ")
             fields = rest.split()
             if kind == "ack" and len(fields) == 2:
