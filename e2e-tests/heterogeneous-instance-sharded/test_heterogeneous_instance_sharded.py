@@ -212,12 +212,12 @@ class TestHeterogeneousInstanceSharded:
         }
 
         # The operator adds a shard with one seed host, the config server fills
-        # in the other members when it discovers them.
+        # in the other members when it discovers them. MongoDB 8.3 lists no state.
         def registered() -> bool:
             shards = list_shards(psmdb_client, config)
             logger.info(f"shards: {shards}")
             return set(shards) == set(electable) and all(
-                shards[shard]["state"] == 1
+                shards[shard].get("state", 1) == 1
                 and not shards[shard].get("draining")
                 and all(f"{pod}." in shards[shard]["host"] for pod in pods)
                 for shard, pods in electable.items()
