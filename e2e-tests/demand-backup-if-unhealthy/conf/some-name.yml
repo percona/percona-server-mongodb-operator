@@ -30,15 +30,17 @@ spec:
       requests:
         cpu: 100m
         memory: 100Mi
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 3Gi
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
     expose:
       enabled: false
       type: ClusterIP
-    size: 3
     configuration: |
       operationProfiling:
         mode: slowOp

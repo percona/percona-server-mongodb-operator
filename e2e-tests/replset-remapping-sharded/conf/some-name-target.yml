@@ -52,7 +52,14 @@ spec:
           memory: "0.5G"
   replsets:
   - name: replset0
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
     expose:
       enabled: false
       exposeType: ClusterIP
@@ -63,13 +70,15 @@ spec:
       requests:
         cpu: 300m
         memory: 0.5G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 3Gi
   - name: replset1
-    size: 3
+    instances:
+    - name: mongod
+      replicas: 3
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
     expose:
       enabled: false
       exposeType: ClusterIP
@@ -80,8 +89,3 @@ spec:
       requests:
         cpu: 300m
         memory: 0.5G
-    volumeSpec:
-      persistentVolumeClaim:
-        resources:
-          requests:
-            storage: 3Gi

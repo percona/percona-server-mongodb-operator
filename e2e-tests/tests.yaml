@@ -97,6 +97,11 @@ tests:
     groups: [core]
     ownCluster: true
 
+  backup-heterogeneous-cross-cluster:
+    suites: [pr, release, backups]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [backup, pitr]
+
   balancer:
     suites: [pr, release, distro]
     operatorModes: [cluster-wide, namespaced]
@@ -409,6 +414,11 @@ tests:
     suites: [pr, release]
     operatorModes: [cluster-wide, namespaced]
     groups: [core]
+
+  heterogeneous-instance-sharded:
+    suites: [pr, release]
+    operatorModes: [cluster-wide, namespaced]
+    groups: [core, sharding]
 
   ignore-labels-annotations:
     suites: [pr, release]

@@ -1,0 +1,19 @@
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDBRestore
+metadata:
+  name:
+spec:
+  clusterName:
+  pitr:
+    type: date
+    date:
+  backupSource:
+    type: logical
+    destination:
+    s3:
+      credentialsSecret: s3-secret
+      region: us-east-1
+      bucket: operator-testing
+      prefix:
+      endpointUrl: http://s3-storage-all-in-one:8333/
+      insecureSkipTLSVerify: false
