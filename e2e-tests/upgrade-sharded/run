@@ -245,11 +245,11 @@ function main() {
             "pmm": { "image": "'"${TARGET_IMAGE_PMM_CLIENT}"'" },
             "backup": { "image": "'"${TARGET_IMAGE_BACKUP}"'" }
         }}'
-	sleep 10
 
 	desc 'check cluster after full upgrade'
-	wait_for_running "${cluster}-rs0" "${CLUSTER_SIZE}" "false"
-	wait_for_running "${cluster}-cfg" "${CLUSTER_SIZE}" "false"
+	wait_for_sts_rollout "${cluster}-cfg" "" 900 2
+	wait_for_sts_rollout "${cluster}-rs0" "" 900 2
+	wait_for_sts_rollout "${cluster}-mongos" "" 900 2
 	wait_cluster_consistency "${cluster}"
 	simple_data_check "${cluster}" "${CLUSTER_SIZE}" 1 "-mongos"
 	check_applied_images "all"
@@ -259,7 +259,6 @@ function main() {
 	compare_generation "2" "psmdb" "${cluster}"
 
 	desc 'check if upgrade order is cfg, rs0, mongos'
-	sleep 60 # this is needed because mongos has no status
 	check_upgrade_order "cfg" "${CLUSTER_SIZE}" "1"
 	check_upgrade_order "rs0" "${CLUSTER_SIZE}" "2"
 	check_upgrade_order "mongos" "${CLUSTER_SIZE}" "3"
