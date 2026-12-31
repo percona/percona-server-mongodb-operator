@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake" // nolint
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	mcs "sigs.k8s.io/mcs-api/pkg/apis/v1alpha1"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
@@ -1382,6 +1383,11 @@ func TestCRWritesKeepResourceVersion(t *testing.T) {
 				return r.unsetUpdateMongosFirst(ctx, cr)
 			},
 		},
+		"writeStorageRequest": {
+			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
+				return r.writeStorageRequest(ctx, cr, "mongos log storage", resource.MustParse("2Gi"), mongosLogClaim)
+			},
+		},
 		"deleteStatefulSetForResize": {
 			write: func(ctx context.Context, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) error {
 				sts := &appsv1.StatefulSet{Name: "sh-rs0", Namespace: "ns"}
@@ -1406,6 +1412,9 @@ func TestCRWritesKeepResourceVersion(t *testing.T) {
 
 			existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns", Annotations: tt.annotations}
 			existing.Spec.Sharding.Enabled = true
+			existing.Spec.Sharding.Mongos = &api.MongosSpec{
+				Logs: &api.MongosLogsSpec{PersistentVolumeClaim: &sizedVol("1Gi").PersistentVolumeClaim},
+			}
 			r := buildFakeClient(existing)
 			ctx := t.Context()
 
@@ -1420,6 +1429,127 @@ func TestCRWritesKeepResourceVersion(t *testing.T) {
 			require.NoError(t, r.writeStatus(ctx, cr))
 		})
 	}
+}
+
+func mongosLogClaim(cr *api.PerconaServerMongoDB) (*api.PVCSpec, error) {
+	return cr.Spec.Sharding.Mongos.LogStorage(), nil
+}
+
+// A stale reconcile must not get a current resourceVersion from a storage
+// write: its status write would then drop newer shrink state.
+func TestWriteStorageRequestStale(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+	existing.Spec.Sharding.Mongos = &api.MongosSpec{
+		Logs: &api.MongosLogsSpec{PersistentVolumeClaim: &sizedVol("1Gi").PersistentVolumeClaim},
+	}
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	stale := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), stale))
+
+	current := stale.DeepCopy()
+	current.SetPVCShrinkState("sh-rs1", api.PVCShrinkState{TargetSize: "2Gi", Phase: "secondaries"})
+	require.NoError(t, r.client.Status().Update(ctx, current))
+
+	err := r.writeStorageRequest(ctx, stale, "mongos log storage", resource.MustParse("2Gi"), mongosLogClaim)
+	require.True(t, k8serrors.IsConflict(err), "want conflict, got %v", err)
+	err = r.writeStatus(ctx, stale)
+	require.True(t, k8serrors.IsConflict(err), "want conflict, got %v", err)
+
+	got := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+	assert.Equal(t, current.Status.PVCShrink, got.Status.PVCShrink)
+	for name, cr := range map[string]*api.PerconaServerMongoDB{"stored": got, "in memory": stale} {
+		size := cr.Spec.Sharding.Mongos.LogStorage().Resources.Requests[corev1.ResourceStorage]
+		assert.Equal(t, "1Gi", size.String(), name)
+	}
+}
+
+// The reconcile usually reads the stale CR from the same stale cache, so the
+// API server refuses the update. The retry must not succeed on the newer CR.
+func TestWriteStorageRequestStaleCache(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+	existing.Spec.Sharding.Mongos = &api.MongosSpec{
+		Logs: &api.MongosLogsSpec{PersistentVolumeClaim: &sizedVol("1Gi").PersistentVolumeClaim},
+	}
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	stale := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), stale))
+	cached := stale.DeepCopy()
+
+	current := stale.DeepCopy()
+	current.SetPVCShrinkState("sh-rs1", api.PVCShrinkState{TargetSize: "2Gi", Phase: "secondaries"})
+	require.NoError(t, r.client.Status().Update(ctx, current))
+
+	reads, updates := 0, 0
+	r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if reads++; reads == 1 {
+				cached.DeepCopyInto(obj.(*api.PerconaServerMongoDB))
+				return nil
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			updates++
+			return cl.Update(ctx, obj, opts...)
+		},
+	})
+
+	err := r.writeStorageRequest(ctx, stale, "mongos log storage", resource.MustParse("2Gi"), mongosLogClaim)
+	require.True(t, k8serrors.IsConflict(err), "want conflict, got %v", err)
+	assert.Equal(t, 1, updates)
+	assert.Equal(t, cached.ResourceVersion, stale.ResourceVersion)
+
+	got := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+	assert.Equal(t, current.Status.PVCShrink, got.Status.PVCShrink)
+}
+
+// The cache can lag behind the operator's own previous write.
+func TestWriteStorageRequestWaitsForCache(t *testing.T) {
+	t.Parallel()
+
+	existing := &api.PerconaServerMongoDB{Name: "sh", Namespace: "ns"}
+	existing.Spec.Sharding.Mongos = &api.MongosSpec{
+		Logs: &api.MongosLogsSpec{PersistentVolumeClaim: &sizedVol("1Gi").PersistentVolumeClaim},
+	}
+	r := buildFakeClient(existing)
+	ctx := t.Context()
+
+	cr := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), cr))
+	old := cr.DeepCopy()
+
+	orig := cr.DeepCopy()
+	cr.Spec.Image = "new-image"
+	require.NoError(t, r.patchCR(ctx, cr, orig))
+
+	reads := 0
+	r.client = interceptor.NewClient(r.client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if reads++; reads == 1 {
+				old.DeepCopyInto(obj.(*api.PerconaServerMongoDB))
+				return nil
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	require.NoError(t, r.writeStorageRequest(ctx, cr, "mongos log storage", resource.MustParse("2Gi"), mongosLogClaim))
+
+	got := &api.PerconaServerMongoDB{}
+	require.NoError(t, r.client.Get(ctx, client.ObjectKeyFromObject(existing), got))
+	assert.Equal(t, "new-image", got.Spec.Image)
+	size := got.Spec.Sharding.Mongos.LogStorage().Resources.Requests[corev1.ResourceStorage]
+	assert.Equal(t, "2Gi", size.String())
 }
 
 func TestPatchCRStale(t *testing.T) {

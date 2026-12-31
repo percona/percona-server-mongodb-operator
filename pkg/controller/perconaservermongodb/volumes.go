@@ -791,6 +791,14 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 		return nil
 	}
 
+	// The preflight compares the spec with the live replset, so the previous
+	// reconcile must have applied the current spec first.
+	if sc.cr.Status.ObservedGeneration != sc.cr.Generation {
+		log.Info("PVC shrink waiting for the current spec to be applied")
+		revertVCT()
+		return nil
+	}
+
 	// Health checks of two statefulsets can see the same heartbeats and replace a member of each at once.
 	other, err := shrinkingReplsetStatefulSet(sc)
 	if err != nil {
@@ -843,12 +851,7 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 		return errors.Wrapf(err, "resolve member groups for %s", sc.replset.Name)
 	}
 	if set != nil && set.GetDataBearingMemberCount() == 1 {
-		if err := r.revertVolumeTemplate(ctx, sc.cr, sc.sts, sc.claimName, actual); err != nil {
-			return errors.Wrapf(err, "revert volume template for sts/%s", sc.sts.Name)
-		}
-		msg := fmt.Sprintf("PVC shrink rejected for %s: single-member replica set has no sync source", sc.sts.Name)
-		r.recorder.Eventf(sc.cr, nil, corev1.EventTypeWarning, "PVCShrinkRejected", "Preflight", "%s", msg)
-		return errors.New(msg)
+		return r.rejectShrink(ctx, sc, actual, "single-member replica set has no sync source")
 	}
 
 	podList := corev1.PodList{}
@@ -895,14 +898,6 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 		return nil
 	}
 
-	// Disable balancer for sharded clusters when shrinking a group of a shard
-	// or the config server that can hold the primary
-	if sc.cr.Spec.Sharding.Enabled && sc.needsStepdown {
-		if err := r.disableBalancer(ctx, sc.cr); err != nil {
-			return errors.Wrap(err, "disable balancer for PVC shrink")
-		}
-	}
-
 	// Identify primary pod
 	var primaryPod string
 	if sc.isRSComponent && sc.replset != nil {
@@ -930,10 +925,33 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 	// case this group has nothing to step down. Wait only while the replica
 	// set has no primary at all.
 	rsHasPrimary := rsStatus != nil && rsStatus.Primary() != nil
-	if sc.isRSComponent && sc.needsStepdown && primaryPod == "" && !rsHasPrimary {
+	if sc.isRSComponent && (sc.needsStepdown || primaryPod != "") && !rsHasPrimary {
 		log.Info("PVC shrink waiting: could not identify primary pod")
 		revertVCT()
 		return nil
+	}
+
+	// The only member that can become primary can't be stepped down, so the
+	// shrink would never finish. The CR doesn't show this: UpdateVotes can set
+	// the priority of a member to 0.
+	if primaryPod != "" {
+		canStepDown, err := r.otherMemberElectable(ctx, sc, rsStatus.Primary().Name)
+		if err != nil {
+			log.Info("PVC shrink waiting: failed to read replset config", "error", err)
+			revertVCT()
+			return nil
+		}
+		if !canStepDown {
+			return r.rejectShrink(ctx, sc, actual, "no other member can become primary")
+		}
+	}
+
+	// Disable balancer for sharded clusters when shrinking a group of a shard
+	// or the config server that can hold the primary
+	if sc.cr.Spec.Sharding.Enabled && sc.needsStepdown {
+		if err := r.disableBalancer(ctx, sc.cr); err != nil {
+			return errors.Wrap(err, "disable balancer for PVC shrink")
+		}
 	}
 
 	// Save the shrink state before deleting the statefulset. A reconcile that
@@ -962,6 +980,35 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 	r.recorder.Eventf(sc.cr, nil, corev1.EventTypeNormal, "PVCShrinkStarted", "Preflight", "Shrinking volumes of %s from %s to %s", sc.sts.Name, actual.String(), requested.String())
 
 	return nil
+}
+
+// rejectShrink reverts the requested size and reports why the shrink can't run.
+func (r *ReconcilePerconaServerMongoDB) rejectShrink(ctx context.Context, sc shrinkContext, actual resource.Quantity, reason string) error {
+	if err := r.revertVolumeTemplate(ctx, sc.cr, sc.sts, sc.claimName, actual); err != nil {
+		return errors.Wrapf(err, "revert volume template for sts/%s", sc.sts.Name)
+	}
+	msg := fmt.Sprintf("PVC shrink rejected for %s: %s", sc.sts.Name, reason)
+	r.recorder.Eventf(sc.cr, nil, corev1.EventTypeWarning, "PVCShrinkRejected", "Preflight", "%s", msg)
+	return errors.New(msg)
+}
+
+// otherMemberElectable reports whether the live replset config has a member other than primaryHost that can become primary.
+func (r *ReconcilePerconaServerMongoDB) otherMemberElectable(ctx context.Context, sc shrinkContext, primaryHost string) (bool, error) {
+	cli, err := r.mongoClientWithRole(ctx, sc.cr, sc.replset, psmdbv1.RoleClusterAdmin, mongo.WithoutRetry())
+	if err != nil {
+		return false, errors.Wrap(err, "create mongo client")
+	}
+	defer func() {
+		if err := cli.Disconnect(ctx); err != nil {
+			logf.FromContext(ctx).Error(err, "failed to disconnect mongo client")
+		}
+	}()
+
+	cfg, err := cli.ReadConfig(ctx)
+	if err != nil {
+		return false, errors.Wrap(err, "read replset config")
+	}
+	return cfg.Members.HasOtherElectable(primaryHost), nil
 }
 
 func (r *ReconcilePerconaServerMongoDB) shrinkProcessPods(
@@ -1564,8 +1611,9 @@ func setStorageRequest(pvc *psmdbv1.PVCSpec, size resource.Quantity) bool {
 // inherit from the replica set, into the spec and stop them following it.
 // That is why it does not go through patchCR, which docs/guidelines asks for:
 // a merge patch resends the whole replsets list. It keeps patchCR's contract
-// instead, copying the new resourceVersion back to cr so that later status
-// writes in this reconcile don't conflict.
+// instead: it fails with a conflict if cr is stale, and copies the new
+// resourceVersion back to cr so that later status writes in this reconcile
+// don't conflict.
 func (r *ReconcilePerconaServerMongoDB) writeStorageRequest(
 	ctx context.Context,
 	cr *psmdbv1.PerconaServerMongoDB,
@@ -1587,12 +1635,19 @@ func (r *ReconcilePerconaServerMongoDB) writeStorageRequest(
 	}
 
 	var resourceVersion string
+	// The retries only wait for the cache to catch up with this reconcile's own
+	// writes. A stale cr keeps conflicting.
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		fresh := new(psmdbv1.PerconaServerMongoDB)
 		if err := r.client.Get(ctx, types.NamespacedName{
 			Name: cr.Name, Namespace: cr.Namespace,
 		}, fresh); err != nil {
 			return err
+		}
+		if fresh.ResourceVersion != cr.ResourceVersion {
+			return k8serrors.NewConflict(
+				psmdbv1.SchemeGroupVersion.WithResource("perconaservermongodbs").GroupResource(),
+				cr.Name, errors.New("object was modified"))
 		}
 
 		if err := setRequest(fresh); err != nil {
