@@ -1243,6 +1243,9 @@ func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
 		provider       shrinkMongoProvider
 		specChanged    bool
 		otherShrinking bool
+		initializing   bool
+		hidden         bool
+		overridden     bool
 		wantErr        string
 		waits          bool
 	}{
@@ -1270,11 +1273,37 @@ func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
 		"new members can still be joining while another replset shrinks": {
 			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self}}},
 			otherShrinking: true,
+			initializing:   true,
 			waits:          true,
 		},
-		"another member can take over while another replset shrinks": {
+		"members can still lose their votes while another replset shrinks": {
 			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
 			otherShrinking: true,
+			initializing:   true,
+			waits:          true,
+		},
+		"another replset starts to shrink in the same reconcile": {
+			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			otherShrinking: true,
+		},
+		"the primary can still move to this statefulset while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: "other", status: status("other"), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			otherShrinking: true,
+			initializing:   true,
+			waits:          true,
+		},
+		"a priority override makes a member of a priority 0 group the primary while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			otherShrinking: true,
+			initializing:   true,
+			overridden:     true,
+			waits:          true,
+		},
+		"hidden members can shrink while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: "other", status: status("other"), config: mongo.RSConfig{Members: mongo.ConfigMembers{other}}},
+			otherShrinking: true,
+			initializing:   true,
+			hidden:         true,
 		},
 		"the config can't be read": {
 			provider: shrinkMongoProvider{primaryPod: primary, status: status(primary), configErr: errors.New("no config")},
@@ -1295,11 +1324,28 @@ func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
 			if tt.specChanged {
 				cr.Generation = cr.Status.ObservedGeneration + 1
 			}
-			if tt.otherShrinking {
+			if tt.initializing {
 				cr.Status.State = api.AppStateInit
+			}
+			if tt.otherShrinking {
 				cr.SetPVCShrinkState("some-cluster-rs1", api.PVCShrinkState{Phase: "secondaries", TargetSize: "5Gi"})
 			}
-			group := resolveGroup(t, cr, cr.Spec.Replsets[0], naming.GroupMongod)
+			groupName := naming.GroupMongod
+			if tt.hidden {
+				groupName = naming.GroupHidden
+				hidden := &cr.Spec.Replsets[0].Hidden
+				hidden.Enabled, hidden.Size, hidden.VolumeSpec = true, 1, sizedVol("5Gi")
+			}
+			if tt.overridden {
+				rs := cr.Spec.Replsets[0]
+				rs.VolumeSpec = nil
+				rs.Instances = []api.InstanceSpec{
+					{Name: naming.GroupMongod, Replicas: 1, VolumeSpec: sizedVol("5Gi"), RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(0))}},
+					{Name: "other", Replicas: 2, VolumeSpec: sizedVol("10Gi"), RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(2))}},
+				}
+				rs.ReplsetOverrides = api.ReplsetOverrides{primary: {Priority: new(5)}}
+			}
+			group := resolveGroup(t, cr, cr.Spec.Replsets[0], groupName)
 
 			mongos := naming.MongosNamespacedName(cr)
 			mongosSts := &appsv1.StatefulSet{Name: mongos.Name, Namespace: mongos.Namespace}
@@ -1325,7 +1371,7 @@ func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
 			require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
 			_, started := stored.GetPVCShrinkState(sts.Name)
 			assert.Equal(t, tt.wantErr == "" && !tt.waits, started)
-			assert.Equal(t, started, tt.provider.balancerStopped, "only a shrink that starts may stop the balancer")
+			assert.Equal(t, started && !tt.hidden, tt.provider.balancerStopped, "only a shrink that starts and can replace the primary may stop the balancer")
 			if tt.waits {
 				vctSize := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
 				assert.Equal(t, actual.String(), vctSize.String(), "a waiting shrink must keep the old claim template size")

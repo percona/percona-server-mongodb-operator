@@ -931,10 +931,20 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 		return nil
 	}
 
-	// The only member that can become primary can't be stepped down, so the
-	// shrink would never finish. The CR doesn't show this: UpdateVotes can set
-	// the priority of a member to 0.
+	// During another shrink the cluster stays in Init, and the live config can
+	// be older than the spec: members may still have to join, or to get or lose
+	// their votes, and the primary may still move here. Only a ready cluster
+	// shows who can take over.
+	if (sc.needsStepdown || primaryPod != "") && sc.cr.Status.State != psmdbv1.AppStateReady {
+		log.Info("PVC shrink waiting for cluster to be ready before replacing members that can be primary", "state", string(sc.cr.Status.State))
+		revertVCT()
+		return nil
+	}
+
 	if primaryPod != "" {
+		// The only member that can become primary can't be stepped down, so the
+		// shrink would never finish. The CR doesn't show this: UpdateVotes can set
+		// the priority of a member to 0.
 		canStepDown, err := r.otherMemberElectable(ctx, sc, rsStatus.Primary().Name)
 		if err != nil {
 			log.Info("PVC shrink waiting: failed to read replset config", "error", err)
@@ -942,13 +952,6 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 			return nil
 		}
 		if !canStepDown {
-			// During another shrink the cluster stays in Init, so new members
-			// of this replset may not have joined or got their votes yet.
-			if sc.cr.Status.State != psmdbv1.AppStateReady {
-				log.Info("PVC shrink waiting: no other member can become primary yet", "state", string(sc.cr.Status.State))
-				revertVCT()
-				return nil
-			}
 			return r.rejectShrink(ctx, sc, actual, "no other member can become primary")
 		}
 	}
