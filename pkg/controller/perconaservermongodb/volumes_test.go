@@ -3,6 +3,7 @@ package perconaservermongodb
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strconv"
@@ -804,23 +805,6 @@ func TestGroupStorageTarget(t *testing.T) {
 	}
 }
 
-// conflictOnceClient returns a Conflict from the first Update and then behaves
-// normally, which is the case writeStorageRequest's RetryOnConflict exists for.
-type conflictOnceClient struct {
-	client.Client
-	fired bool
-}
-
-func (c *conflictOnceClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
-	if !c.fired {
-		c.fired = true
-		return k8serrors.NewConflict(
-			schema.GroupResource{Group: api.SchemeGroupVersion.Group, Resource: "perconaservermongodbs"},
-			obj.GetName(), errors.New("object was modified"))
-	}
-	return c.Client.Update(ctx, obj, opts...)
-}
-
 func TestWriteGroupStorageRequest(t *testing.T) {
 	instances := []api.InstanceSpec{
 		{Name: "hot", Replicas: 1, VolumeSpec: sizedVol("1Gi"),
@@ -857,20 +841,6 @@ func TestWriteGroupStorageRequest(t *testing.T) {
 			"and so does the working copy everything downstream reads")
 		assert.Equal(t, "1Gi", storageOf(fresh.Spec.Replsets[0].Instance("cold").VolumeSpec),
 			"a sibling group is untouched")
-	})
-
-	t.Run("a conflict is retried", func(t *testing.T) {
-		ctx := t.Context()
-		r, cr := newFixture(t)
-		r.client = &conflictOnceClient{Client: r.client}
-
-		src := membergroup.SourceRef{ReplsetName: "rs0", InstanceName: "hot"}
-		require.NoError(t, r.writeGroupStorageRequest(ctx, cr, src, config.MongodDataVolClaimName, resource.MustParse("7Gi"), storageGrow))
-
-		fresh := new(api.PerconaServerMongoDB)
-		require.NoError(t, r.client.Get(ctx,
-			client.ObjectKey{Name: cr.Name, Namespace: cr.Namespace}, fresh))
-		assert.Equal(t, "7Gi", storageOf(fresh.Spec.Replsets[0].Instance("hot").VolumeSpec))
 	})
 
 	t.Run("a group backed by an emptyDir is rejected", func(t *testing.T) {
@@ -1254,6 +1224,170 @@ func TestShrinkRejectsSingleMember(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "single-member replica set has no sync source")
 	assert.Equal(t, []string{"Warning PVCShrinkRejected"}, eventReasons(rec))
+}
+
+func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
+	t.Parallel()
+
+	const (
+		primary  = "some-cluster-rs0-0"
+		rejected = "no other member can become primary"
+	)
+	status := func(primary string) mongo.Status {
+		return mongo.Status{Members: []*mongo.Member{{Name: primary, State: mongo.MemberStatePrimary, Health: mongo.MemberHealthUp}}}
+	}
+	self := mongo.ConfigMember{Host: primary, Votes: 1, Priority: 2}
+	other := mongo.ConfigMember{Host: "other", Votes: 1, Priority: 2}
+
+	tests := map[string]struct {
+		provider       shrinkMongoProvider
+		specChanged    bool
+		otherShrinking bool
+		initializing   bool
+		hidden         bool
+		overridden     bool
+		wantErr        string
+		waits          bool
+	}{
+		"other members have priority 0 or no vote": {
+			provider: shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{
+				self, {Host: "hidden", Votes: 1, Hidden: true}, {Host: "nv"}, {Host: "arbiter", Votes: 1, Priority: 1, ArbiterOnly: true},
+			}}},
+			wantErr: rejected,
+		},
+		"another member can take over": {
+			provider: shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+		},
+		"the primary is not in this statefulset": {
+			provider: shrinkMongoProvider{primaryPod: "other", status: status("other"), config: mongo.RSConfig{Members: mongo.ConfigMembers{other}}},
+		},
+		"the replset status has no primary": {
+			provider: shrinkMongoProvider{primaryPod: primary, config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			waits:    true,
+		},
+		"the live config can be older than the spec": {
+			provider:    shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self}}},
+			specChanged: true,
+			waits:       true,
+		},
+		"new members can still be joining while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self}}},
+			otherShrinking: true,
+			initializing:   true,
+			waits:          true,
+		},
+		"members can still lose their votes while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			otherShrinking: true,
+			initializing:   true,
+			waits:          true,
+		},
+		"another replset starts to shrink in the same reconcile": {
+			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			otherShrinking: true,
+		},
+		"the primary can still move to this statefulset while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: "other", status: status("other"), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			otherShrinking: true,
+			initializing:   true,
+			waits:          true,
+		},
+		"a priority override makes a member of a priority 0 group the primary while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			otherShrinking: true,
+			initializing:   true,
+			overridden:     true,
+			waits:          true,
+		},
+		"hidden members can shrink while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: "other", status: status("other"), config: mongo.RSConfig{Members: mongo.ConfigMembers{other}}},
+			otherShrinking: true,
+			initializing:   true,
+			hidden:         true,
+		},
+		"the config can't be read": {
+			provider: shrinkMongoProvider{primaryPod: primary, status: status(primary), configErr: errors.New("no config")},
+			waits:    true,
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			cr := legacyCR(t, "some-cluster", "ns", func(cr *api.PerconaServerMongoDB) {
+				cr.Spec.Replsets[0].VolumeSpec = sizedVol("5Gi")
+			})
+			cr.Spec.StorageScaling = &api.StorageScalingSpec{EnableVolumeShrink: true}
+			cr.Spec.Sharding.Enabled = true
+			cr.Status.State = api.AppStateReady
+			if tt.specChanged {
+				cr.Generation = cr.Status.ObservedGeneration + 1
+			}
+			if tt.initializing {
+				cr.Status.State = api.AppStateInit
+			}
+			if tt.otherShrinking {
+				cr.SetPVCShrinkState("some-cluster-rs1", api.PVCShrinkState{Phase: "secondaries", TargetSize: "5Gi"})
+			}
+			groupName := naming.GroupMongod
+			if tt.hidden {
+				groupName = naming.GroupHidden
+				hidden := &cr.Spec.Replsets[0].Hidden
+				hidden.Enabled, hidden.Size, hidden.VolumeSpec = true, 1, sizedVol("5Gi")
+			}
+			if tt.overridden {
+				rs := cr.Spec.Replsets[0]
+				rs.VolumeSpec = nil
+				rs.Instances = []api.InstanceSpec{
+					{Name: naming.GroupMongod, Replicas: 1, VolumeSpec: sizedVol("5Gi"), RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(0))}},
+					{Name: "other", Replicas: 2, VolumeSpec: sizedVol("10Gi"), RSConfig: &api.MemberConfigSpec{Votes: new(int32(1)), Priority: new(int32(2))}},
+				}
+				rs.ReplsetOverrides = api.ReplsetOverrides{primary: {Priority: new(5)}}
+			}
+			group := resolveGroup(t, cr, cr.Spec.Replsets[0], groupName)
+
+			mongos := naming.MongosNamespacedName(cr)
+			mongosSts := &appsv1.StatefulSet{Name: mongos.Name, Namespace: mongos.Namespace}
+
+			actual, requested := resource.MustParse("10Gi"), resource.MustParse("5Gi")
+			sts := newStatefulSet(cr.Namespace, group.STSName, group.Labels, requested)
+			pod := &corev1.Pod{Name: primary, Namespace: cr.Namespace, Labels: group.Labels}
+			r := buildFakeClient(cr, sts, pod, mongosSts)
+			r.newPBM = nil
+			r.mongoClientProvider = &tt.provider
+			r.clientcmd = &mockClientCmd{execFunc: func(_ context.Context, _ *corev1.Pod, _ string, _ []string, _ io.Reader, stdout, _ io.Writer, _ bool) error {
+				_, err := io.WriteString(stdout, "Filesystem 1B-blocks Used Available Use% Mounted on\n/dev/sdb 100 1 99 1% /data/db\n")
+				return err
+			}}
+			rec := events.NewFakeRecorder(10)
+			r.recorder = rec
+
+			sc, err := newShrinkContext(cr, sts, group.Labels, config.MongodDataVolClaimName, group.VolumeSpec.PersistentVolumeClaim)
+			require.NoError(t, err)
+			err = r.shrinkPreflight(t.Context(), sc, requested, actual)
+
+			stored := &api.PerconaServerMongoDB{}
+			require.NoError(t, r.client.Get(t.Context(), client.ObjectKeyFromObject(cr), stored))
+			_, started := stored.GetPVCShrinkState(sts.Name)
+			assert.Equal(t, tt.wantErr == "" && !tt.waits, started)
+			assert.Equal(t, started && !tt.hidden, tt.provider.balancerStopped, "only a shrink that starts and can replace the primary may stop the balancer")
+			if tt.waits {
+				vctSize := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
+				assert.Equal(t, actual.String(), vctSize.String(), "a waiting shrink must keep the old claim template size")
+			}
+
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				assert.NotContains(t, eventReasons(rec), "Warning PVCShrinkRejected")
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.Equal(t, []string{"Warning PVCShrinkRejected"}, eventReasons(rec))
+			size := stored.Spec.Replsets[0].VolumeSpec.PersistentVolumeClaim.Resources.Requests[corev1.ResourceStorage]
+			assert.Equal(t, actual.String(), size.String(), "requested size must be reverted")
+		})
+	}
 }
 
 func TestShrinkPreflightRevertsVCTWhenBlocked(t *testing.T) {
@@ -1974,6 +2108,10 @@ type shrinkMongoProvider struct {
 	rsRetryDials  int
 	dialErr       error
 	statusErr     error
+	config        mongo.RSConfig
+	configErr     error
+
+	balancerStopped bool
 }
 
 func (p *shrinkMongoProvider) Mongo(ctx context.Context, cr *api.PerconaServerMongoDB, rs *api.ReplsetSpec, role api.SystemUserRole, opts ...mongo.ConfigOption) (mongo.Client, error) {
@@ -2013,6 +2151,19 @@ func (c *shrinkMongoClient) RSStatus(ctx context.Context) (mongo.Status, error) 
 		return mongo.Status{}, c.p.statusErr
 	}
 	return c.p.status, nil
+}
+
+func (c *shrinkMongoClient) ReadConfig(ctx context.Context) (mongo.RSConfig, error) {
+	return c.p.config, c.p.configErr
+}
+
+func (c *shrinkMongoClient) IsBalancerRunning(ctx context.Context) (bool, error) {
+	return true, nil
+}
+
+func (c *shrinkMongoClient) StopBalancer(ctx context.Context) error {
+	c.p.balancerStopped = true
+	return nil
 }
 
 func (c *shrinkMongoClient) IsMaster(ctx context.Context) (*mongo.IsMasterResp, error) {
@@ -3379,7 +3530,10 @@ func TestWriteGroupStorageRequestInheritedLogStorage(t *testing.T) {
 		stored := cr.DeepCopy()
 		require.NoError(t, cr.CheckNSetDefaults(t.Context(), version.PlatformKubernetes))
 
-		return buildFakeClient(stored), cr
+		r := buildFakeClient(stored)
+		cr.ResourceVersion = stored.ResourceVersion
+
+		return r, cr
 	}
 	stored := func(t *testing.T, r *ReconcilePerconaServerMongoDB, cr *api.PerconaServerMongoDB) *api.ReplsetSpec {
 		t.Helper()

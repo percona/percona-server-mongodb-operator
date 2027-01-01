@@ -1296,8 +1296,8 @@ func electableUnder(m ConfigMember) bool {
 	return m.Votes > 0 && m.Priority > 0 && !m.ArbiterOnly
 }
 
-// hasOtherElectable reports whether any member other than host could take the primary over under the live configuration.
-func (m ConfigMembers) hasOtherElectable(host string) bool {
+// HasOtherElectable reports whether any member other than host could take the primary over under the live configuration.
+func (m ConfigMembers) HasOtherElectable(host string) bool {
 	for i := range m {
 		if m[i].Host == host {
 			continue
@@ -1325,7 +1325,7 @@ func (m ConfigMembers) primaryNeedsHandover(desired map[string]ConfigMember, pri
 
 	// If no one else is electable, attempt the change anyway and let MongoDB reject it,
 	// there is nothing we can do.
-	return m.hasOtherElectable(primaryHost)
+	return m.HasOtherElectable(primaryHost)
 }
 
 func countVoters(m ConfigMembers) int {
