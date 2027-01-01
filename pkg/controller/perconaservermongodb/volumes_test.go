@@ -1240,10 +1240,11 @@ func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
 	other := mongo.ConfigMember{Host: "other", Votes: 1, Priority: 2}
 
 	tests := map[string]struct {
-		provider    shrinkMongoProvider
-		specChanged bool
-		wantErr     string
-		waits       bool
+		provider       shrinkMongoProvider
+		specChanged    bool
+		otherShrinking bool
+		wantErr        string
+		waits          bool
 	}{
 		"other members have priority 0 or no vote": {
 			provider: shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{
@@ -1266,6 +1267,15 @@ func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
 			specChanged: true,
 			waits:       true,
 		},
+		"new members can still be joining while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self}}},
+			otherShrinking: true,
+			waits:          true,
+		},
+		"another member can take over while another replset shrinks": {
+			provider:       shrinkMongoProvider{primaryPod: primary, status: status(primary), config: mongo.RSConfig{Members: mongo.ConfigMembers{self, other}}},
+			otherShrinking: true,
+		},
 		"the config can't be read": {
 			provider: shrinkMongoProvider{primaryPod: primary, status: status(primary), configErr: errors.New("no config")},
 			waits:    true,
@@ -1285,14 +1295,18 @@ func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
 			if tt.specChanged {
 				cr.Generation = cr.Status.ObservedGeneration + 1
 			}
+			if tt.otherShrinking {
+				cr.Status.State = api.AppStateInit
+				cr.SetPVCShrinkState("some-cluster-rs1", api.PVCShrinkState{Phase: "secondaries", TargetSize: "5Gi"})
+			}
 			group := resolveGroup(t, cr, cr.Spec.Replsets[0], naming.GroupMongod)
 
 			mongos := naming.MongosNamespacedName(cr)
-			mongosSts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: mongos.Name, Namespace: mongos.Namespace}}
+			mongosSts := &appsv1.StatefulSet{Name: mongos.Name, Namespace: mongos.Namespace}
 
 			actual, requested := resource.MustParse("10Gi"), resource.MustParse("5Gi")
 			sts := newStatefulSet(cr.Namespace, group.STSName, group.Labels, requested)
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: primary, Namespace: cr.Namespace, Labels: group.Labels}}
+			pod := &corev1.Pod{Name: primary, Namespace: cr.Namespace, Labels: group.Labels}
 			r := buildFakeClient(cr, sts, pod, mongosSts)
 			r.newPBM = nil
 			r.mongoClientProvider = &tt.provider
@@ -1312,6 +1326,10 @@ func TestShrinkRejectsOnlyElectableMember(t *testing.T) {
 			_, started := stored.GetPVCShrinkState(sts.Name)
 			assert.Equal(t, tt.wantErr == "" && !tt.waits, started)
 			assert.Equal(t, started, tt.provider.balancerStopped, "only a shrink that starts may stop the balancer")
+			if tt.waits {
+				vctSize := sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage]
+				assert.Equal(t, actual.String(), vctSize.String(), "a waiting shrink must keep the old claim template size")
+			}
 
 			if tt.wantErr == "" {
 				require.NoError(t, err)

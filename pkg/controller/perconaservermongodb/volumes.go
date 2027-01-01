@@ -942,6 +942,13 @@ func (r *ReconcilePerconaServerMongoDB) shrinkPreflight(
 			return nil
 		}
 		if !canStepDown {
+			// During another shrink the cluster stays in Init, so new members
+			// of this replset may not have joined or got their votes yet.
+			if sc.cr.Status.State != psmdbv1.AppStateReady {
+				log.Info("PVC shrink waiting: no other member can become primary yet", "state", string(sc.cr.Status.State))
+				revertVCT()
+				return nil
+			}
 			return r.rejectShrink(ctx, sc, actual, "no other member can become primary")
 		}
 	}
