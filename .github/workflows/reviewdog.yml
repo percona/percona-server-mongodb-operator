@@ -77,7 +77,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: reviewdog/action-misspell@ebdfc4655a67997a255a63b9e4b71abf32c98e6b # 1.31.1
+      - uses: reviewdog/action-misspell@e7d3587f2dc1c4648266ac00a4ab7142273e8300 # 1.31.2
         with:
           github_token: ${{ secrets.github_token }}
           locale: "US"
